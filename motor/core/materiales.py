@@ -1,0 +1,57 @@
+# -*- coding: utf-8 -*-
+"""Módulo de Propiedades de Materiales (Concreto y Acero de Refuerzo)."""
+
+import math
+from typing import Optional, Tuple
+
+from .constantes import ES_MODULO
+
+FC_COMUNES: Tuple[float, ...] = (175.0, 210.0, 245.0, 280.0, 315.0, 350.0, 420.0)   # kg/cm²
+FC_POR_DEFECTO = 210.0
+TOL_FC = 1.0              # kg/cm², holgura por conversiones de unidades (p. ej. 27.46 MPa = 280.0)
+FY_REFUERZO = 4200.0      # kg/cm², el acero de refuerzo siempre es grado 60
+
+
+def normalizar_fc(fc_leido: Optional[float]) -> Tuple[float, bool]:
+    """f'c de trabajo: el valor común más cercano si coincide, o 210 kg/cm² (y False) si no está en el listado."""
+    if fc_leido:
+        comun = min(FC_COMUNES, key=lambda v: abs(v - fc_leido))
+        if abs(comun - fc_leido) <= TOL_FC:
+            return comun, True
+    return FC_POR_DEFECTO, False
+
+
+class Materiales:
+    """Encapsula las propiedades mecánicas del concreto y del acero de refuerzo."""
+
+    def __init__(self, fc: float = 210.0, fy: float = 4200.0, Es: float = ES_MODULO):
+        self.fc = float(fc)      # Resistencia a compresión f'c (kg/cm²)
+        self.fy = float(fy)      # Esfuerzo de fluencia del acero fy (kg/cm²)
+        self.Es = float(Es)      # Módulo de elasticidad del acero Es (kg/cm²)
+
+    @property
+    def beta1(self) -> float:
+        """Factor beta1 del bloque rectangular equivalente de Whitney (E.060 Art. 10.2.7)."""
+        if self.fc <= 280.0:
+            return 0.85
+        return max(0.65, 0.85 - 0.05 * ((self.fc - 280.0) / 70.0))
+
+    @property
+    def fr(self) -> float:
+        """Módulo de rotura del concreto fr = 2.0 * sqrt(f'c) (kg/cm²) (E.060 Art. 9.5.2.3)."""
+        return 2.0 * math.sqrt(self.fc)
+
+    @property
+    def Ec(self) -> float:
+        """Módulo de elasticidad del concreto Ec = 15000 * sqrt(f'c) (kg/cm²)."""
+        return 15000.0 * math.sqrt(self.fc)
+
+    def to_dict(self) -> dict:
+        return {
+            'fc': self.fc,
+            'fy': self.fy,
+            'Es': self.Es,
+            'beta1': self.beta1,
+            'fr': self.fr,
+            'Ec': self.Ec
+        }

@@ -1,0 +1,210 @@
+# -*- coding: utf-8 -*-
+"""
+Plano de placas (muros) en AutoCAD (COM, en vivo) o como .dxf, con las capas y estilos del diálogo «Exportar a AutoCAD».
+
+Cada placa llega ya armada como un plano de primitivas en metros (``PlanoMuro``): concreto, límites de los elementos de
+borde, estribos, grapas, acero horizontal del alma, barras, textos y cotas. Es el mismo plano que la vista AUTOCAD de la
+app dibuja en pantalla (desktop_app/src/lib/planoMuro.ts), así que lo que se ve allí es exactamente lo que se dibuja
+aquí. Este módulo solo lo ubica (varias placas, desde un único punto de inserción) y lo traduce a las primitivas de
+``GeneradorPlanoAutoCAD``: mismas capas oficiales, estilo de texto ROMANS y cotas nativas que los planos de vigas y
+columnas.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
+
+from .autocad_engine import (H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_TEXTO_GEN, LAY_TITULOS,
+                             GeneradorPlanoAutoCAD)
+from .cuadro import Celda, agrupar_pisos, dibujar_cuadro
+from .dxf_documento import DocumentoDXF
+
+Punto = Tuple[float, float, float]
+P2 = Tuple[float, float]
+
+
+class TrazoPlano(TypedDict):
+    capa: str
+    rol: str
+    puntos: List[List[float]]
+    cerrado: bool
+    segmentado: bool
+
+
+class BarraPlano(TypedDict):
+    c: List[float]
+    r: float
+
+
+class TextoPlano(TypedDict):
+    capa: str
+    texto: str
+    p: List[float]
+    altura: Literal["titulo", "texto"]
+    alinear: Literal["centro", "izq", "der"]
+    giro: float
+    encabezado: bool         # título y f'c de la placa: en el cuadro los dan la fila NIVEL y la columna f'c
+
+
+class CotaPlano(TypedDict):
+    vertical: bool
+    a: float
+    b: float
+    pos: float
+    ref: float
+    texto: str
+
+
+class PlanoMuro(TypedDict):
+    nombre: str
+    trazos: List[TrazoPlano]
+    barras: List[BarraPlano]
+    textos: List[TextoPlano]
+    cotas: List[CotaPlano]
+    caja: List[float]
+    escala: float            # textos y cotas respecto de una sección de muro (1:25); 2 en planos a 1:50
+    ficha: Dict[str, Any]    # label, nivel, fc y caja «cuerpo» (sin encabezado), para el cuadro de placas
+
+
+# Capas lógicas del plano (claves del diálogo) → capas del motor; alturas lógicas → alturas normalizadas
+CAPAS_PLANO: Dict[str, str] = {"concreto": LAY_CONCRETO, "acero": LAY_ACERO, "cotas": LAY_COTAS,
+                               "rotulos": LAY_TEXTO_GEN, "titulos": LAY_TITULOS}
+ALTURAS_PLANO: Dict[str, float] = {"titulo": H_TXT_TITULO, "texto": H_TXT_GEN}
+ESCALA_SEGMENTADO = 0.15          # HIDDEN de los límites de los elementos de borde (como el concreto oculto de vigas)
+R_BARRA_MIN = 0.006               # m, radio mínimo de una barra dibujada
+ACI_COLOR: Dict[str, int] = {"rojo": 1, "azul": 5, "verde": 3, "magenta": 6}   # = COLORES_PLANO de lib/planoMuro.ts
+
+
+class GeneradorPlanoMurosAutoCAD(GeneradorPlanoAutoCAD):
+    """Cuadro de placas: la sección en planta de cada placa con su armado, cotas y rótulos."""
+
+    def __init__(self, estilos: Optional[Dict[str, Any]] = None, separacion: float = 1.0, placas_por_fila: int = 3,
+                 niveles: Optional[Sequence[str]] = None) -> None:
+        super().__init__(escala=25.0, estilos=estilos)
+        self.separacion = float(separacion)                 # m entre placas vecinas (planos sin ficha)
+        self.placas_por_fila = max(1, int(placas_por_fila))
+        self.niveles: List[str] = list(niveles or [])         # de abajo hacia arriba: orden de las filas del cuadro
+
+    # ------------------------------------------------------------------
+    def _capa(self, clave: str) -> str:
+        return CAPAS_PLANO.get(clave, LAY_TEXTO_GEN)
+
+    def dibujar_placa(self, plano: PlanoMuro, dx: float, dy: float, encabezado: bool = True) -> None:
+        """Un plano de primitivas con su origen desplazado a (dx, dy); textos y cotas a la escala del plano. Sin
+        ``encabezado`` se omiten el título y el f'c (cuadro de placas)."""
+        e = float(plano.get("escala") or 1.0)
+        altura0, flecha0 = self.cota_altura, self.cota_flecha
+        self.cota_altura, self.cota_flecha = altura0 * e, flecha0 * e
+        if not encabezado:
+            plano = {**plano, "textos": [tx for tx in plano["textos"] if not tx.get("encabezado")]}   # type: ignore[typeddict-item]
+        try:
+            self._dibujar_primitivas(plano, dx, dy, e)
+        finally:
+            self.cota_altura, self.cota_flecha = altura0, flecha0
+
+    def _dibujar_primitivas(self, plano: PlanoMuro, dx: float, dy: float, e: float) -> None:
+        try:
+            self._primitivas(plano, dx, dy, e)
+        finally:
+            self.color_forzado = None
+
+    def _color(self, item: Dict[str, Any]) -> None:
+        self.color_forzado = ACI_COLOR.get(str(item.get("color") or ""))
+
+    def _primitivas(self, plano: PlanoMuro, dx: float, dy: float, e: float) -> None:
+        for t in plano["trazos"]:
+            self._color(t)  # type: ignore[arg-type]
+            capa = self._capa(t["capa"])
+            pts: List[P2] = [(dx + float(x), dy + float(y)) for x, y in t["puntos"]]
+            if t.get("cerrado") and len(pts) > 2:
+                pts.append(pts[0])
+            lt, esc = ("HIDDEN", ESCALA_SEGMENTADO * e) if t.get("segmentado") else (None, None)
+            for (x1, y1), (x2, y2) in zip(pts[:-1], pts[1:]):
+                self.linea(x1, y1, x2, y2, capa, lt=lt, lt_scale=esc)
+        for b in plano["barras"]:
+            self._color(b)  # type: ignore[arg-type]
+            self.circulo_cad(dx + float(b["c"][0]), dy + float(b["c"][1]), max(R_BARRA_MIN, float(b["r"])), LAY_ACERO)
+        for tx in plano["textos"]:
+            self._color(tx)  # type: ignore[arg-type]
+            alinear = {"centro": "center", "izq": "left", "der": "right"}[tx["alinear"]]
+            h = self.alturas.get(ALTURAS_PLANO[tx["altura"]], ALTURAS_PLANO[tx["altura"]]) * e
+            self.draw_text_compact(tx["texto"], dx + float(tx["p"][0]), dy + float(tx["p"][1]), self._capa(tx["capa"]),
+                                   h_text=h, align=alinear, rot_deg=float(tx.get("giro") or 0.0))
+        self.color_forzado = None
+        for c in plano["cotas"]:
+            a, b, pos, ref = float(c["a"]), float(c["b"]), float(c["pos"]), float(c["ref"])
+            if c["vertical"]:
+                self.cota_vertical_cad(dy + a, dy + b, dx + pos, x_obj=dx + ref, texto_override=c["texto"], text_right=True)
+            else:
+                self.cota_lineal_cad(dx + a, dy + ref, dx + b, dy + ref, dy + pos, texto_override=c["texto"], text_below=True)
+
+    def celda(self, plano: PlanoMuro) -> Celda:
+        """La placa como celda del cuadro: su plano sin encabezado, centrado por su cuerpo."""
+        cx0, cy0, cx1, cy1 = (float(v) for v in plano["ficha"]["cuerpo"])
+        cuerpo = {k: plano[k] for k in ("trazos", "barras", "cotas")}   # type: ignore[literal-required]
+        firma = json.dumps([cuerpo, [tx for tx in plano["textos"] if not tx.get("encabezado")]], sort_keys=True)
+        return Celda(ancho=cx1 - cx0, alto=cy1 - cy0, firma=firma,
+                     dibujar=lambda xc, yc: self.dibujar_placa(plano, xc - (cx0 + cx1) / 2, yc - (cy0 + cy1) / 2, encabezado=False))
+
+    def _dibujar(self, planos: Sequence[PlanoMuro], x0: float, y0: float) -> Dict[str, Any]:
+        """Cuadro de placas (fila NIVEL, filas por grupo de pisos, f'c) desde (x0, y0). Planos sin ficha (de otra
+        versión de la app): en filas de ``placas_por_fila``, hacia la derecha y hacia abajo, alineados arriba."""
+        if not planos:
+            return {"generado": True, "placas": 0}
+        if all(p.get("ficha") for p in planos):
+            celdas: Dict[str, Dict[str, Celda]] = {}
+            fc: Dict[str, float] = {}
+            for p in planos:
+                f = p["ficha"]
+                nivel = str(f.get("nivel") or "-")
+                celdas.setdefault(nivel, {})[str(f["label"])] = self.celda(p)
+                fc.setdefault(nivel, float(f.get("fc") or 0.0))
+            orden = list(dict.fromkeys(list(self.niveles) + [str(p["ficha"].get("nivel") or "-") for p in planos]))
+            out = dibujar_cuadro(self, "CUADRO DE PLACAS", agrupar_pisos(orden, celdas, fc), x0, y0,
+                                 niveles=[n for n in orden if n in self.niveles])
+            return {"generado": True, "placas": len(planos), **out}
+        y_fila = y0
+        for ini in range(0, len(planos), self.placas_por_fila):
+            fila = list(planos[ini:ini + self.placas_por_fila])
+            x = x0
+            for p in fila:
+                cx0, _, cx1, cy1 = (float(v) for v in p["caja"])
+                self.dibujar_placa(p, x - cx0, y_fila - cy1)
+                x += (cx1 - cx0) + self.separacion
+            y_fila -= max(float(p["caja"][3]) - float(p["caja"][1]) for p in fila) + self.separacion
+        return {"generado": True, "placas": len(planos)}
+
+    def dibujar_plano_muros(self, planos: Sequence[PlanoMuro], punto: Optional[Punto] = None) -> Dict[str, Any]:
+        """Pide el clic en AutoCAD, arma el plano en un DXF en memoria con origen en ese punto y lo importa de una vez."""
+        estado = self.insertar_plano(lambda x, y: self._dibujar(planos, x, y), punto,
+                                     "Seleccione el punto de inserción del cuadro de placas:")
+        return estado if estado.get("generado") else {**estado, "placas": 0}
+
+    def generar_dxf(self, planos: Sequence[PlanoMuro]) -> DocumentoDXF:
+        """Cuadro de placas en un DXF en memoria, con origen en (0, 0)."""
+        dxf = self.nuevo_dxf()
+        self._dibujar(planos, 0.0, 0.0)
+        return dxf
+
+
+def generar_plano_muros(planos: List[PlanoMuro], estilos: Optional[Dict[str, Any]] = None,
+                        punto: Optional[Punto] = None, niveles: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """Dibuja el cuadro de placas en el AutoCAD activo. Nunca lanza excepción: retorna el estado."""
+    try:
+        estado = GeneradorPlanoMurosAutoCAD(estilos=estilos, niveles=niveles).dibujar_plano_muros(planos, punto=punto)
+        if estado.get("generado"):
+            estado["mensaje"] = f"Cuadro de {len(planos)} placa(s) dibujado en AutoCAD."
+        return estado
+    except Exception as exc:   # AutoCAD cerrado, sin documento, etc.
+        return {"generado": False, "mensaje": f"No se pudo dibujar en AutoCAD: {exc}"}
+
+
+def generar_dxf_muros(planos: List[PlanoMuro], estilos: Optional[Dict[str, Any]] = None,
+                      niveles: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    """Cuadro de placas como texto .dxf (sin AutoCAD), para guardarlo en disco."""
+    try:
+        return {"generado": True, "contenido": GeneradorPlanoMurosAutoCAD(estilos=estilos, niveles=niveles).generar_dxf(planos).texto(),
+                "mensaje": f"Cuadro de {len(planos)} placa(s) listo como .dxf."}
+    except Exception as exc:
+        return {"generado": False, "mensaje": f"No se pudo generar el DXF: {exc}"}

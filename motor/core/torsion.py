@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""Módulo de Diseño por Torsión según Norma E.060 (Capítulo 11.6)."""
+
+import math
+import numpy as np
+from .constantes import PHI_TORSION, TABLA_ACEROS
+from .materiales import Materiales
+from .seccion import GeometriaSeccion
+
+class DisenoTorsion:
+    """Implementa el diseño completo por torsión: umbrales, compresión diagonal, estribos y piel."""
+
+    def __init__(self, materiales: Materiales, seccion: GeometriaSeccion,
+                 reducir_compatibilidad: bool = False,
+                 descontar_excedente_flexion: bool = True):
+        self.mat = materiales
+        self.sec = seccion
+        self.reducir_compatibilidad = reducir_compatibilidad
+        self.descontar_excedente_flexion = descontar_excedente_flexion
+        self.phi_t = PHI_TORSION
+
+    def evaluar_torsion(self, Tu_izq: float, Tu_der: float,
+                        x_local_T, Tmax, Tmin, L_n: float,
+                        Vu_corte_dis: float, Vs_req: float, Vc: float, d_corte: float,
+                        nom_est: str, n_ramas: int, Lo_cm: float,
+                        So_adop: float, Snc_adop: float, n_est_conf: int,
+                        As_col_sup_izq: float = 0.0, As_req_izq_sup: float = 0.0,
+                        As_col_sup_der: float = 0.0, As_req_der_sup: float = 0.0,
+                        As_col_inf_cen: float = 0.0, As_req_cen_inf: float = 0.0,
+                        piel_barras: list = None) -> dict:
+        """Evalúa completamente los requerimientos de torsión."""
+        Acp = self.sec.b * self.sec.h
+        Pcp = 2.0 * (self.sec.b + self.sec.h)
+        dest_cm = TABLA_ACEROS.get(nom_est, {}).get('diam', 0.95)
+        c_eje_estribo = self.sec.rec_libre + dest_cm / 2.0
+        b_oh = max(0.0, self.sec.b - 2.0 * c_eje_estribo)
+        h_oh = max(0.0, self.sec.h - 2.0 * c_eje_estribo)
+        Aoh = b_oh * h_oh
+        Ph = 2.0 * (b_oh + h_oh)
+        Ao = 0.85 * Aoh
+
+        phi_Tn_umbral = (self.phi_t * 0.27 * math.sqrt(self.mat.fc) * (Acp ** 2) / Pcp) / 1.0e5
+        phi_Tcr = (self.phi_t * 1.1 * math.sqrt(self.mat.fc) * (Acp ** 2) / Pcp) / 1.0e5
+
+        Tu_confinada = max(abs(Tu_izq), abs(Tu_der))
+        if x_local_T is not None and len(x_local_T) > 0 and Tmax is not None:
+            mask_centro = (x_local_T >= 0.25 * L_n) & (x_local_T <= 0.75 * L_n)
+            if np.any(mask_centro):
+                Tu_no_conf = float(max(np.abs(Tmax[mask_centro]).max(), np.abs(Tmin[mask_centro]).max()))
+            else:
+                Tu_no_conf = min(abs(Tu_izq), abs(Tu_der))
+        else:
+            Tu_no_conf = min(abs(Tu_izq), abs(Tu_der))
+
+        if self.reducir_compatibilidad:
+            Tu_dis_confinada = min(Tu_confinada, phi_Tcr)
+            Tu_dis_no_conf = min(Tu_no_conf, phi_Tcr)
+            modo_torsion = "COMPATIBILIDAD (reducido a phi*Tcr)"
+        else:
+            Tu_dis_confinada = Tu_confinada
+            Tu_dis_no_conf = Tu_no_conf
+            modo_torsion = "EQUILIBRIO (torsor completo)"
+
+        requiere_diseno = (max(Tu_dis_confinada, Tu_dis_no_conf) > phi_Tn_umbral)
+
+        phi_vn_max = self.phi_t * (0.53 * math.sqrt(self.mat.fc) + 2.10 * math.sqrt(self.mat.fc))
+        vu_comb = 0.0
+        dc_torsion_strut = 0.0
+        At_s_conf, At_s_no_conf = 0.0, 0.0
+        Av_s_conf, Av_s_no_conf = 0.0, 0.0
+        Al_calc, Al_min, Al_dis, Al_neto = 0.0, 0.0, 0.0, 0.0
+        exc_sup, exc_inf = 0.0, 0.0
+        As_piel_cara_req, As_piel_col = 0.0, 0.0
+        txt_piel = "No requerida"
+        So_t = So_adop
+        Snc_t = Snc_adop
+        n_est_conf_t = n_est_conf
+        texto_estribos_final = f"{n_ramas} ramas {nom_est}: 1@0.05, {n_est_conf}@{So_adop/100:.3g}, Rto@{Snc_adop/100:.2g}"
+
+        if requiere_diseno:
+            vu_comb = math.sqrt(((Vu_corte_dis * 1000.0) / (self.sec.b * d_corte)) ** 2 +
+                                ((Tu_dis_confinada * 1.0e5 * Ph) / (1.7 * (Aoh ** 2))) ** 2)
+            dc_torsion_strut = vu_comb / phi_vn_max
+
+            At_s_conf = (Tu_dis_confinada * 1.0e5) / (2.0 * self.phi_t * Ao * self.mat.fy)
+            At_s_no_conf = (Tu_dis_no_conf * 1.0e5) / (2.0 * self.phi_t * Ao * self.mat.fy)
+
+            Av_s_conf = (Vs_req * 1000.0) / (self.mat.fy * d_corte)
+            Av_s_no_conf = max(0.0, (Vu_corte_dis * 0.65 / self.phi_t - Vc) * 1000.0) / (self.mat.fy * d_corte)
+
+            Atot_s_conf = (2.0 / n_ramas) * Av_s_conf + 2.0 * At_s_conf
+            Atot_s_no_conf = (2.0 / n_ramas) * Av_s_no_conf + 2.0 * At_s_no_conf
+
+            A_estribo_cerrado = 2.0 * TABLA_ACEROS[nom_est]['area']
+            s_tc_calc = A_estribo_cerrado / Atot_s_conf if Atot_s_conf > 0 else 30.0
+            s_tnc_calc = A_estribo_cerrado / Atot_s_no_conf if Atot_s_no_conf > 0 else 30.0
+
+            lim_st_torsion = min(Ph / 8.0, 30.0)
+            So_t = max(2.5, math.floor(min(So_adop, s_tc_calc, lim_st_torsion) / 2.5) * 2.5)
+            Snc_t = max(2.5, math.floor(min(Snc_adop, s_tnc_calc, lim_st_torsion) / 2.5) * 2.5)
+
+            if Lo_cm > 0:
+                n_est_conf_t = math.ceil((Lo_cm - 5.0) / So_t)
+                texto_estribos_final = f"{n_ramas} ramas {nom_est}: 1@0.05, {n_est_conf_t}@{So_t/100:.3g}, Rto@{Snc_t/100:.2g}"
+            else:
+                n_est_conf_t = 0
+                texto_estribos_final = f"{n_ramas} ramas {nom_est}: 1@0.05, Rto@{Snc_t/100:.2g}"
+
+            Al_calc = At_s_conf * Ph
+            At_s_min = 1.76 * self.sec.b / self.mat.fy
+            Al_min = max(0.0, (1.33 * math.sqrt(self.mat.fc) * Acp / self.mat.fy) - max(At_s_conf, At_s_min) * Ph)
+            Al_dis = max(Al_calc, Al_min)
+
+            if self.descontar_excedente_flexion:
+                exc_sup = min(max(0.0, As_col_sup_izq - As_req_izq_sup), max(0.0, As_col_sup_der - As_req_der_sup))
+                exc_inf = max(0.0, As_col_inf_cen - As_req_cen_inf)
+                Al_neto = max(0.0, Al_dis - (exc_sup + exc_inf))
+            else:
+                Al_neto = Al_dis
+
+            if self.sec.h > 45.0:
+                As_piel_cara_req = (Al_neto / 2.0)
+                if piel_barras:
+                    As_piel_col = sum(c * TABLA_ACEROS[d]['area'] for c, d in piel_barras)
+                    txt_piel = " + ".join([f"{c}Ø{d}" for c, d in piel_barras])
+                else:
+                    As_piel_col = 0.0
+                    txt_piel = f"Requerido: {As_piel_cara_req:.2f} cm²/cara"
+
+        return {
+            'Acp': Acp, 'Pcp': Pcp, 'Aoh': Aoh, 'Ph': Ph, 'Ao': Ao,
+            'phi_Tn_umbral': phi_Tn_umbral, 'phi_Tcr': phi_Tcr,
+            'Tu_confinada': Tu_confinada, 'Tu_no_conf': Tu_no_conf,
+            'Tu_dis_confinada': Tu_dis_confinada, 'Tu_dis_no_conf': Tu_dis_no_conf,
+            'modo_torsion': modo_torsion, 'requiere_diseno': requiere_diseno,
+            'vu_comb': vu_comb, 'phi_vn_max': phi_vn_max, 'dc_strut': dc_torsion_strut,
+            'At_s_conf': At_s_conf, 'At_s_no_conf': At_s_no_conf,
+            'Al_dis': Al_dis, 'Al_neto': Al_neto,
+            'As_piel_cara_req': As_piel_cara_req, 'As_piel_col': As_piel_col, 'txt_piel': txt_piel,
+            'So_t': So_t, 'Snc_t': Snc_t, 'n_est_conf_t': n_est_conf_t,
+            'texto_estribos_final': texto_estribos_final
+        }

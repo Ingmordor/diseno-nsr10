@@ -1,0 +1,807 @@
+// Recalculo instantáneo de ϕMn(x) en el frontend tras editar barras en el popover.
+// Port fiel de motor/core/flexion.py (calcular_phiMn_exacto, peralte_efectivo) y de
+// cortes_teoricos.calcular_ld_e060. El diseño automático sigue a cargo de Python.
+
+import type {
+  BarraDespiece, Cara, ConfiguracionArmado, CurvaTramo, EdicionBarra, EdicionEstribo, EstriboRender, PayloadDiseno, Verificacion,
+} from "../types/beamDTO";
+import { formatoCota } from "../lib/geometria";
+import { asRequerido } from "../lib/norma";
+import { areaBarra, diamBarra } from "./aceros";
+
+const PHI_FLEXION = 0.9;
+const PHI_CORTANTE = 0.85;
+const EPSILON_TY = 0.0021;
+const SEPARACION_CAPAS = 2.5;
+export const REC_ANCLAJE_APOYO = 0.05;
+/** Separación entre ganchos concéntricos de un apoyo extremo (m), como core/constantes.py. */
+export const DX_GANCHO = 0.022;
+/** Separación mínima entre las puntas de las patas superior e inferior (m), como json_exporter. */
+const HOLGURA_PATAS = 0.02;
+
+export interface SeccionTramo {
+  b: number;
+  h: number;
+  rec_libre: number;
+  fc: number;
+  fy: number;
+  Es: number;
+  db_estribo: number;
+}
+
+export const beta1 = (fc: number): number => (fc <= 280 ? 0.85 : Math.max(0.65, 0.85 - 0.05 * ((fc - 280) / 70)));
+
+/** ϕMn en tonf-m (E.060 10.2), con o sin aporte del acero en compresión. */
+export function phiMnExacto(As_t: number, d_t: number, As_c: number, d_c: number, s: SeccionTramo,
+                            considerarCompresion: boolean): number {
+  if (As_t <= 0) return 0;
+  const { fc, fy, Es, b } = s;
+  const b1 = beta1(fc);
+  let Mn: number;
+  if (!considerarCompresion || As_c <= 0) {
+    const a = (As_t * fy) / (0.85 * fc * b);
+    Mn = As_t * fy * (d_t - a / 2);
+    return (PHI_FLEXION * Mn) / 1e5;
+  }
+  const aF = (Math.max(0, As_t - As_c) * fy) / (0.85 * fc * b);
+  const cF = aF / b1;
+  const epsP = cF > 0 ? (0.003 * (cF - d_c)) / cF : 0;
+  if (epsP >= EPSILON_TY) {
+    Mn = (As_t - As_c) * fy * (d_t - aF / 2) + As_c * fy * (d_t - d_c);
+  } else {
+    const A = 0.85 * fc * b1 * b;
+    const B = 0.003 * Es * As_c - As_t * fy;
+    const C = -0.003 * Es * As_c * d_c;
+    const disc = B * B - 4 * A * C;
+    if (disc >= 0) {
+      const c = (-B + Math.sqrt(disc)) / (2 * A);
+      if (c <= d_c) {
+        const a = (As_t * fy) / (0.85 * fc * b);
+        Mn = As_t * fy * (d_t - a / 2);
+      } else {
+        const a = b1 * c;
+        const fsP = Math.min(fy, Math.max(0, (0.003 * Es * (c - d_c)) / c));
+        Mn = 0.85 * fc * a * b * (d_t - a / 2) + As_c * fsP * (d_t - d_c);
+      }
+    } else {
+      const a = (As_t * fy) / (0.85 * fc * b);
+      Mn = As_t * fy * (d_t - a / 2);
+    }
+  }
+  return (PHI_FLEXION * Mn) / 1e5;
+}
+
+export function peralteEfectivo(cfg: ConfiguracionArmado, s: SeccionTramo, dbLong: number, nCapas: number): number {
+  if (cfg.metodo_peralte_d === "practico") {
+    if (nCapas >= 3) return s.h - (2 * cfg.d_practico_2capas - cfg.d_practico_1capa);
+    return s.h - (nCapas >= 2 ? cfg.d_practico_2capas : cfg.d_practico_1capa);
+  }
+  if (nCapas >= 3) return s.h - s.rec_libre - s.db_estribo - 1.5 * dbLong - SEPARACION_CAPAS;
+  if (nCapas >= 2) return s.h - s.rec_libre - s.db_estribo - dbLong - SEPARACION_CAPAS / 2;
+  return s.h - s.rec_libre - s.db_estribo - dbLong / 2;
+}
+
+/** Longitud de desarrollo en tracción E.060 12.2.2 (cm). */
+export function ldE060(db: number, esSuperior: boolean, fc: number, fy: number): number {
+  if (db <= 0) return 0;
+  const C = db <= 1.905 + 1e-6 ? 6.6 : 5.3;
+  const psi = esSuperior ? 1.3 : 1.0;
+  return Math.max(30, (psi * fy * db) / (C * Math.sqrt(fc)));
+}
+
+const redondear05 = (x: number): number => Math.ceil(x / 0.05 - 1e-6) * 0.05;
+
+export function seccionesDePayload(p: PayloadDiseno): SeccionTramo[] {
+  const det = p.detallado;
+  return p.tramos_render.map((tr, k) => {
+    const t = det?.tramos?.[k];
+    const nomEst: string = t?.estribos?.nom_est ?? '3/8"';
+    return {
+      b: tr.b_cm, h: tr.h_cm, rec_libre: t?.seccion?.rec_libre ?? 4,
+      fc: t?.materiales?.fc ?? 210, fy: t?.materiales?.fy ?? 4200, Es: t?.materiales?.Es ?? 2e6,
+      db_estribo: diamBarra(nomEst) || 0.95,
+    };
+  });
+}
+
+/** Pata del gancho estándar a 90°, medida por fuera (m): 12 db después del doblez (E.060 7.1.2) más el radio del doblez
+ *  y la barra; D = 6 db hasta Ø1" y 8 db de Ø1 1/8" a Ø1 3/8" (E.060 7.2.1) → 16 db o 17 db (= pata_gancho_90 del motor). */
+export const pataGancho90 = (dbCm: number): number => ((12 + (dbCm <= 2.54 + 1e-6 ? 6 : 8) / 2 + 1) * dbCm) / 100;
+
+/** Longitud de la pata del gancho a 90° (m): la de la configuración, no menos que la del gancho estándar (como
+ *  DetalladorContinuo._gancho), redondeada al múltiplo superior de 5 cm. */
+export const ganchoDe = (cfg: ConfiguracionArmado, cara: Cara, db: number): number =>
+  Number((Math.ceil(Math.max(cara === "sup" ? cfg.h_gancho_sup : cfg.h_gancho_inf, pataGancho90(db)) / 0.05 - 1e-6) * 0.05).toFixed(2));
+
+/**
+ * Extremo de una barra que llega a un apoyo (a la izquierda de su tramo si `lado` es «izq»): gancho en columna
+ * extrema, Ld recto en placa si cabe, o pasa el apoyo interior hasta completar Ld (como DetalladorContinuo._anclar_en_apoyo).
+ */
+export function anclarEnApoyo(p: PayloadDiseno, idx: number, lado: "izq" | "der", db: number, cara: Cara,
+                              s: SeccionTramo): { x: number; anclaje: string; gancho: number } {
+  const a = p.apoyos_render[idx];
+  const cfg = p.viga.config;
+  if (a.es_extremo) {
+    return { x: lado === "izq" ? a.x_inicio + REC_ANCLAJE_APOYO : a.x_fin - REC_ANCLAJE_APOYO, anclaje: "gancho_90", gancho: ganchoDe(cfg, cara, db) };
+  }
+  const ld = redondear05(ldE060(db, cara === "sup" && s.h > 36, s.fc, s.fy) / 100);
+  if (a.tipo === "placa" && cfg.anclaje_placas === "anclado_ld" && ld <= a.ancho - REC_ANCLAJE_APOYO + 1e-9) {
+    return { x: lado === "izq" ? a.x_fin - ld : a.x_inicio + ld, anclaje: "anclado_ld", gancho: 0 };
+  }
+  if (lado === "izq") {
+    const t = p.tramos_render[idx - 1];
+    return { x: Math.max(Math.min(a.x_inicio, a.x_fin - ld), t?.x_inicio ?? -Infinity), anclaje: "pasante", gancho: 0 };
+  }
+  const t = p.tramos_render[idx];
+  return { x: Math.min(Math.max(a.x_fin, a.x_inicio + ld), t?.x_fin ?? Infinity), anclaje: "pasante", gancho: 0 };
+}
+
+/**
+ * Ganchos de los extremos de la viga tras editar: pata común que cumple 12 db en todas, puntas alineadas y planos
+ * concéntricos sin huecos, como json_exporter._anidar_ganchos.
+ */
+function anidarGanchos(p: PayloadDiseno, barras: BarraDespiece[], ediciones: Record<string, EdicionBarra>): BarraDespiece[] {
+  const cfg = p.viga.config;
+  const out = barras.map((b) => ({ ...b, geometria_svg: b.geometria_svg.map((q) => [...q]) }));
+  ([[true, p.apoyos_render[0].x_inicio + REC_ANCLAJE_APOYO, 1], [false, p.apoyos_render[p.apoyos_render.length - 1].x_fin - REC_ANCLAJE_APOYO, -1]] as const).forEach(([inicio, base, sentido]) => {
+    let puntaSup: number | null = null, desfase = 0;
+    (["sup", "inf"] as const).forEach((cara) => {
+      const grupo = out.filter((b) => b.cara === cara && (inicio ? b.gancho_inicio : b.gancho_fin) > 0).sort((a, b) => a.nivel_dibujo - b.nivel_dibujo);
+      if (!grupo.length) return;
+      const pata = Math.max(...grupo.map((b) => ganchoDe(cfg, cara, dbMaxBarra(b, ediciones[b.id_barra]))));
+      const g0 = grupo[0].geometria_svg;
+      const punta = g0[inicio ? 1 : g0.length - 2][1] + (cara === "sup" ? -pata : pata);
+      if (cara === "sup") puntaSup = punta;
+      else if (puntaSup !== null && punta >= puntaSup - HOLGURA_PATAS) desfase = out.filter((b) => b.cara === "sup" && (inicio ? b.gancho_inicio : b.gancho_fin) > 0).length;
+      grupo.forEach((b, i) => {
+        const x = base + sentido * (desfase + i) * DX_GANCHO;
+        const g = b.geometria_svg;
+        if (inicio) { b.x_inicio = x; b.gancho_inicio = pata; g[0] = [x, punta]; g[1][0] = x; }
+        else { b.x_fin = x; b.gancho_fin = pata; g[g.length - 1] = [x, punta]; g[g.length - 2][0] = x; }
+        b.longitud_total = redondear05(b.x_fin - b.x_inicio + b.gancho_inicio + b.gancho_fin);
+        b.rotulo_texto = b.rotulo_texto.replace(/ L=.*$/, ` L=${b.longitud_total.toFixed(2)}m`);
+      });
+    });
+  });
+  return out;
+}
+
+/** Regla «Anclar» de los parámetros de armado: la barra que termina cerca de la cara opuesta se lleva al apoyo (0 = nunca). */
+export const llegaAlApoyo = (cfg: ConfiguracionArmado, L: number, Ln: number): boolean =>
+  L >= Ln - 1e-9 || (cfg.distancia_minima_extender_gancho > 0 && L >= Ln - cfg.distancia_minima_extender_gancho);
+
+/** Aplica una edición del popover a una barra (cantidad/diámetro, segundo diámetro, longitudes y gancho). */
+export function aplicarEdicion(b: BarraDespiece, e: EdicionBarra | undefined, p: PayloadDiseno): BarraDespiece {
+  if (!e) return b;
+  const area = e.cantidad * areaBarra(e.diametro) + e.cantidad2 * areaBarra(e.diametro2);
+  let x0 = b.x_inicio;
+  let x1 = b.x_fin;
+  let gIni = b.gancho_inicio;
+  let gFin = b.gancho_fin;
+  let aIni = b.anclaje_inicio;
+  let aFin = b.anclaje_fin;
+  let Lizq = b.L_izq;
+  let Lder = b.L_der;
+  if (b.apoyo_idx !== null) {
+    const k = b.apoyo_idx;
+    const ap = p.apoyos_render[k];
+    const secs = seccionesDePayload(p);
+    const db = diamBarra(e.diametro);
+    // Solo la longitud que el usuario cambió: la barra llega hasta donde pidió o, si queda cerca, al apoyo vecino
+    if (e.L_izq != null && b.L_izq != null && Math.abs(e.L_izq - b.L_izq) > 1e-6) {
+      const t = p.tramos_render[k - 1];
+      Lizq = e.L_izq; x0 = ap.x_inicio - e.L_izq; gIni = 0; aIni = "recto";
+      if (t && llegaAlApoyo(p.viga.config, e.L_izq, t.x_fin - t.x_inicio)) {
+        Lizq = t.x_fin - t.x_inicio;
+        const q = anclarEnApoyo(p, k - 1, "izq", db, b.cara, secs[k - 1]);
+        x0 = q.x; aIni = q.anclaje; gIni = q.gancho;
+      }
+    }
+    if (e.L_der != null && b.L_der != null && Math.abs(e.L_der - b.L_der) > 1e-6) {
+      const t = p.tramos_render[k];
+      Lder = e.L_der; x1 = ap.x_fin + e.L_der; gFin = 0; aFin = "recto";
+      if (t && llegaAlApoyo(p.viga.config, e.L_der, t.x_fin - t.x_inicio)) {
+        Lder = t.x_fin - t.x_inicio;
+        const q = anclarEnApoyo(p, k + 1, "der", db, b.cara, secs[k]);
+        x1 = q.x; aFin = q.anclaje; gFin = q.gancho;
+      }
+    }
+  }
+  if (e.gancho_exterior === false) {
+    if (aIni === "gancho_90") { gIni = 0; aIni = "recto"; }
+    if (aFin === "gancho_90") { gFin = 0; aFin = "recto"; }
+  }
+  // El tramo recto es el punto 0 (sin gancho inicial) o el 1 (con gancho inicial).
+  const yBase = b.geometria_svg[b.gancho_inicio > 0 ? 1 : 0][1];
+  const sentido = b.cara === "sup" ? -1 : 1;
+  const geom: number[][] = [];
+  if (gIni > 0) geom.push([x0, yBase + sentido * gIni]);
+  geom.push([x0, yBase], [x1, yBase]);
+  if (gFin > 0) geom.push([x1, yBase + sentido * gFin]);
+  const longitud = redondear05(x1 - x0 + gIni + gFin);
+  const txt = `${e.cantidad}Ø${e.diametro}` + (e.cantidad2 > 0 ? ` + ${e.cantidad2}Ø${e.diametro2}` : "");
+  return {
+    ...b, cantidad: e.cantidad, diametro: e.diametro, area, x_inicio: x0, x_fin: x1, capa: e.capa ?? b.capa,
+    L_izq: Lizq,
+    L_der: Lder,
+    gancho_inicio: gIni, gancho_fin: gFin, anclaje_inicio: aIni, anclaje_fin: aFin,
+    geometria_svg: geom,
+    longitud_total: longitud, rotulo_texto: `${txt} L=${longitud.toFixed(2)}m`,
+  };
+}
+
+/** Demanda/capacidad de una barra en su sección más exigente. */
+export interface DemandaCapacidad {
+  dc: number;
+  cumple: boolean;
+  x: number;          // m, abscisa global de la sección más exigente
+  tramo: number;      // índice de tramo de esa sección
+  Mu: number;         // tonf-m (valor absoluto)
+  phiMn: number;      // tonf-m (valor absoluto)
+  As_col: number;     // cm², acero de la cara colocado en esa sección
+  As_req: number;     // cm², acero requerido (simplemente reforzada); NaN si la sección no alcanza
+  d: number;          // cm
+}
+
+export interface AnalisisSeccionDoble {
+  As_req: number;
+  /** ρmáx·b·d: constante para un mismo d. */
+  As_max_base: number;
+  /** Aporte de A's·f's/fy, solo si se considera el acero en compresión (E.060 10.3.4). */
+  deltaAs_comp: number;
+  As_max: number;
+  c: number;
+  a: number;
+  fs_prima: number;
+  fluye: "Sí" | "No" | "No (en tracción)";
+  seccion: "Doble" | "Simple";
+  phiMn_sin_As: number;
+  phiMn_con_As: number;
+  requiere_As: boolean;
+}
+
+/** Análisis detallado por compatibilidad de deformaciones (E.060 10.2 / 10.3.3 / 10.3.4) para tablas de flexión. */
+export function analizarSeccionDoble(
+  Mu: number, As_t: number, d_t: number, As_c: number, d_c: number, s: SeccionTramo, considerarCompresion: boolean, rhoMaximo: number,
+): AnalisisSeccionDoble {
+  const { fc, fy, Es, b } = s;
+  const b1 = beta1(fc);
+  const epsY = fy / (Es || 2e6);
+  const cb = (0.003 / (0.003 + epsY)) * d_t;
+  const As_max_base = rhoMaximo * b * d_t;
+  const fsB = cb > 0 ? Math.min(fy, Math.max(-fy, (0.003 * Es * (cb - d_c)) / cb)) : 0;
+  const deltaAs_comp = considerarCompresion && As_c > 0 ? Math.max(0, (As_c * fsB) / fy) : 0;
+  const As_max = As_max_base + deltaAs_comp;
+
+  const phiMn_sin_As = phiMnExacto(As_t, d_t, 0, d_c, s, false);
+
+  // Equilibrio con compatibilidad de deformaciones para As_t y As_c colocados
+  let c = 0, a = 0, fs_prima = 0;
+  let fluye: AnalisisSeccionDoble["fluye"] = "No";
+  let seccion: AnalisisSeccionDoble["seccion"] = "Simple";
+  let phiMn_con_As = phiMn_sin_As;
+
+  if (As_t > 0) {
+    if (As_c <= 0) {
+      a = (As_t * fy) / (0.85 * fc * b);
+      c = a / b1;
+      fs_prima = 0;
+      fluye = "No";
+      seccion = "Simple";
+    } else {
+      const aF = (Math.max(0, As_t - As_c) * fy) / (0.85 * fc * b);
+      const cF = aF / b1;
+      const epsP = cF > 0 ? (0.003 * (cF - d_c)) / cF : -1;
+      if (cF > d_c && epsP >= epsY) {
+        c = cF;
+        a = aF;
+        fs_prima = fy;
+        fluye = "Sí";
+        seccion = "Doble";
+        const Mn = (As_t - As_c) * fy * (d_t - a / 2) + As_c * fy * (d_t - d_c);
+        phiMn_con_As = (PHI_FLEXION * Mn) / 1e5;
+      } else {
+        const A = 0.85 * fc * b1 * b;
+        const B = 0.003 * Es * As_c - As_t * fy;
+        const C = -0.003 * Es * As_c * d_c;
+        const disc = B * B - 4 * A * C;
+        if (disc >= 0 && A > 0) {
+          c = (-B + Math.sqrt(disc)) / (2 * A);
+          a = b1 * c;
+          const fsRaw = c > 1e-6 ? (0.003 * Es * (c - d_c)) / c : 0;
+          fs_prima = Math.max(-fy, Math.min(fy, fsRaw));
+          if (c <= d_c) {
+            fluye = "No (en tracción)";
+            seccion = "Simple";
+          } else {
+            fluye = Math.abs(fs_prima - fy) < 1 ? "Sí" : "No";
+            seccion = "Doble";
+          }
+          const Mn = 0.85 * fc * a * b * (d_t - a / 2) + As_c * fs_prima * (d_t - d_c);
+          phiMn_con_As = (PHI_FLEXION * Mn) / 1e5;
+        } else {
+          a = (As_t * fy) / (0.85 * fc * b);
+          c = a / b1;
+        }
+      }
+    }
+  }
+
+  let As_req = asRequerido(Mu, b, d_t, fc, fy);
+  if (considerarCompresion && As_c > 0 && (Number.isNaN(As_req) || Math.abs(Mu) > phiMnExacto(As_max_base, d_t, 0, d_c, s, false))) {
+    // Búsqueda monótona de As_t tal que phiMnExacto(As_t, d_t, As_c, d_c, s, true) = |Mu|
+    const mObj = Math.abs(Mu);
+    let lo = 0, hi = Math.max(As_max * 2, 100);
+    if (phiMnExacto(hi, d_t, As_c, d_c, s, true) >= mObj) {
+      for (let it = 0; it < 36; it++) {
+        const mid = 0.5 * (lo + hi);
+        if (phiMnExacto(mid, d_t, As_c, d_c, s, true) >= mObj) hi = mid; else lo = mid;
+      }
+      As_req = 0.5 * (lo + hi);
+    }
+  }
+
+  const requiere_As = Math.abs(Mu) > phiMn_sin_As + 1e-3 || Number.isNaN(asRequerido(Mu, b, d_t, fc, fy));
+  return { As_req, As_max_base, deltaAs_comp, As_max, c, a, fs_prima, fluye, seccion, phiMn_sin_As, phiMn_con_As, requiere_As };
+}
+
+export function textoDistribucionEstribo(e: EdicionEstribo): string {
+  const partes: string[] = [];
+  if (e.n1 > 0 && e.s1 > 0) partes.push(`${e.n1}@${formatoCota(e.s1)}`);
+  if (e.n_confinados > 0 && e.So > 0) partes.push(`${e.n_confinados}@${formatoCota(e.So)}`);
+  if (e.n_transicion && e.S_transicion) partes.push(`${e.n_transicion}@${formatoCota(e.S_transicion)}`);
+  if (e.Snc > 0) partes.push(e.n_resto > 0 ? `${e.n_resto}@${formatoCota(e.Snc)}` : `Rto.@${formatoCota(e.Snc)}`);
+  const sufijo = e.solo_izquierda ? "desde izq." : "c/ext.";
+  const prefRamas = e.n_ramas > 2 ? ` (${e.n_ramas} ramas)` : "";
+  return `ø${e.diametro}: ${partes.join(", ")} ${sufijo}${prefRamas}`;
+}
+
+/** Texto de la distribución de un estribo ya resuelto: «1@.05, 10@.125, 4@.175, Rto@.25». */
+export function distribucionEstribo(er: EstriboRender): string {
+  const so = er.n_confinados > 0 ? `${er.n_confinados}@${formatoCota(er.So)}, ` : "";
+  const tr = er.n_transicion && er.S_transicion ? `${er.n_transicion}@${formatoCota(er.S_transicion)}, ` : "";
+  return `1@${formatoCota(er.s1)}, ${so}${tr}Rto@${formatoCota(er.Snc)}`;
+}
+
+/** Fin de la zona de estribos cerrados (m desde la cara): Lo y hasta el último estribo a So. */
+export const finConfinamiento = (er: EstriboRender): number =>
+  (er.n_confinados > 0 ? Math.max(er.Lo || 0, er.s1 + er.n_confinados * er.So) : 0);
+
+/** Separación de los estribos (m) a una distancia de la cara: So, la de transición o el resto. */
+export function separacionEstribo(er: EstriboRender, dCara: number): number {
+  const fin = finConfinamiento(er);
+  if (dCara <= fin + 1e-4) return er.n_confinados > 0 ? er.So : er.Snc;
+  const finTrans = (er.n_confinados > 0 ? er.s1 + er.n_confinados * er.So : er.s1) + (er.n_transicion ?? 0) * (er.S_transicion ?? 0);
+  return er.n_transicion && er.S_transicion && dCara <= finTrans + 1e-4 ? er.S_transicion : er.Snc;
+}
+
+export function aplicarEdicionEstribo(
+  er: EstriboRender, e: EdicionEstribo | undefined, xIni: number, xFin: number,
+): EstriboRender & { solo_izquierda?: boolean } {
+  if (!e) return er;
+  const s1 = Math.max(0.02, e.s1);
+  const So = Math.max(0.04, e.So);
+  const Snc = Math.max(0.05, e.Snc);
+  const nT = e.n_transicion ?? 0, sT = Math.max(0.04, e.S_transicion ?? Snc);
+  const xs: number[] = [];
+
+  if (e.solo_izquierda) {
+    let x = xIni;
+    for (let i = 0; i < e.n1; i++) { x += s1; if (x < xFin - 0.01) xs.push(x); }
+    for (let i = 0; i < e.n_confinados; i++) { x += So; if (x < xFin - 0.01) xs.push(x); }
+    for (let i = 0; i < nT; i++) { x += sT; if (x < xFin - 0.01) xs.push(x); }
+    if (e.n_resto > 0) {
+      for (let i = 0; i < e.n_resto; i++) { x += Snc; if (x < xFin - 0.01) xs.push(x); }
+    } else {
+      while (x + Snc <= xFin - Math.min(0.03, s1 * 0.6)) { x += Snc; xs.push(x); }
+    }
+  } else {
+    const izq: number[] = [];
+    const der: number[] = [];
+    let xL = xIni;
+    for (let i = 0; i < e.n1; i++) { xL += s1; if (xL < xFin - 0.01) izq.push(xL); }
+    for (let i = 0; i < e.n_confinados; i++) { xL += So; if (xL < xFin - 0.01) izq.push(xL); }
+    for (let i = 0; i < nT; i++) { xL += sT; if (xL < xFin - 0.01) izq.push(xL); }
+    let xR = xFin;
+    for (let i = 0; i < e.n1; i++) { xR -= s1; if (xR > xIni + 0.01) der.push(xR); }
+    for (let i = 0; i < e.n_confinados; i++) { xR -= So; if (xR > xIni + 0.01) der.push(xR); }
+    for (let i = 0; i < nT; i++) { xR -= sT; if (xR > xIni + 0.01) der.push(xR); }
+
+    const medio: number[] = [];
+    if (xL < xR - Snc * 0.65) {
+      if (e.n_resto > 0) {
+        let xm = xL;
+        for (let i = 0; i < e.n_resto; i++) { xm += Snc; if (xm < xR - 0.02) medio.push(xm); }
+      } else {
+        let xm = xL + Snc;
+        while (xm < xR - Snc * 0.45) { medio.push(xm); xm += Snc; }
+      }
+    }
+    const todos = [...izq, ...medio, ...der.reverse()].sort((a, b) => a - b);
+    todos.forEach((v) => {
+      if (v > xIni + 0.005 && v < xFin - 0.005 && (!xs.length || v - xs[xs.length - 1] > 0.015)) xs.push(Number(v.toFixed(4)));
+    });
+  }
+
+  const Lo = Number((e.n1 * s1 + e.n_confinados * So).toFixed(3));
+  return {
+    ...er,
+    diametro: e.diametro,
+    n_ramas: e.n_ramas,
+    s1,
+    So,
+    n_confinados: e.n_confinados,
+    Snc,
+    Lo,
+    n_transicion: nT,
+    S_transicion: nT ? sT : 0,
+    x_estribos: xs,
+    n_estribos: xs.length,
+    rotulo_texto: textoDistribucionEstribo(e),
+    solo_izquierda: e.solo_izquierda,
+  };
+}
+
+/** Curva de capacidad recalculada: ϕMn real (con la pendiente del desarrollo Ld) y ϕVn. */
+export type CurvaRecalculada = CurvaTramo;
+
+export interface Recalculo {
+  barras: BarraDespiece[];
+  estribos: (EstriboRender & { solo_izquierda?: boolean })[];
+  curvas: CurvaRecalculada[];
+  dcBarra: Record<string, DemandaCapacidad>;
+  dcCara: Record<Cara, number>;
+  dcCorte: number;
+  dcMax: number;
+  /** Hay barras editadas o agregadas: las verificaciones del diseño automático ya no valen. */
+  editado: boolean;
+}
+
+const dbMaxBarra = (b: BarraDespiece, e?: EdicionBarra): number =>
+  Math.max(diamBarra(b.diametro), e && e.cantidad2 > 0 ? diamBarra(e.diametro2) : 0);
+
+/**
+ * Recalcula ϕMn(x) y ϕVn(x) con las barras y estribos editados. Las barras con extremo libre dentro del vano
+ * desarrollan su capacidad linealmente en Ld; los extremos con gancho o anclados aportan completo.
+ */
+export function recalcularCapacidad(
+  p: PayloadDiseno,
+  ediciones: Record<string, EdicionBarra>,
+  edicionesEstribos: Record<number, EdicionEstribo> = {},
+): Recalculo {
+  const cfg = p.viga.config;
+  const secciones = seccionesDePayload(p).map((s, k) => {
+    const ee = edicionesEstribos[k];
+    return ee ? { ...s, db_estribo: diamBarra(ee.diametro) || s.db_estribo } : s;
+  });
+  const estribos = p.estribos_render.map((er) => {
+    const tr = p.tramos_render[er.tramo_idx];
+    return aplicarEdicionEstribo(er, edicionesEstribos[er.tramo_idx], tr.x_inicio, tr.x_fin);
+  });
+  // Las barras quitadas (cantidad 0 desde «Quitar bastón») dejan de existir en el armado
+  const agregadas = Object.values(ediciones).flatMap((e) => (e.nueva ? [e.nueva] : []));
+  const editado = Object.keys(ediciones).length > 0;
+  const editadas = [...p.barras_despiece, ...agregadas].map((b) => aplicarEdicion(b, ediciones[b.id_barra], p)).filter((b) => b.cantidad > 0);
+  const barras = editado ? anidarGanchos(p, editadas, ediciones) : editadas;
+  const ldBarra = barras.map((b) => {
+    const s = secciones[0];
+    return ldE060(dbMaxBarra(b, ediciones[b.id_barra]), b.cara === "sup" && s.h > 36, s.fc, s.fy) / 100;
+  });
+  // La barra que pasa un apoyo interior termina recta: se desarrolla en Ld hasta su punta, igual que un corte
+  const extremoLibre = (anclaje: string) => anclaje === "recto" || anclaje === "pasante";
+
+  const asEnX = (x: number, cara: Cara): { As: number; capas: number; db: number } => {
+    let As = 0, capas = 1, db = 0;
+    barras.forEach((b, i) => {
+      if (b.cara !== cara || x < b.x_inicio - 1e-9 || x > b.x_fin + 1e-9) return;
+      let f = 1;
+      const Ld = ldBarra[i];
+      if (extremoLibre(b.anclaje_inicio)) f = Math.min(f, (x - b.x_inicio) / Ld);
+      if (extremoLibre(b.anclaje_fin)) f = Math.min(f, (b.x_fin - x) / Ld);
+      f = Math.max(0, Math.min(1, f));
+      As += b.area * f;
+      if (f > 0) {
+        capas = Math.max(capas, b.capa);
+        db = Math.max(db, diamBarra(b.diametro));
+      }
+    });
+    return { As, capas, db };
+  };
+
+  let dcCorte = 0;
+  const curvas = p.curvas_analiticas.map((c) => {
+    const k = c.tramo_idx;
+    const s = secciones[k];
+    const er = estribos[k];
+    const ee = edicionesEstribos[k];
+    const tr = p.tramos_render[k];
+    const detEst = p.detallado?.tramos?.[k]?.estribos;
+
+    const phiSup: number[] = [];
+    const phiInf: number[] = [];
+    const phiVn: number[] = [];
+
+    const Av = er ? er.n_ramas * areaBarra(er.diametro) : 0;
+    const dCorte = detEst?.d_corte ?? peralteEfectivo(cfg, s, 1.588, 1);
+    const phiVc = er?.viga_chata && cfg.viga_chata_sin_vc_estribos
+      ? 0
+      : (detEst?.phi_Vc ?? (PHI_CORTANTE * 0.53 * Math.sqrt(s.fc) * s.b * dCorte) / 1000);
+    const vsMax = detEst?.Vs_max ?? (2.1 * Math.sqrt(s.fc) * s.b * dCorte) / 1000;
+    const loConf = er ? finConfinamiento(er) : 0;
+
+    c.x_global.forEach((x, idx) => {
+      const sup = asEnX(x, "sup");
+      const inf = asEnX(x, "inf");
+      const dS = peralteEfectivo(cfg, s, sup.db, sup.capas);
+      const dI = peralteEfectivo(cfg, s, inf.db, inf.capas);
+      phiSup.push(-phiMnExacto(sup.As, dS, inf.As, s.h - dI, s, cfg.considerar_as_compresion));
+      phiInf.push(phiMnExacto(inf.As, dI, sup.As, s.h - dS, s, cfg.considerar_as_compresion));
+
+      if (ee && er && tr) {
+        const enIzq = er.n_confinados > 0 && x - tr.x_inicio <= loConf + 1e-4;
+        const enDer = !ee.solo_izquierda && er.n_confinados > 0 && tr.x_fin - x <= loConf + 1e-4;
+        const dCara = ee.solo_izquierda ? x - tr.x_inicio : Math.min(x - tr.x_inicio, tr.x_fin - x);
+        const pasoCm = Math.max(2, separacionEstribo(er, dCara) * 100);
+        const vs = Math.min(vsMax, (Av * s.fy * dCorte) / pasoCm / 1000);
+        phiVn.push(((enIzq || enDer) && detEst?.Vc_conf === 0 ? 0 : phiVc) + PHI_CORTANTE * vs);
+      } else {
+        phiVn.push(c.phiVn[idx]);
+      }
+    });
+
+    const phiMin = Math.min(...phiVn);
+    const vuDis = detEst?.Vu_diseno ?? c.Vu_diseno ?? Math.max(...c.Vu.map(Math.abs));
+    if (vuDis > 1e-3) dcCorte = Math.max(dcCorte, phiMin > 1e-6 ? vuDis / phiMin : 99);
+
+    return { ...c, phiMn_sup: phiSup, phiMn_inf: phiInf, phiVn };
+  });
+
+  const ratio = (mu: number, phi: number): number => {
+    const m = Math.abs(mu);
+    if (m < 1e-3) return 0;
+    const f = Math.abs(phi);
+    return f < 1e-6 ? 99 : m / f;
+  };
+  const dcCara: Record<Cara, number> = { sup: 0, inf: 0 };
+  const dcBarra: Record<string, DemandaCapacidad> = {};
+  barras.forEach((b) => {
+    let dc = -1, xc = (b.x_inicio + b.x_fin) / 2, tc = 0, muc = 0, phic = 0;
+    curvas.forEach((c) => c.x_global.forEach((x, k) => {
+      if (x < b.x_inicio || x > b.x_fin) return;
+      const mu = b.cara === "sup" ? c.Mu_neg[k] : c.Mu_pos[k];
+      const phi = b.cara === "sup" ? c.phiMn_sup[k] : c.phiMn_inf[k];
+      const r = ratio(mu, phi);
+      if (r > dc || (r === dc && Math.abs(mu) > muc)) { dc = r; xc = x; tc = c.tramo_idx; muc = Math.abs(mu); phic = Math.abs(phi); }
+    }));
+    const s = secciones[tc] ?? secciones[0];
+    const en = asEnX(xc, b.cara);
+    const d = peralteEfectivo(cfg, s, en.db, en.capas);
+    dcBarra[b.id_barra] = {
+      dc: Math.max(0, dc), cumple: dc <= 1.0 + 1e-3, x: xc, tramo: tc, Mu: muc, phiMn: phic, As_col: en.As,
+      As_req: asRequerido(muc, s.b, d, s.fc, s.fy), d,
+    };
+  });
+  curvas.forEach((c) => c.x_global.forEach((_, k) => {
+    dcCara.sup = Math.max(dcCara.sup, ratio(c.Mu_neg[k], c.phiMn_sup[k]));
+    dcCara.inf = Math.max(dcCara.inf, ratio(c.Mu_pos[k], c.phiMn_inf[k]));
+  }));
+  return { barras, estribos, curvas, dcBarra, dcCara, dcCorte, dcMax: Math.max(dcCara.sup, dcCara.inf, dcCorte), editado };
+}
+
+/** Gancho 90° de cada extremo de la viga con las barras actuales: ldh del más desfavorable y lo disponible en su plano. */
+export function verificarGanchos(p: PayloadDiseno, barras: BarraDespiece[]): Verificacion[] {
+  const s = seccionesDePayload(p)[0];
+  const n = p.apoyos_render.length - 1;
+  return ([[0, true], [n, false]] as const).flatMap(([i, inicio]) => {
+    const a = p.apoyos_render[i];
+    let ldh = 0, disp = a.ancho - REC_ANCLAJE_APOYO;
+    barras.filter((b) => (inicio ? b.gancho_inicio : b.gancho_fin) > 0).forEach((b) => {
+      const db = diamBarra(b.diametro);
+      const ldhB = Math.max(15, 8 * db, (s.fy * db) / (17.2 * Math.sqrt(s.fc))) / 100;
+      const dispB = inicio ? a.x_fin - b.x_inicio : b.x_fin - a.x_inicio;
+      if (ldhB - dispB > ldh - disp) { ldh = ldhB; disp = dispB; }
+    });
+    return [{ ambito: `Apoyo ${i} (${a.label})`, descripcion: "Gancho 90°: ldh ≤ ancho de apoyo − rec", valor: ldh, limite: disp, cumple: ldh <= disp + 1e-9, norma: "E.060 21.5.4", aviso: true }];
+  });
+}
+
+/** Barras que caben en una capa, como ArmaduraRefuerzo.max_barras_capa. */
+export function maxBarrasCapa(s: SeccionTramo, db: number): number {
+  const sep = Math.max(2.5, db, (4 / 3) * 1.905);
+  const util = s.b - 2 * s.rec_libre - 2 * s.db_estribo;
+  return util < db ? 1 : Math.max(2, Math.floor((util + sep) / (db + sep)));
+}
+
+/** Que las barras presentes en las caras y al centro de cada tramo quepan en su capa (E.060 7.6). */
+export function verificarCapas(p: PayloadDiseno, barras: BarraDespiece[], ediciones: Record<string, EdicionBarra>): Verificacion[] {
+  const secs = seccionesDePayload(p);
+  const out: Verificacion[] = [];
+  p.tramos_render.forEach((t, k) => {
+    (["sup", "inf"] as const).forEach((cara) => [1, 2, 3].forEach((capa) => {
+      let peor = 0, limite = 0;
+      [t.x_inicio + 0.005, (t.x_inicio + t.x_fin) / 2, t.x_fin - 0.005].forEach((x) => {
+        const bs = barras.filter((b) => b.cara === cara && b.capa === capa && b.x_inicio <= x && x <= b.x_fin);
+        const cant = bs.reduce((a, b) => a + b.cantidad + (ediciones[b.id_barra]?.cantidad2 ?? 0), 0);
+        const lim = maxBarrasCapa(secs[k], Math.max(0, ...bs.map((b) => dbMaxBarra(b, ediciones[b.id_barra]))));
+        if (bs.length && (!peor || cant - lim > peor - limite)) { peor = cant; limite = lim; }
+      });
+      if (peor > limite) {
+        out.push({ ambito: t.nombre, descripcion: `Barras ${cara}. caben en la capa ${capa}`, valor: peor, limite, cumple: false, norma: "E.060 7.6" });
+      }
+    }));
+  });
+  return out;
+}
+
+/**
+ * Caso de la tabla 9.2 de E.060 para un tramo. `techo`: techo plano (inmediata por CV ≤ l/180) o piso (≤ l/360);
+ * `elementos`: si soporta o está ligado a elementos no estructurales, y si pueden dañarse (Δdif + ΔCV ≤ l/480) o no (≤ l/240).
+ * Sin elementos ligados solo se verifica la inmediata por carga viva.
+ */
+export interface CasoDeflexion { techo: boolean; elementos: "ninguno" | "danables" | "no_danables" }
+
+/** Lo que se verificaba siempre: piso, con elementos que no se dañan (l/360 y l/240). */
+export const CASO_DEFLEXION_INICIAL: CasoDeflexion = { techo: false, elementos: "no_danables" };
+
+/** Divisores de l de las dos verificaciones del caso; null si la diferida no aplica. */
+export function limitesDeflexion(c: CasoDeflexion): { inm: number; dif: number | null } {
+  return { inm: c.techo ? 180 : 360, dif: c.elementos === "danables" ? 480 : c.elementos === "no_danables" ? 240 : null };
+}
+
+/** «Piso · elementos que no se dañan». */
+export function nombreCasoDeflexion(c: CasoDeflexion): string {
+  const el = c.elementos === "danables" ? "elementos que pueden dañarse" : c.elementos === "no_danables" ? "elementos que no se dañan" : "sin elementos ligados";
+  return `${c.techo ? "Techo" : "Piso"} · ${el}`;
+}
+
+/** Deformada del tramo (mm, hacia abajo) en abscisas globales: inmediata por CV, diferida + CV y total a largo plazo. */
+export interface CurvaDeflexion { x: number[]; cv: number[]; dif: number[]; total: number[] }
+
+export interface DeflexionTramo {
+  tramo_idx: number;
+  Ln_m: number;
+  /** Momentos de servicio CM + CV (tonf·m): apoyos y centro. */
+  Ma: number;
+  Mb: number;
+  Ms: number;
+  Mcr: number;
+  Ig: number;
+  /** Inercias fisuradas y efectivas (cm⁴) en apoyo izquierdo, apoyo derecho y centro, con CM + CV. */
+  Icr: [number, number, number];
+  Ie: [number, number, number];
+  Ie_prom: number;
+  /** Extremos continuos que entran en el promedio de Ie (E.060 9.6.2.4). */
+  continuo: [boolean, boolean];
+  lambda: number;
+  delta_cm_mm: number;
+  delta_cv_mm: number;
+  delta_dif_mm: number;
+  /** Δ inmediata de CM + CV más la diferida (mm): referencia, la tabla 9.2 no la limita. */
+  delta_total_mm: number;
+  caso: CasoDeflexion;
+  /** Divisores de l y límites (mm) de la inmediata por CV y de la diferida + CV (null si el caso no la verifica). */
+  den_inm: number;
+  lim_inm_mm: number;
+  den_dif: number | null;
+  lim_dif_mm: number | null;
+  curva: CurvaDeflexion;
+  /** true si el modelo no trae fuerzas por caso y los momentos de servicio se estimaron de Mu. */
+  estimado: boolean;
+  cumple: boolean;
+}
+
+/** Eje neutro e inercia de la sección fisurada transformada: n·As en tracción y (2n − 1)·A's en compresión. */
+export function seccionFisurada(b: number, As: number, AsP: number, d: number, dP: number, n: number): { c: number; Icr: number } {
+  const nt = n * As, nc = (2 * n - 1) * AsP;
+  const c = (-(nc + nt) + Math.sqrt((nc + nt) ** 2 + 2 * b * (nc * dP + nt * d))) / b;
+  return { c, Icr: (b * c ** 3) / 3 + nc * (c - dP) ** 2 + nt * (d - c) ** 2 };
+}
+
+/** Inercia efectiva (E.060 9.6.2.3). */
+export const inerciaEfectiva = (Ma: number, Mcr: number, Ig: number, Icr: number): number => {
+  if (Ma <= Mcr) return Ig;
+  const r3 = (Mcr / Ma) ** 3;
+  return Math.min(Ig, r3 * Ig + (1 - r3) * Icr);
+};
+
+const CV_SOSTENIDA = 0.3;
+const XI_5_ANIOS = 2.0;
+
+/**
+ * Deflexiones en servicio según NTE E.060 9.6.2: Ie por sección crítica con su acero, promedio de 9.6.2.4,
+ * Δi = 5l²/(48 Ec Ie)·[Ms − 0.1(Ma + Mb)] por estado de carga, ξ = 2.0 y CV sostenida = 30 %. Límites de la tabla 9.2.
+ */
+export function verificarDeflexionViga(p: PayloadDiseno, rec: Recalculo, casos: Record<number, CasoDeflexion> = {}): { tramos: DeflexionTramo[]; cumple: boolean } {
+  const secs = seccionesDePayload(p);
+  const cfg = p.viga.config;
+  const tramos: DeflexionTramo[] = rec.curvas.map((c) => {
+    const k = c.tramo_idx;
+    const s = secs[k];
+    const tr = p.tramos_render[k];
+    const Ln_cm = Math.max(50, (tr.x_fin - tr.x_inicio) * 100);
+    const Ec = 15000 * Math.sqrt(s.fc);
+    const n = (s.Es || 2e6) / Ec;
+    const Ig = (s.b * s.h ** 3) / 12;
+    const fr = 2.0 * Math.sqrt(s.fc);
+    const Mcr = (fr * Ig) / (s.h / 2) / 1e5; // tonf-m
+
+    /** Icr en una abscisa con la cara en tracción indicada; d' es el recubrimiento al acero comprimido. */
+    const fisurada = (x: number, traccion: Cara) => {
+      const en = (cara: Cara) => rec.barras.filter((b) => b.cara === cara && b.x_inicio - 1e-6 <= x && x <= b.x_fin + 1e-6);
+      const area = (cara: Cara) => en(cara).reduce((a, b) => a + b.area, 0);
+      const dDe = (cara: Cara) => peralteEfectivo(cfg, s, Math.max(1.27, ...en(cara).map((b) => diamBarra(b.diametro))), Math.max(1, ...en(cara).map((b) => b.capa)));
+      const comp: Cara = traccion === "sup" ? "inf" : "sup";
+      const As = Math.max(0.5, area(traccion)), AsP = area(comp);
+      return { ...seccionFisurada(s.b, As, AsP, dDe(traccion), s.h - dDe(comp), n), As, AsP, d: dDe(traccion) };
+    };
+    const xm = (tr.x_inicio + tr.x_fin) / 2;
+    const f1 = fisurada(tr.x_inicio, "sup"), f2 = fisurada(tr.x_fin, "sup"), f3 = fisurada(xm, "inf");
+
+    // Momentos de servicio por caso en las caras y al centro; sin casos, se estiman de Mu (Ma ≈ Mu/1.5; 65 % CM, 35 % CV)
+    const cm = tr.casos?.CM, cv = tr.casos?.CV, xs = tr.x_casos ?? [];
+    const val = (ys: number[], x: number) => {
+      if (x <= xs[0]) return ys[0];
+      for (let i = 1; i < xs.length; i++) if (x <= xs[i]) return ys[i - 1] + ((ys[i] - ys[i - 1]) * (x - xs[i - 1])) / (xs[i] - xs[i - 1]);
+      return ys[ys.length - 1];
+    };
+    const Ln = tr.x_fin - tr.x_inicio;
+    const estimado = !cm || !cv || xs.length < 2;
+    const momentos = (q: { M_max: number[]; M_min: number[] }) => ({
+      a: Math.max(0, -val(q.M_min, 0)), b: Math.max(0, -val(q.M_min, Ln)), s: Math.max(0, val(q.M_max, Ln / 2)),
+    });
+    const mEst = { a: Math.abs(c.Mu_neg[0]) / 1.5, b: Math.abs(c.Mu_neg[c.Mu_neg.length - 1]) / 1.5, s: Math.max(0.1, ...c.Mu_pos) / 1.5 };
+    const mCM = estimado ? { a: 0.65 * mEst.a, b: 0.65 * mEst.b, s: 0.65 * mEst.s } : momentos(cm);
+    const mCV = estimado ? { a: 0.35 * mEst.a, b: 0.35 * mEst.b, s: 0.35 * mEst.s } : momentos(cv);
+
+    const total = { a: mCM.a + mCV.a, b: mCM.b + mCV.b, s: mCM.s + mCV.s };
+    const continuo: [boolean, boolean] = [total.a > 0.1 * total.s, total.b > 0.1 * total.s];
+    /** Deflexión inmediata (cm) con CM + f·CV. Ie se evalúa con el momento de ese estado de carga. */
+    const estado = (f: number) => {
+      const Ma = mCM.a + f * mCV.a, Mb = mCM.b + f * mCV.b, Ms = mCM.s + f * mCV.s;
+      const Ie: [number, number, number] = [inerciaEfectiva(Ma, Mcr, Ig, f1.Icr), inerciaEfectiva(Mb, Mcr, Ig, f2.Icr), inerciaEfectiva(Ms, Mcr, Ig, f3.Icr)];
+      const prom = continuo[0] && continuo[1] ? (Ie[0] + Ie[1] + 2 * Ie[2]) / 4
+        : continuo[0] ? (Ie[0] + Ie[2]) / 2 : continuo[1] ? (Ie[1] + Ie[2]) / 2 : Ie[2];
+      const Meq = Math.max(0, Ms - 0.1 * ((continuo[0] ? Ma : 0) + (continuo[1] ? Mb : 0))) * 1e5;
+      // Deformada (cm) de un tramo simplemente apoyado con carga uniforme y los momentos de apoyo: al centro da
+      // 5l²/(48 Ec Ie)·[Ms − 0.1(Ma + Mb)], la misma expresión de 9.6.2.4
+      const ma = continuo[0] ? Ma : 0, mb = continuo[1] ? Mb : 0, M0 = Ms + (ma + mb) / 2;
+      const forma = (u: number) => ((Ln_cm * Ln_cm * 1e5) / (Ec * prom))
+        * ((M0 / 3) * (u - 2 * u ** 3 + u ** 4) - (ma / 6) * u * (1 - u) * (2 - u) - (mb / 6) * u * (1 - u) * (1 + u));
+      return { Ie, prom, delta: (5 * Meq * Ln_cm * Ln_cm) / (48 * Ec * prom), forma };
+    };
+    const eCM = estado(0), eTot = estado(1), eSost = estado(CV_SOSTENIDA);
+    const dCv = Math.max(0, eTot.delta - eCM.delta);
+    const lambda = XI_5_ANIOS / (1 + 50 * (f3.AsP / (s.b * f3.d)));
+    const dDif = lambda * eSost.delta + dCv;
+
+    const caso = casos[k] ?? CASO_DEFLEXION_INICIAL, lim = limitesDeflexion(caso);
+    const delta_cv_mm = dCv * 10;
+    const lim_inm_mm = (Ln_cm * 10) / lim.inm;
+    const delta_dif_mm = dDif * 10;
+    const lim_dif_mm = lim.dif ? (Ln_cm * 10) / lim.dif : null;
+    const us = Array.from({ length: 41 }, (_, i) => i / 40);
+    const curva: CurvaDeflexion = { x: us.map((u) => tr.x_inicio + u * Ln), cv: [], dif: [], total: [] };
+    us.forEach((u) => {
+      const cvU = (eTot.forma(u) - eCM.forma(u)) * 10, difU = lambda * eSost.forma(u) * 10;
+      curva.cv.push(cvU);
+      curva.dif.push(difU + cvU);
+      curva.total.push(eTot.forma(u) * 10 + difU);
+    });
+    return {
+      tramo_idx: k,
+      Ln_m: Ln_cm / 100,
+      Ma: total.a, Mb: total.b, Ms: total.s, Mcr, Ig,
+      Icr: [f1.Icr, f2.Icr, f3.Icr],
+      Ie: eTot.Ie, Ie_prom: eTot.prom, continuo, lambda,
+      delta_cm_mm: eCM.delta * 10,
+      delta_cv_mm,
+      delta_dif_mm,
+      delta_total_mm: (eTot.delta + lambda * eSost.delta) * 10,
+      caso, den_inm: lim.inm, lim_inm_mm, den_dif: lim.dif, lim_dif_mm,
+      curva,
+      estimado,
+      cumple: delta_cv_mm <= lim_inm_mm + 1e-3 && (lim_dif_mm === null || delta_dif_mm <= lim_dif_mm + 1e-3),
+    };
+  });
+  return { tramos, cumple: tramos.every((t) => t.cumple) };
+}

@@ -1,0 +1,292 @@
+// Acceso al motor motor. En Electron se usa el proceso Python (IPC por stdin/stdout);
+// en el navegador (npm run dev) se usan los JSON precalculados de public/demo (config por defecto).
+
+import type {
+  ArmadoFijo, CasosEtabs, ConfigProyecto, ConfiguracionArmado, Edificio, EstilosCad, OpcionesImportar, PayloadDiseno, ResumenDisenoViga,
+  SistemaEstructural,
+} from "../types/beamDTO";
+import type { ArmadoSeccion, ConfiguracionColumnas, DisenoColumnas, EdicionColumna, ElementoAdicional, EstribosColumna, ResultadoColumna } from "../types/columnaDTO";
+import type { CargaMuro, CurvaMC, MaterialesMuro, OpcionesArmadoMuro, OpcionesMuro, PierLista, ResultadoMuro, SeccionMuro } from "../types/muroDTO";
+import type { PlanoMuro } from "../lib/planoMuro";
+import type { ConfiguracionCimentacion, ModeloCimentacionMotor, ResultadoCimentacion } from "../types/cimentacionDTO";
+export type { ResultadoColumna };
+
+interface PuenteElectron {
+  isElectron: true;
+  call: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+  guardarArchivo?: (nombre: string, contenido: string, filtro: { nombre: string; extensiones: string[] }) => Promise<string | null>;
+  abrirArchivo?: (filtro: { nombre: string; extensiones: string[] }) => Promise<{ ruta: string; contenido: string } | null>;
+  escribirArchivo?: (ruta: string, contenido: string) => Promise<string>;
+  alProgreso?: (cb: (m: { hecho: number; total: number; texto: string }) => void) => void;
+  window: { minimize: () => void; toggleMaximize: () => void; close: () => void };
+}
+
+declare global {
+  interface Window {
+    structuralBeam?: PuenteElectron;
+  }
+}
+
+export type ModoBackend = "electron" | "navegador";
+export type FuenteModelo = "demo" | "etabs" | "etabs_json";
+
+const puente = (): PuenteElectron | undefined => window.structuralBeam;
+
+export const modoBackend = (): ModoBackend => (puente() ? "electron" : "navegador");
+
+async function llamar<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  const p = puente();
+  if (!p) throw new Error("Backend Python no disponible en modo navegador.");
+  return (await p.call(method, params)) as T;
+}
+
+async function json<T>(ruta: string): Promise<T> {
+  const r = await fetch(ruta);
+  if (!r.ok) throw new Error(`No se pudo leer ${ruta} (${r.status}). Ejecute 'npm run snapshot'.`);
+  return (await r.json()) as T;
+}
+
+/** `sistemas`: pórticos que no se diseñan con el sistema de su dirección (solo gravedad), ver lib/sistemaViga. */
+const paramsConfig = (c: ConfigProyecto, sistemas?: Record<string, SistemaEstructural>) =>
+  ({ config: c.armado, sistema_x: c.sistema_x, sistema_y: c.sistema_y, sistemas: sistemas ?? {} });
+
+export interface ParamsCimentacion {
+  modelo: ModeloCimentacionMotor; config: ConfiguracionCimentacion; huellas: Record<string, [number, number][]>;
+}
+
+export const backend = {
+  async configDefault(): Promise<ConfiguracionArmado> {
+    return modoBackend() === "electron" ? llamar("config_default") : json("./demo/config_default.json");
+  },
+
+  /** etabs: modelo abierto en ETABS (o .EDB / .json en `op.ruta`); etabs_json: última extracción guardada. */
+  async cargarModelo(fuente: FuenteModelo, op: OpcionesImportar = {}): Promise<Edificio> {
+    if (modoBackend() === "electron") return llamar("cargar_modelo", { fuente, ...op });
+    // Navegador: último modelo de ETABS exportado (solo geometría y fuerzas; el diseño requiere la app de escritorio)
+    if (fuente !== "demo") return json("./etabs/edificio_etabs.json");
+    return json("./demo/edificio.json");
+  },
+
+  async etabsDetectar(): Promise<{ comtypes: boolean; archivo_abierto: string | null; ultimo_modelo: string | null }> {
+    if (modoBackend() !== "electron") return { comtypes: false, archivo_abierto: null, ultimo_modelo: null };
+    return llamar("etabs_detectar");
+  },
+
+  async autocadEstilos(capas: string[], estiloTexto: string): Promise<{
+    leido: boolean; mensaje: string; capas: { nombre: string; color: number; linetype: string; lineweight: number | null }[];
+    texto?: { fuente?: string; factor_ancho?: number };
+  }> {
+    if (modoBackend() !== "electron") return { leido: false, mensaje: "Leer estilos de AutoCAD requiere la app de escritorio.", capas: [] };
+    return llamar("autocad_estilos", { capas, estilo_texto: estiloTexto });
+  },
+
+  async etabsCasos(ruta?: string): Promise<CasosEtabs> {
+    return llamar("etabs_casos", { ruta: ruta || null });
+  },
+
+  /** armadoFijo: barras fijadas y zonas prohibidas del lápiz mágico (solo en la app de escritorio). */
+  async disenarViga(id: string, cfg: ConfigProyecto, armadoFijo?: ArmadoFijo, sistemas?: Record<string, SistemaEstructural>): Promise<PayloadDiseno> {
+    if (modoBackend() === "electron") return llamar("disenar_viga", { id_viga: id, ...paramsConfig(cfg, sistemas), armado_fijo: armadoFijo ?? null });
+    return json(`./demo/diseno/${id}.json`);
+  },
+
+  async disenarGrupo(ids: string[], cfg: ConfigProyecto, armadoFijo?: ArmadoFijo, sistemas?: Record<string, SistemaEstructural>): Promise<PayloadDiseno> {
+    if (modoBackend() === "electron") return llamar("disenar_grupo", { ids, ...paramsConfig(cfg, sistemas), armado_fijo: armadoFijo ?? null });
+    return json(`./demo/diseno/${ids[0]}.json`);
+  },
+
+  async disenarTodo(ids: string[], cfg: ConfigProyecto, grupos: string[][] = [], sistemas?: Record<string, SistemaEstructural>): Promise<ResumenDisenoViga[]> {
+    if (modoBackend() === "electron") return llamar("disenar_todo", { ...paramsConfig(cfg, sistemas), grupos });
+    const pls = await Promise.all(ids.map((id) => json<PayloadDiseno>(`./demo/diseno/${id}.json`)));
+    return pls.map((pl) => ({
+      id_viga: pl.id_viga, aprobado: pl.resumen_diseno.aprobado,
+      fallan: pl.resumen_diseno.resumen_verificaciones.fallan, total: pl.resumen_diseno.resumen_verificaciones.total,
+      advertencias: pl.resumen_diseno.advertencias.length,
+      corridas: { sup: pl.resumen_diseno.corridas.sup.texto, inf: pl.resumen_diseno.corridas.inf.texto },
+    }));
+  },
+
+  // ---- Columnas
+  async configColumnasDefault(): Promise<ConfiguracionColumnas> {
+    return modoBackend() === "electron" ? llamar("config_columnas_default") : json("./demo/config_columnas_default.json");
+  },
+
+  /** Diseño completo de una columna; con `edicion` se rediseña con el armado y las grapas del usuario. */
+  async disenarColumna(id: string, cfg: ConfiguracionColumnas, edicion?: EdicionColumna, completo = true): Promise<ResultadoColumna> {
+    if (modoBackend() === "electron") {
+      return llamar("disenar_columna", { id, config_columnas: cfg, armado: edicion?.armado ?? null, adicionales: edicion?.adicionales ?? null, estribos: edicion?.estribos ?? null, completo });
+    }
+    return json(`./demo/columnas/${id}.json`);
+  },
+
+  /** Vista previa del editor: sección armada y Ash, sin diagramas ni verificaciones. */
+  /** Estribos complementarios y grapas propuestos para el armado (y el estribo, si debe subir a Ø1/2"). */
+  async proponerTransversalColumna(id: string, cfg: ConfiguracionColumnas, armado: ArmadoSeccion, estribos?: EstribosColumna):
+    Promise<{ adicionales: ElementoAdicional[]; armado: ArmadoSeccion | null; faltan: string[] }> {
+    return llamar("proponer_transversal_columna", { id, config_columnas: cfg, armado, estribos: estribos ?? null });
+  },
+
+  async seccionColumna(id: string, cfg: ConfiguracionColumnas, edicion?: EdicionColumna): Promise<Pick<ResultadoColumna, "seccion" | "ash" | "adicionales">> {
+    return llamar("seccion_columna", { id, config_columnas: cfg, armado: edicion?.armado ?? null, adicionales: edicion?.adicionales ?? null });
+  },
+
+  async disenarColumnas(cfg: ConfiguracionColumnas, ediciones: Record<string, EdicionColumna>, nivel?: string, grupo?: string): Promise<DisenoColumnas> {
+    if (modoBackend() === "electron") {
+      const armados: Record<string, unknown> = {}, adicionales: Record<string, unknown> = {}, estribos: Record<string, unknown> = {};
+      Object.entries(ediciones).forEach(([g, e]) => { if (e.armado) armados[g] = e.armado; if (e.adicionales) adicionales[g] = e.adicionales; if (e.estribos) estribos[g] = e.estribos; });
+      return llamar("disenar_columnas", { config_columnas: cfg, nivel: nivel ?? null, armados, adicionales, grupo: grupo ?? null, estribos });
+    }
+    const d = await json<DisenoColumnas>("./demo/columnas/_todas.json");
+    if (!nivel) return d;
+    const ids = new Set(d.resumen.filter((r) => r.nivel === nivel).map((r) => r.id));
+    return { resumen: d.resumen.filter((r) => ids.has(r.id)), errores: d.errores, armado3d: Object.fromEntries(Object.entries(d.armado3d).filter(([k]) => ids.has(k))) };
+  },
+
+  /** Cuadro de columnas en AutoCAD con los diseños ya calculados en la sesión (por id). */
+  async enviarAutocadColumnas(ids: string[], estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string }> {
+    if (modoBackend() !== "electron") {
+      return { generado: false, mensaje: "Enviar a AutoCAD solo está disponible en la app de escritorio (Electron)." };
+    }
+    return llamar("enviar_autocad_columnas", { ids, estilos_cad: estilos ?? null });
+  },
+
+  /** Cuadro de columnas como texto .dxf (sin AutoCAD). */
+  async exportarDxfColumnas(ids: string[], estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string; contenido?: string }> {
+    if (modoBackend() !== "electron") return { generado: false, mensaje: "Guardar .dxf solo está disponible en la app de escritorio (Electron)." };
+    return llamar("exportar_dxf_columnas", { ids, estilos_cad: estilos ?? null });
+  },
+
+  /** Cuadro de placas en AutoCAD: cada placa va como el plano de su vista AUTOCAD (lib/planoMuro.ts). */
+  async enviarAutocadMuros(planos: PlanoMuro[], estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string }> {
+    if (modoBackend() !== "electron") {
+      return { generado: false, mensaje: "Enviar a AutoCAD solo está disponible en la app de escritorio (Electron)." };
+    }
+    return llamar("enviar_autocad_muros", { planos, estilos_cad: estilos ?? null });
+  },
+
+  /** Cuadro de placas como texto .dxf (sin AutoCAD). */
+  async exportarDxfMuros(planos: PlanoMuro[], estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string; contenido?: string }> {
+    if (modoBackend() !== "electron") return { generado: false, mensaje: "Guardar .dxf solo está disponible en la app de escritorio (Electron)." };
+    return llamar("exportar_dxf_muros", { planos, estilos_cad: estilos ?? null });
+  },
+
+  /** Guarda un archivo de texto (IFC): diálogo nativo en Electron, descarga en el navegador. */
+  async guardarArchivo(nombre: string, contenido: string, filtro: { nombre: string; extensiones: string[] }): Promise<string | null> {
+    const p = puente();
+    if (p?.guardarArchivo) return p.guardarArchivo(nombre, contenido, filtro);
+    const url = URL.createObjectURL(new Blob([contenido], { type: "application/octet-stream" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = nombre;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return nombre;
+  },
+
+  /** Elige y lee un archivo de texto: diálogo nativo en Electron, selector del navegador si no. */
+  async abrirArchivo(filtro: { nombre: string; extensiones: string[] }): Promise<{ ruta: string; contenido: string } | null> {
+    const p = puente();
+    if (p?.abrirArchivo) return p.abrirArchivo(filtro);
+    return new Promise((resolve) => {
+      const i = document.createElement("input");
+      i.type = "file";
+      i.accept = filtro.extensiones.map((e) => `.${e}`).join(",");
+      i.onchange = () => {
+        const f = i.files?.[0];
+        if (!f) { resolve(null); return; }
+        void f.text().then((contenido) => resolve({ ruta: f.name, contenido }));
+      };
+      i.click();
+    });
+  },
+
+  /** Guarda sobre un archivo ya elegido. */
+  async escribirArchivo(ruta: string, contenido: string): Promise<string | null> {
+    const p = puente();
+    return p?.escribirArchivo ? p.escribirArchivo(ruta, contenido) : null;
+  },
+
+  /** Deja en el motor el modelo de un proyecto guardado. */
+  async restaurarModelo(edificio: Edificio): Promise<void> {
+    if (modoBackend() === "electron") await llamar("restaurar_modelo", { edificio });
+  },
+
+  alProgreso(cb: (m: { hecho: number; total: number; texto: string }) => void): void {
+    puente()?.alProgreso?.(cb);
+  },
+
+  async enviarAutocadVigas(payloads: PayloadDiseno[]): Promise<{ generado: boolean; mensaje: string }> {
+    return llamar("enviar_autocad_vigas", { payloads });
+  },
+  async exportarDxfVigas(payloads: PayloadDiseno[]): Promise<{ generado: boolean; mensaje: string; contenido?: string }> {
+    return llamar("exportar_dxf_vigas", { payloads });
+  },
+  async enviarAutocad(payload: PayloadDiseno): Promise<{ generado: boolean; mensaje: string }> {
+    if (modoBackend() !== "electron") {
+      return { generado: false, mensaje: "Enviar a AutoCAD solo está disponible en la app de escritorio (Electron)." };
+    }
+    return llamar("enviar_autocad", { payload });
+  },
+
+  /** Plano de la viga como texto .dxf (sin AutoCAD). */
+  async exportarDxf(payload: PayloadDiseno): Promise<{ generado: boolean; mensaje: string; contenido?: string }> {
+    if (modoBackend() !== "electron") return { generado: false, mensaje: "Guardar .dxf solo está disponible en la app de escritorio (Electron)." };
+    return llamar("exportar_dxf", { payload });
+  },
+
+  // ---------------------------------------------------------------- muros (placas)
+  /** Sección de un pier («nivel|label») con armado automático y cargas de ejemplo. Requiere la app de escritorio. */
+  /** `materiales`: con ellos el motor propone el estribo de cada zona de borde que cumple. */
+  async muroSeccion(id: string, armado?: Partial<OpcionesArmadoMuro>, angulo?: number | null, materiales?: MaterialesMuro): Promise<{ seccion: SeccionMuro; cargas_demo: CargaMuro[]; hm: number }> {
+    return llamar("muro_seccion", { id, armado, angulo: angulo ?? null, materiales: materiales ?? null });
+  },
+  /** Sección dibujada en la app (paños en cm) con armado automático, sin ETABS. */
+  /** Diseño inicial con las cargas: bordes por flexocompresión, malla por corte, estribos y grapas (motor: proponer_muro). */
+  async muroProponer(seccion: SeccionMuro, materiales: MaterialesMuro, cargas: CargaMuro[], opciones: Partial<OpcionesMuro>,
+                     armado?: Partial<OpcionesArmadoMuro>): Promise<{ seccion: SeccionMuro }> {
+    return llamar("muro_proponer", { seccion, materiales, cargas, opciones, armado: armado ?? null });
+  },
+  async muroSeccionLibre(paneles: { id: string; x1: number; y1: number; x2: number; y2: number; t: number }[], armado?: Partial<OpcionesArmadoMuro>,
+                         materiales?: MaterialesMuro, nombre?: string): Promise<{ seccion: SeccionMuro }> {
+    return llamar("muro_seccion_libre", { paneles, armado, materiales: materiales ?? null, nombre: nombre ?? "" });
+  },
+  /** Contorno (unión de paños) y centroide de una sección editada, conservando su armado. */
+  async muroGeometria(seccion: SeccionMuro): Promise<{ seccion: SeccionMuro }> {
+    return llamar("muro_geometria", { seccion });
+  },
+  // Cimentación: modelo dibujado, configuración y huellas físicas de las columnas de la base
+  async cimentacionVerificar(p: ParamsCimentacion): Promise<ResultadoCimentacion> {
+    return llamar("cimentacion_verificar", { ...p });
+  },
+  async cimentacionProponer(p: ParamsCimentacion): Promise<{ modelo: ModeloCimentacionMotor; resultado: ResultadoCimentacion }> {
+    return llamar("cimentacion_proponer", { ...p });
+  },
+  async cimentacionOptimizar(p: ParamsCimentacion): Promise<{ modelo: ModeloCimentacionMotor; resultado: ResultadoCimentacion }> {
+    return llamar("cimentacion_optimizar", { ...p });
+  },
+  async cimentacionExportarSafe(p: ParamsCimentacion & { modo: "completo" | "cargas" }): Promise<{ exportado: boolean; mensaje: string; avisos?: string[] }> {
+    return llamar("cimentacion_exportar_safe", { ...p });
+  },
+  async enviarAutocadCimentacion(plano: PlanoMuro, estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string }> {
+    return llamar("enviar_autocad_cimentacion", { plano, estilos_cad: estilos ?? null });
+  },
+  async exportarDxfCimentacion(plano: PlanoMuro, estilos?: EstilosCad): Promise<{ generado: boolean; mensaje: string; contenido?: string }> {
+    return llamar("exportar_dxf_cimentacion", { plano, estilos_cad: estilos ?? null });
+  },
+  async murosLista(): Promise<PierLista[]> {
+    return llamar("muros_lista");
+  },
+  async disenarMuro(seccion: SeccionMuro, materiales: MaterialesMuro, cargas: CargaMuro[], opciones: Partial<OpcionesMuro>,
+                    mc?: { P: number; theta: number }): Promise<ResultadoMuro> {
+    return llamar("disenar_muro", { seccion, materiales, cargas, opciones, mc });
+  },
+  async muroCurvaMC(seccion: SeccionMuro, materiales: MaterialesMuro, P: number, theta: number): Promise<CurvaMC> {
+    return llamar("muro_curva_mc", { seccion, materiales, P, theta });
+  },
+  async muroEnviarSap(seccion: SeccionMuro, materiales: MaterialesMuro, nombre: string): Promise<{ seccion: string; barras: number; fallas: number; modelo: string; materiales_sap: Record<string, Record<string, number>> }> {
+    return llamar("muro_enviar_sap", { seccion, materiales, nombre });
+  },
+  async muroCargasEtabs(id: string, combos?: string[]): Promise<{ cargas: CargaMuro[]; angulo: number | null; combos: string[] }> {
+    return llamar("muro_cargas_etabs", { id, combos });
+  },
+};

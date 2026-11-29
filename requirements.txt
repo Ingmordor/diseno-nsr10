@@ -1,0 +1,9 @@
+numpy>=2.0
+scipy>=1.13
+shapely>=2.0
+matplotlib>=3.8
+# Planos .dxf en memoria (exportación rápida a AutoCAD)
+ezdxf>=1.4
+# Conexión en vivo con ETABS, SAP2000 y AutoCAD (Windows)
+comtypes>=1.4
+pywin32>=306

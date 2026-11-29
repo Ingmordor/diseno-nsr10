@@ -1,0 +1,432 @@
+import { create } from "zustand";
+import { backend, modoBackend } from "../api/backend";
+import type {
+  Armado3DColumna, ConfiguracionColumnas, EdicionColumna, EstribosColumna, ResultadoColumna, ResumenColumna,
+} from "../types/columnaDTO";
+
+/** Pestaña interna del panel «Columna». */
+export type PestanaColumna = "pm" | "mxmy" | "cortante" | "elevacion" | "verificaciones";
+/** Herramienta del editor de sección: seleccionar lo dibujado o agregar una pieza transversal. */
+export type HerramientaSeccion = "seleccion" | "estribo" | "grapa" | "rombo";
+
+const CONFIG_INICIAL: ConfiguracionColumnas = {
+  sistema_x: "SPE", sistema_y: "SPE", fc: 210, fy: 4200, recubrimiento: 4, estribo: 'Ø3/8"', rho_inicial: 0.01,
+  criterio_dc: "RADIAL", norma_diagrama: "ACI318", empalme: false, confinar_toda: false, compartir_armado: "no",
+  tramos_pisos: [], pisos_tipicos: {}, secciones_uniformes: [], pisos_tipicos_columna: {}, h_viga_defecto: 0.6, paso_estribos: 2.5,
+};
+
+/** Estado a mostrar: la falta de refuerzo transversal va aparte de una falla de resistencia a flexocompresión. */
+type EstadoDe = { id?: string; cumple: boolean; estado_global?: string; fallan?: string[]; falta_transversal?: string[] };
+
+/** Estado sin contar las alertas ignoradas por el usuario. */
+export function estadoEfectivo(q: EstadoDe): "cumple" | "falta_transversal" | "no_cumple" {
+  if (q.cumple) return "cumple";
+  const ign = q.id ? useColumnStore.getState().ignoradas[q.id] : undefined;
+  if (!ign?.length || !q.fallan?.length) return q.estado_global === "falta_transversal" ? "falta_transversal" : "no_cumple";
+  const vivas = q.fallan.filter((n) => !ign.includes(n));
+  if (!vivas.length) return "cumple";
+  return vivas.every((n) => q.falta_transversal?.includes(n)) ? "falta_transversal" : "no_cumple";
+}
+
+export const estadoColumna = (q: EstadoDe): { texto: string; clase: string } => {
+  const e = estadoEfectivo(q);
+  return e === "cumple" ? { texto: q.cumple ? "Cumple" : "Cumple (alertas ignoradas)", clase: q.cumple ? "text-[var(--sb-ok)]" : "text-[var(--sb-text-dim)]" }
+    : e === "falta_transversal" ? { texto: "Falta refuerzo transversal", clase: "text-[var(--sb-label-orange)]" }
+    : { texto: "No cumple", clase: "text-[var(--sb-fail)]" };
+};
+
+/** Pestaña donde se ve cada verificación. */
+const PESTANA_ALERTA: [RegExp, PestanaColumna][] = [
+  [/^Flexocompresión/, "pm"], [/^(Cortante|Nudo|Ash|So |S colocado|Longitud|Empalme|Separación de estribos|Zuncho)/, "elevacion"],
+];
+
+interface EstadoColumnas {
+  config: ConfiguracionColumnas;
+  columnaActiva: string | null;
+  columnaHover: string | null;
+  disenos: Record<string, ResultadoColumna>;
+  resumen: Record<string, ResumenColumna>;
+  armado3d: Record<string, Armado3DColumna>;
+  errores: Record<string, string>;
+  /** Armado y grapas editados por grupo de armado (compartido entre pisos según la configuración). */
+  ediciones: Record<string, EdicionColumna>;
+  /** Columnas con el armado cambiado y sin calcular: sus resultados son del armado anterior. */
+  pendiente: Record<string, boolean>;
+  historial: Record<string, { pasado: EdicionColumna[]; futuro: EdicionColumna[] }>;
+  pestana: PestanaColumna;
+  herramienta: HerramientaSeccion;
+  /** Muestra la separación libre entre barras vecinas sobre la sección. */
+  verSeparacion: boolean;
+  /** Capa de visualización de la sección: «armado» (edición), «seccion» (limpia) o «cad» (como el plano de AutoCAD). */
+  capaSeccion: CapaSeccion;
+  setCapaSeccion: (c: CapaSeccion) => void;
+  ocupado: boolean;
+  /** Verificaciones que el usuario ignoró, por columna: siguen a la vista apagadas y ya no cuentan como error. */
+  ignoradas: Record<string, string[]>;
+  /** Verificación señalada en los dibujos. */
+  alerta: string | null;
+
+  inicializar: () => Promise<void>;
+  reiniciar: () => void;
+  setPestana: (p: PestanaColumna) => void;
+  setHerramienta: (h: HerramientaSeccion) => void;
+  toggleSeparacion: () => void;
+  setHover: (id: string | null) => void;
+  alternarIgnorada: (id: string, nombre: string) => void;
+  /** Señala la verificación en los dibujos y abre la pestaña donde se ve; otra vez, la apaga. */
+  setAlerta: (nombre: string | null) => void;
+  /** Distribución de estribos del grupo (sin argumento, vuelve a la propuesta) y recalcula la columna. */
+  editarEstribos: (e?: EstribosColumna) => Promise<void>;
+  seleccionar: (id: string) => Promise<ResultadoColumna | undefined>;
+  disenarTodas: (nivel?: string) => Promise<string>;
+  editar: (e: EdicionColumna) => Promise<void>;
+  /** Calcula la columna activa con el armado editado y verifica las demás de su grupo; devuelve el resumen. */
+  calcular: () => Promise<string>;
+  /**
+   * Recalcula, con su edición vigente, cada grupo de armado que tenga columnas pendientes (armado cambiado sin
+   * «Calcular»), para que el plano de AutoCAD salga con lo que se ve en pantalla. Devuelve cuántas columnas recalculó.
+   */
+  calcularPendientes: () => Promise<number>;
+  /** Genera la superficie de la columna activa si aún no se generó (pestañas 3D y Mx-My, memoria). */
+  completar: () => Promise<void>;
+  restablecer: () => Promise<void>;
+  /** Propone estribos complementarios y grapas para el armado vigente (soporte lateral, Ash y cortante) y calcula. */
+  proponerTransversal: () => Promise<string>;
+  deshacer: () => Promise<void>;
+  rehacer: () => Promise<void>;
+  aplicarConfig: (c: ConfiguracionColumnas) => Promise<void>;
+  /**
+   * Pisos donde la columna activa lleva el mismo armado (incluye el suyo): pasa a ser la columna patrón de esos pisos.
+   * Se quitan de sus grupos anteriores; los demás grupos marcados siguen igual.
+   */
+  marcarPisosTipicos: (niveles: string[]) => Promise<string>;
+}
+
+const resumenDe = (r: ResultadoColumna): ResumenColumna => ({
+  id: r.id, label: r.label, nivel: r.nivel, cumple: r.cumple, dc_max: r.estado.dc_max, dc_flexion: r.estado.dc_flexion,
+  dc_corte: r.estado.dc_corte, texto_acero: r.seccion.texto_acero, designacion: r.seccion.designacion,
+  estribos: r.estado.estribos, rho: r.seccion.rho, grupo_armado: r.grupo_armado, extremo: r.extremo,
+  estado_global: r.estado_global, falta_transversal: r.falta_transversal, fallan: r.fallan, completo: r.completo,
+});
+
+/** Refuerzo 3D a partir del resultado completo (igual que columnas_engine.armado_3d). */
+export const armado3DDe = (r: ResultadoColumna): Armado3DColumna => ({
+  id: r.id, label: r.label, nivel: r.nivel, x: r.x, y: r.y, angulo: r.angulo, hn: r.hn, h_viga: r.h_viga, cumple: r.cumple,
+  barras: r.seccion.barras.map((b) => [b.x, b.y, b.db]),
+  piezas: r.seccion.piezas.map((p) => ({ db: p.db, cerrada: p.cerrada, tipo: p.tipo, puntos: p.puntos })),
+  perimetrales: r.seccion.piezas.flatMap((p, i) => (["E", "C", "Z"].includes(p.tipo) ? [i] : [])),
+  posiciones: r.confinamiento.posiciones, posiciones_nudo: r.confinamiento.posiciones_nudo,
+  zuncho: r.confinamiento.zuncho, So: r.confinamiento.So,
+});
+
+export type CapaSeccion = "armado" | "cad";
+/** Capa con la que se abre la sección: ARMADO (la de trabajo); AUTOCAD se elige en el panel. */
+function capaInicial(): CapaSeccion {
+  return "armado";
+}
+
+export const useColumnStore = create<EstadoColumnas>((set, get) => {
+  /** Rediseña la columna activa con la edición de su grupo (las demás del grupo se marcan pendientes). */
+  const redisenarActiva = async (completo = true): Promise<void> => {
+    const { columnaActiva: id, disenos, config, ediciones } = get();
+    if (!id) return;
+    const g = disenos[id]?.grupo_armado;
+    set({ ocupado: true });
+    try {
+      const r = await backend.disenarColumna(id, config, g ? ediciones[g] : undefined, completo);
+      // Las columnas del mismo grupo comparten armado: su diseño anterior ya no vale
+      const otros = Object.values(get().disenos).filter((d) => d.grupo_armado === g && d.id !== id).map((d) => d.id);
+      set((s) => {
+        const dis = { ...s.disenos, [id]: r };
+        otros.forEach((k) => delete dis[k]);
+        const pendiente = { ...s.pendiente };
+        delete pendiente[id];
+        return { disenos: dis, pendiente, resumen: { ...s.resumen, [id]: resumenDe(r) }, armado3d: { ...s.armado3d, [id]: armado3DDe(r) } };
+      });
+    } finally {
+      set({ ocupado: false });
+    }
+  };
+
+  /** Cada cambio del armado solo redibuja la sección; los cálculos pesados esperan al botón «Calcular». */
+  const previsualizar = async (): Promise<void> => {
+    const { columnaActiva: id, disenos, config, ediciones } = get();
+    const r = id ? disenos[id] : undefined;
+    if (!id || !r) return;
+    const p = await backend.seccionColumna(id, config, ediciones[r.grupo_armado]);
+    set((s) => ({ disenos: { ...s.disenos, [id]: { ...s.disenos[id], ...p } }, pendiente: { ...s.pendiente, [id]: true } }));
+  };
+
+  const conHistorial = (g: string, nueva: EdicionColumna) => {
+    const { historial, ediciones } = get();
+    const h = historial[g] ?? { pasado: [], futuro: [] };
+    return {
+      ediciones: { ...ediciones, [g]: nueva },
+      historial: { ...historial, [g]: { pasado: [...h.pasado, ediciones[g] ?? {}].slice(-50), futuro: [] } },
+    };
+  };
+
+  const grupoActivo = (): string | null => {
+    const { columnaActiva: id, disenos } = get();
+    return id ? disenos[id]?.grupo_armado ?? null : null;
+  };
+
+  return {
+    config: CONFIG_INICIAL,
+    columnaActiva: null,
+    columnaHover: null,
+    disenos: {},
+    resumen: {},
+    armado3d: {},
+    errores: {},
+    ediciones: {},
+    pendiente: {},
+    historial: {},
+    pestana: "pm",
+    herramienta: "seleccion",
+    verSeparacion: false,
+    capaSeccion: capaInicial(),
+    ocupado: false,
+    ignoradas: {},
+    alerta: null,
+
+    inicializar: async () => {
+      try {
+        const c = await backend.configColumnasDefault();
+        set({ config: { ...CONFIG_INICIAL, ...c } });
+      } catch { /* demo sin snapshot de columnas: valores iniciales */ }
+    },
+    reiniciar: () => set({ columnaActiva: null, columnaHover: null, disenos: {}, resumen: {}, armado3d: {}, errores: {}, ediciones: {}, pendiente: {}, historial: {}, ignoradas: {}, alerta: null }),
+    setPestana: (pestana) => set({ pestana }),
+    setHerramienta: (herramienta) => set({ herramienta }),
+    toggleSeparacion: () => set((s) => ({ verSeparacion: !s.verSeparacion })),
+    setCapaSeccion: (capaSeccion) => {
+      set({ capaSeccion });
+    },
+    setHover: (columnaHover) => set({ columnaHover }),
+    alternarIgnorada: (id, nombre) => set((s) => {
+      const lista = s.ignoradas[id] ?? [];
+      return { ignoradas: { ...s.ignoradas, [id]: lista.includes(nombre) ? lista.filter((q) => q !== nombre) : [...lista, nombre] } };
+    }),
+    setAlerta: (nombre) => set((s) => {
+      if (!nombre || s.alerta === nombre) return { alerta: null };
+      const destino = PESTANA_ALERTA.find(([p]) => p.test(nombre))?.[1];
+      return { alerta: nombre, pestana: destino ?? s.pestana };
+    }),
+    editarEstribos: async (e) => {
+      const g = grupoActivo();
+      if (!g) return;
+      if (modoBackend() !== "electron") throw new Error("Editar los estribos de columnas requiere la app de escritorio (motor Python).");
+      const id = get().columnaActiva;
+      const r = id ? get().disenos[id] : undefined;
+      const { ediciones, historial } = get();
+      set(conHistorial(g, { armado: r?.seccion.armado, adicionales: r?.adicionales, ...(ediciones[g] ?? {}), estribos: e }));
+      try {
+        await redisenarActiva(r?.completo !== false);
+      } catch (err) {
+        set({ ediciones, historial });
+        throw err;
+      }
+    },
+
+    seleccionar: async (id) => {
+      set({ columnaActiva: id, alerta: null });
+      const previo = get().disenos[id];
+      if (previo) return previo;
+      set({ ocupado: true });
+      try {
+        // el grupo se conoce tras el primer diseño; si ya hay una edición de ese grupo se rediseña con ella
+        // Al abrirla no se genera la superficie, salvo que «Diseñar todas» ya la haya verificado con ella
+        const completo = get().resumen[id]?.completo === true;
+        let r = await backend.disenarColumna(id, get().config, undefined, completo);
+        const ed = get().ediciones[r.grupo_armado];
+        if (ed && modoBackend() === "electron") r = await backend.disenarColumna(id, get().config, ed, completo);
+        set((s) => ({ disenos: { ...s.disenos, [id]: r }, resumen: { ...s.resumen, [id]: resumenDe(r) }, armado3d: { ...s.armado3d, [id]: armado3DDe(r) } }));
+        return r;
+      } catch (e) {
+        set((s) => ({ errores: { ...s.errores, [id]: e instanceof Error ? e.message : String(e) } }));
+        throw e;
+      } finally {
+        set({ ocupado: false });
+      }
+    },
+
+    disenarTodas: async (nivel) => {
+      set({ ocupado: true });
+      try {
+        const d = await backend.disenarColumnas(get().config, get().ediciones, nivel);
+        const resumen = Object.fromEntries(d.resumen.map((r) => [r.id, r]));
+        // Los resultados en caché de las columnas recalculadas ya no valen: el panel activo se vuelve a pedir
+        const activa = get().columnaActiva;
+        set((s) => {
+          const disenos = { ...s.disenos }, pendiente = { ...s.pendiente };
+          d.resumen.forEach((r) => { delete disenos[r.id]; delete pendiente[r.id]; });
+          return { disenos, pendiente, resumen: { ...s.resumen, ...resumen }, armado3d: { ...s.armado3d, ...d.armado3d }, errores: d.errores };
+        });
+        if (activa && resumen[activa]) await get().seleccionar(activa);
+        const faltan = d.resumen.filter((r) => r.estado_global === "falta_transversal").length;
+        const fallan = d.resumen.filter((r) => !r.cumple && r.estado_global !== "falta_transversal").length;
+        const nErr = Object.keys(d.errores).length;
+        return `${d.resumen.length} columnas diseñadas${nivel ? ` en ${nivel}` : ""}: ${d.resumen.length - fallan - faltan} cumplen, ` +
+          `${faltan} con falta de refuerzo transversal, ${fallan} no cumplen` +
+          (nErr ? ` · ${nErr} sin diseñar (${Object.values(d.errores)[0]})` : "");
+      } finally {
+        set({ ocupado: false });
+      }
+    },
+
+    editar: async (e) => {
+      const g = grupoActivo();
+      if (!g) return;
+      if (modoBackend() !== "electron") throw new Error("Editar el armado de columnas requiere la app de escritorio (motor Python).");
+      const id = get().columnaActiva;
+      const armado = id ? get().disenos[id]?.seccion.armado : undefined;
+      const { ediciones, historial } = get();
+      set(conHistorial(g, { armado, adicionales: id ? get().disenos[id]?.adicionales : undefined, ...(ediciones[g] ?? {}), ...e }));
+      try {
+        await previsualizar();
+      } catch (err) {
+        // Armado que el motor no acepta: se descarta para que la sección siga como estaba
+        set({ ediciones, historial });
+        throw err;
+      }
+    },
+
+    completar: async () => {
+      const { columnaActiva: id, disenos, ocupado } = get();
+      if (id && disenos[id]?.completo === false && !ocupado) await redisenarActiva(true);
+    },
+
+    calcular: async () => {
+      await redisenarActiva();
+      const { columnaActiva: id, disenos, config, ediciones } = get();
+      const g = id ? disenos[id]?.grupo_armado : undefined;
+      const r = id ? disenos[id] : undefined;
+      if (!id || !g || !r) return "";
+      if (g === id) return `${r.label}: D/C ${r.estado.dc_max.toFixed(2)} · ${estadoColumna(r).texto}`;
+      // Armado compartido: cada columna del grupo se verifica con sus fuerzas y su orientación
+      set({ ocupado: true });
+      try {
+        const d = await backend.disenarColumnas(config, ediciones, undefined, g);
+        const resumen = Object.fromEntries(d.resumen.map((q) => [q.id, q]));
+        set((s) => ({ resumen: { ...s.resumen, ...resumen }, armado3d: { ...s.armado3d, ...d.armado3d } }));
+        if (!d.resumen.length) return "";
+        const peor = d.resumen.reduce((a, b) => (b.dc_flexion > a.dc_flexion ? b : a));
+        const noResisten = d.resumen.filter((q) => q.dc_flexion > 1).length;
+        return `Grupo de ${d.resumen.length} columnas con el mismo armado: D/C de flexocompresión máximo ${peor.dc_flexion.toFixed(2)} en ${peor.label} (${peor.nivel})` +
+          (noResisten ? ` · ${noResisten} no resisten` : "");
+      } finally {
+        set({ ocupado: false });
+      }
+    },
+
+    calcularPendientes: async () => {
+      const { pendiente, disenos, resumen } = get();
+      const ids = Object.keys(pendiente).filter((k) => pendiente[k]);
+      // Todo el grupo comparte el armado editado: sus demás columnas también quedaron con el armado anterior
+      const grupos = [...new Set(ids.map((k) => disenos[k]?.grupo_armado ?? resumen[k]?.grupo_armado).filter((g): g is string => !!g))];
+      if (!grupos.length) return 0;
+      const activa = get().columnaActiva;
+      let n = 0;
+      set({ ocupado: true });
+      try {
+        for (const g of grupos) {
+          const d = await backend.disenarColumnas(get().config, get().ediciones, undefined, g);
+          n += d.resumen.length;
+          set((s) => {
+            const dis = { ...s.disenos }, pend = { ...s.pendiente };
+            d.resumen.forEach((r) => { delete dis[r.id]; delete pend[r.id]; });
+            return {
+              disenos: dis, pendiente: pend, errores: { ...s.errores, ...d.errores },
+              resumen: { ...s.resumen, ...Object.fromEntries(d.resumen.map((r) => [r.id, r])) },
+              armado3d: { ...s.armado3d, ...d.armado3d },
+            };
+          });
+        }
+      } finally {
+        set({ ocupado: false });
+      }
+      // El panel activo se vuelve a pedir con el resultado nuevo
+      if (activa && !get().disenos[activa]) await get().seleccionar(activa);
+      return n;
+    },
+
+    proponerTransversal: async () => {
+      const { columnaActiva: id, disenos, config, ediciones } = get();
+      const r = id ? disenos[id] : undefined;
+      if (!id || !r) return "";
+      const g = r.grupo_armado ?? id;
+      const armado = ediciones[g]?.armado ?? r.seccion.armado;
+      set({ ocupado: true });
+      let p: Awaited<ReturnType<typeof backend.proponerTransversalColumna>>;
+      try {
+        p = await backend.proponerTransversalColumna(id, config, armado, ediciones[g]?.estribos);
+      } finally {
+        set({ ocupado: false });
+      }
+      await get().editar({ armado: p.armado ?? armado, adicionales: p.adicionales });
+      await get().calcular();
+      const nE = p.adicionales.filter((a) => a.tipo === "Estribo").length, nG = p.adicionales.length - nE;
+      const piezas = [nE ? `${nE} estribo${nE > 1 ? "s" : ""} complementario${nE > 1 ? "s" : ""}` : "", nG ? `${nG} grapa${nG > 1 ? "s" : ""}` : ""].filter(Boolean).join(" + ") || "sin piezas adicionales";
+      return `${r.label}: ${piezas}${p.armado ? ` · estribo ${p.armado.estribo}` : ""}` +
+        (p.faltan.length ? ` · aún falta en ${p.faltan.join(" y ")}: reduzca So o aumente el estribo` : " · cumple soporte lateral, Ash y cortante");
+    },
+
+    restablecer: async () => {
+      const g = grupoActivo();
+      if (!g || !get().ediciones[g]) return;
+      const ed = { ...get().ediciones };
+      delete ed[g];
+      set({ ...conHistorial(g, {}), ediciones: ed });
+      await previsualizar();
+    },
+
+    deshacer: async () => {
+      const g = grupoActivo();
+      const h = g ? get().historial[g] : undefined;
+      if (!g || !h?.pasado.length) return;
+      const previo = h.pasado[h.pasado.length - 1];
+      set((s) => ({
+        ediciones: { ...s.ediciones, [g]: previo },
+        historial: { ...s.historial, [g]: { pasado: h.pasado.slice(0, -1), futuro: [s.ediciones[g] ?? {}, ...h.futuro] } },
+      }));
+      await previsualizar();
+    },
+
+    rehacer: async () => {
+      const g = grupoActivo();
+      const h = g ? get().historial[g] : undefined;
+      if (!g || !h?.futuro.length) return;
+      const sig = h.futuro[0];
+      set((s) => ({
+        ediciones: { ...s.ediciones, [g]: sig },
+        historial: { ...s.historial, [g]: { pasado: [...h.pasado, s.ediciones[g] ?? {}], futuro: h.futuro.slice(1) } },
+      }));
+      await previsualizar();
+    },
+
+    aplicarConfig: async (config) => {
+      set({ config, disenos: {}, resumen: {}, armado3d: {}, errores: {}, pendiente: {} });
+      const id = get().columnaActiva;
+      if (id) await get().seleccionar(id);
+    },
+
+    marcarPisosTipicos: async (niveles) => {
+      const { columnaActiva: id, disenos, config } = get();
+      const r = id ? disenos[id] : undefined;
+      if (!r) return "";
+      if (modoBackend() !== "electron") throw new Error("Agrupar pisos típicos requiere la app de escritorio (motor Python).");
+      const clave = r.agrupador_pisos ?? r.label;
+      const marcados = [...new Set([r.nivel, ...niveles])];
+      const todos = { ...(config.pisos_tipicos_columna ?? {}) };
+      // Un piso queda en un solo grupo: se quita de los anteriores (los que quedan vacíos se descartan)
+      const grupos = (todos[clave] ?? []).map((g) => g.filter((n) => !marcados.includes(n))).filter((g) => g.length > 0);
+      grupos.push(marcados);
+      todos[clave] = grupos;
+      await get().aplicarConfig({ ...config, pisos_tipicos_columna: todos });
+      return marcados.length > 1
+        ? `${r.label} (${r.nivel}) es la columna patrón de ${marcados.length} pisos: ${marcados.join(", ")}. Se verifica con las fuerzas de todos ellos.`
+        : `${r.label} (${r.nivel}) lleva su propio armado.`;
+    },
+  };
+});

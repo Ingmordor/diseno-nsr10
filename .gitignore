@@ -1,0 +1,32 @@
+# Lista blanca: el repositorio solo lleva lo necesario para que la app funcione.
+# Todo lo demás de la carpeta (pruebas, reportes, imágenes, documentos y modelos) queda fuera.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/motor/
+!/desktop_app/
+
+# Motor Python: módulos que la app no usa (CLI antiguo, validación contra SAP2000, reporte suelto, visor de prueba)
+/motor/main.py
+/motor/muros/validar_sap.py
+/motor/columnas/reporte.py
+/motor/etabs/oapi/visualizador.py
+__pycache__/
+*.py[cod]
+
+# Interfaz de escritorio: solo el código fuente y su configuración
+/desktop_app/*
+!/desktop_app/electron/
+!/desktop_app/src/
+!/desktop_app/public/
+!/desktop_app/index.html
+!/desktop_app/package.json
+!/desktop_app/package-lock.json
+!/desktop_app/postcss.config.js
+!/desktop_app/tailwind.config.js
+!/desktop_app/tsconfig.json
+!/desktop_app/vite.config.ts
+# Datos del modo navegador (se generan con «npm run snapshot»): fuera; solo el ícono
+/desktop_app/public/*
+!/desktop_app/public/icono.svg
