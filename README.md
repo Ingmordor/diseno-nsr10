@@ -46,4 +46,4 @@ Luces en **m** · secciones en **cm** · f'c y fy en **kgf/cm²** · fuerzas en 
 
 ---
 
-Desarrollado por Luis Maldonado de la Torre · [structural-tech.pe](https://structural-tech.pe/) · Software libre y de código abierto.
+Desarrollado por Luis Maldonado de la Torre · [structural-tech.pe](https://structural-tech.pe/) · Software libre y de código abierto, con [licencia MIT](LICENSE).
