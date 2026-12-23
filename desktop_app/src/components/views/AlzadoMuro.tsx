@@ -2,17 +2,20 @@
 // cortes del concreto que sigue, barras verticales, estribos de los elementos de borde y su zona sombreada, malla
 // horizontal del alma, cadena de cotas vertical a la izquierda y cotas horizontales de la sección abajo.
 import { useMemo, useState } from "react";
-import { formatoCota } from "../../lib/geometria";
+import { formatoCota, seccionTxt } from "../../lib/geometria";
+import { gruposBorde } from "../../lib/planoMuro";
 import { useBeamStore } from "../../store/useBeamStore";
 import { ESPESOR_ZAPATA } from "../../store/useCimentacionStore";
-import type { PanelMuro, ResultadoMuro, SeccionMuro } from "../../types/muroDTO";
+import type { PanelMuro, ResultadoMuro, SeccionMuro, ZonaBordeMuro } from "../../types/muroDTO";
 import {
-  CadenaVertical, CorteHorizontal, CorteVertical, PALETA_PANTALLA, TRAMO, anchoCadenaVertical, anchoTexto, cm,
+  CadenaVertical, CorteHorizontal, CorteVertical, PALETA_PANTALLA, TRAMO, anchoCadenaVertical, anchoTexto,
   COTA_SEP as SEP_ALZADO, type Paleta,
 } from "./AlzadoEstribos";
+import { GROSOR_ESTRIBO } from "./AlzadoEstribos";
 import { AlturaTotalMuro } from "./AlturaTotalMuro";
 import { COTA_FILA, COTA_SEP, Cota } from "./cotasSeccion";
 import { FS, useTamano } from "./graficosComunes";
+import { rotuloBordeTexto } from "./graficosMuro";
 
 /** Altura de entrepiso por defecto (cm) cuando no hay modelo del edificio. */
 const H_DEFECTO = 300;
@@ -32,10 +35,11 @@ export function useEntrepisoMuro(nivel: string): EntrepisoMuro {
   }, [ed, nivel]);
 }
 
-/** Paño de la placa visto de frente: tramos (cm, a lo largo del paño) del concreto, de cada zona de borde y de cada barra. */
+/** Paño de la placa visto de frente: tramos (cm, a lo largo del paño) del concreto, de cada zona de borde (con la separación
+ *  de sus estribos) y de cada barra. */
 interface VistaPano {
   s0: number; s1: number; t: number;
-  zonas: { id: string; a: number; b: number; d: string; n: number; dEst: string; sEst: number }[];
+  zonas: { id: string; a: number; b: number; sEst: number }[];
   barras: number[];
 }
 
@@ -52,10 +56,7 @@ function vistaPano(sec: SeccionMuro, pan: PanelMuro, r?: ResultadoMuro): VistaPa
   const zonas = sec.zonas.filter((z) => z.poligono.length >= 3 && (z.panel === pan.id || enFranja(centro(z.poligono)))).map((z) => {
     const ps = z.poligono.map(s);
     const tb = r?.transversal_bordes.find((q) => q.zona === z.id);
-    return {
-      id: z.id, a: Math.max(s0, Math.min(...ps)), b: Math.min(s1, Math.max(...ps)), d: z.d,
-      n: sec.barras.filter((q) => q.zona === z.id).length, dEst: z.d_estribo ?? tb?.estribo ?? '3/8"', sEst: z.s_estribo ?? tb?.s_prov ?? 12.5,
-    };
+    return { id: z.id, a: Math.max(s0, Math.min(...ps)), b: Math.min(s1, Math.max(...ps)), sEst: z.s_estribo ?? tb?.s_prov ?? 12.5 };
   }).sort((p, q) => p.a - q.a);
   const pos = sec.barras.filter((q) => dist([q.x, q.y]) <= pan.t / 2 + 0.5).map((q) => s([q.x, q.y])).sort((p, q) => p - q);
   const barras = pos.filter((x, i) => i === 0 || x - pos[i - 1] > 0.5);
@@ -75,23 +76,65 @@ export function AlzadoMuro({ sec, pan, r, w, h, p, fs, ep }: {
   const zMin = ep.primero ? -CIMIENTO : -TRAMO, zMax = H + (ep.ultimo ? 0 : TRAMO);
   const cadena: [number, number, string][] = [[0, H, `h = ${formatoCota(H / 100)}`]];
 
-  // Rótulos del armado sobre el muro: cada elemento de borde y el alma (malla)
+  // Rótulos del armado sobre el muro: cada elemento de borde con el rótulo de su plano (una L o T es un solo elemento:
+  // lib/planoMuro.rotuloBorde, con sus estribos y grapas) y el alma (malla)
   const dV = pan.d_malla_v ?? '3/8"', sV = pan.s_malla_v ?? 20, dH = pan.d_malla_h ?? '3/8"', sH = pan.s_malla_h ?? 20;
+  const elementos = useMemo(() => {
+    const grupos = gruposBorde(sec), out = new Map<ZonaBordeMuro[], { a: number; b: number }>();
+    v.zonas.forEach((z) => {
+      const g = grupos.find((q) => q.some((w) => w.id === z.id));
+      const t = g && out.get(g);
+      if (g) out.set(g, t ? { a: Math.min(t.a, z.a), b: Math.max(t.b, z.b) } : { a: z.a, b: z.b });
+    });
+    return [...out].map(([g, t]) => ({ ...t, lineas: rotuloBordeTexto(g, sec) }));
+  }, [sec, v]);
   const rotulos = [
-    ...v.zonas.map((z) => ({ a: z.a, b: z.b, lineas: [`${z.id}: ${z.n}Ø${z.d}`, `Est. Ø${z.dEst} @ ${cm(z.sEst)}`] })),
+    ...elementos,
     { a: v.zonas.filter((z) => z.b <= (v.s0 + v.s1) / 2).reduce((m, z) => Math.max(m, z.b), v.s0),
       b: v.zonas.filter((z) => z.a >= (v.s0 + v.s1) / 2).reduce((m, z) => Math.min(m, z.a), v.s1),
-      lineas: [`Malla ${pan.id} (${(pan.cortinas ?? 2) === 2 ? "2 capas" : "1 capa"})`, `V: Ø${dV} @ ${cm(sV)} · H: Ø${dH} @ ${cm(sH)}`] },
+      lineas: [`Malla (${(pan.cortinas ?? 2) === 2 ? "2 capas" : "1 capa"})`, `V: Ø${dV}@${formatoCota(sV / 100)} · H: Ø${dH}@${formatoCota(sH / 100)}`] },
   ];
 
   // Escala única (alzado a escala real): márgenes para la cadena vertical, las cotas de abajo y los rótulos de arriba
   const mIzq = SEP_ALZADO + anchoCadenaVertical(cadena, fs) + 10, mDer = 16;
-  const mSup = 2 * fs * 1.25 * 2 + 14, mInf = COTA_SEP + COTA_FILA + 16;
-  const k = Math.max(0.02, Math.min((w - mIzq - mDer) / (v.s1 - v.s0 + (ep.primero ? 60 : 0)), (h - mSup - mInf) / (zMax - zMin)));
-  const anchoDib = (v.s1 - v.s0) * k;
-  const xl = mIzq + Math.max(0, (w - mIzq - mDer - anchoDib) / 2), xr = xl + anchoDib;
-  const X = (s: number) => xl + (s - v.s0) * k;
-  const yInf = h - mInf, Y = (z: number) => yInf - (z - zMin) * k;
+  const mInf = COTA_SEP + COTA_FILA + 16, altoFila = fs * 2.5;
+  // Rótulos: cada uno pegado a su parte y del lado que no corre junto a otra (el borde izquierdo termina en el borde de su
+  // zona y crece hacia afuera; el derecho empieza en la suya; la malla, centrada en el alma), dentro del dibujo; si se
+  // toca con otro de su fila, sube una fila. Se reparte con la escala; si salen más filas de las previstas, la escala se
+  // rehace con ese margen arriba (en un panel angosto no se cortan las de arriba)
+  const repartir = (mSup: number) => {
+    const k = Math.max(0.02, Math.min((w - mIzq - mDer) / (v.s1 - v.s0 + (ep.primero ? 60 : 0)), (h - mSup - mInf) / (zMax - zMin)));
+    const anchoDib = (v.s1 - v.s0) * k;
+    const xl = mIzq + Math.max(0, (w - mIzq - mDer - anchoDib) / 2), xr = xl + anchoDib;
+    const X = (s: number) => xl + (s - v.s0) * k;
+    const medio = (X(v.s0) + X(v.s1)) / 2;
+    const cajasRot = rotulos.map((q, i) => {
+      const ancho = Math.max(...q.lineas.map((t) => anchoTexto(t, fs))) + 4, c = (X(q.a) + X(q.b)) / 2;
+      const malla = i === rotulos.length - 1, lado = malla ? 0 : c < medio ? -1 : 1;
+      let x0 = lado === 0 ? c - ancho / 2 : lado < 0 ? X(q.b) - ancho : X(q.a);
+      x0 = Math.max(2, Math.min(w - 2 - ancho, x0));
+      return { x0, x1: x0 + ancho, c, lado };
+    });
+    const filas: { x0: number; x1: number }[][] = [];
+    const filaRot = cajasRot.map((q) => {
+      let f = 0;
+      while (filas[f]?.some((o) => q.x0 < o.x1 + 8 && q.x1 > o.x0 - 8)) f++;
+      (filas[f] ??= []).push(q);
+      return f;
+    });
+    return { k, anchoDib, xl, xr, X, medio, cajasRot, filaRot, nFilas: Math.max(1, filas.length) };
+  };
+  const mSup0 = 2 * fs * 1.25 * 2 + 14;
+  let rep = repartir(mSup0);
+  if (rep.nFilas > 2) rep = repartir(rep.nFilas * altoFila + 20);
+  const { k, anchoDib, xl, xr, X, medio, cajasRot, filaRot, nFilas } = rep;
+  // Rótulo de borde más ancho que su mitad (panel angosto): se alinea a su lado y lleva guía, para leer de qué borde es
+  const ambiguo = cajasRot.map((q) => q.lado !== 0 && q.x0 < medio && q.x1 > medio);
+  // Aire entre el muro y la primera fila para el codo de esas guías
+  const codo = ambiguo.some(Boolean) ? 6 : 0;
+  // Bloque (rótulos, alzado y cotas) centrado en el alto del panel: sin vacío arriba en un panel alto
+  const usado = nFilas * altoFila + 10 + codo + (zMax - zMin) * k + mInf;
+  const yInf = h - mInf - Math.max(0, (h - usado) / 2), Y = (z: number) => yInf - (z - zMin) * k;
   const borde = (x1: number, y1: number, x2: number, y2: number) => <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={p.bordeConcreto} strokeWidth={0.9} />;
   const vuelo = Math.min(30 * k, 26);
 
@@ -103,17 +146,7 @@ export function AlzadoMuro({ sec, pan, r, w, h, p, fs, ep }: {
   if (v.s1 - ini > 1) almas.push([ini, v.s1]);
   const rec = Math.min(4, v.t / 6);
 
-  // Rótulos: centrados sobre su parte; si se tocan con el anterior, suben una fila
-  const filaRot: number[] = [];
-  const finFila: number[] = [];
-  rotulos.forEach((q) => {
-    const ancho = Math.max(...q.lineas.map((t) => anchoTexto(t, fs))) + 8, c = (X(q.a) + X(q.b)) / 2;
-    let f = 0;
-    while (finFila[f] !== undefined && c - ancho / 2 < finFila[f]) f++;
-    finFila[f] = c + ancho / 2;
-    filaRot.push(f);
-  });
-  const yRot = (f: number) => Y(zMax) - 8 - f * fs * 2.5;
+  const yRot = (f: number) => Y(zMax) - 8 - codo - f * altoFila;
 
   const cortes = [v.s0, ...v.zonas.flatMap((z) => [z.a, z.b]), v.s1].sort((a, b) => a - b).filter((x, i, l) => i === 0 || x - l[i - 1] > 0.5);
   const yCota = Y(zMin) + COTA_SEP;
@@ -157,7 +190,7 @@ export function AlzadoMuro({ sec, pan, r, w, h, p, fs, ep }: {
       ))}
       {/* Estribos de los elementos de borde y malla horizontal del alma */}
       {v.zonas.map((z) => niveles(z.sEst).map((zz) => (
-        <line key={`${z.id}-${zz}`} x1={X(z.a + rec)} x2={X(z.b - rec)} y1={Y(zz)} y2={Y(zz)} stroke={p.estribo} strokeWidth={0.6} />
+        <line key={`${z.id}-${zz}`} x1={X(z.a + rec)} x2={X(z.b - rec)} y1={Y(zz)} y2={Y(zz)} stroke={p.estribo} strokeWidth={GROSOR_ESTRIBO} />
       )))}
       {almas.map(([a, b]) => niveles(sH).map((zz) => (
         <line key={`m${a}-${zz}`} x1={X(a)} x2={X(b)} y1={Y(zz)} y2={Y(zz)} stroke={p.barra} strokeWidth={0.6} opacity={0.75} />
@@ -168,11 +201,22 @@ export function AlzadoMuro({ sec, pan, r, w, h, p, fs, ep }: {
       </g>
       {/* Armado de cada parte, sobre el muro */}
       {rotulos.map((q, i) => {
-        const c = (X(q.a) + X(q.b)) / 2, y = yRot(filaRot[i]);
+        const cj = cajasRot[i], f = filaRot[i], y = yRot(f), xt = (cj.x0 + cj.x1) / 2;
+        // Guía fina hasta su parte cuando el rótulo subió de fila y la guía no cruza otro rótulo
+        const libre = !ambiguo[i] && f > 0 && cajasRot.every((o, j) => filaRot[j] >= f || cj.c < o.x0 - 3 || cj.c > o.x1 + 3);
+        // Rótulo ambiguo: alineado a su lado y con guía en codo por fuera del muro (sube por su costado sin cruzar las
+        // filas de abajo); si no hay costado libre, sin guía
+        const xo = cj.lado < 0 ? xl - 9 : xr + 9, yCodo = Y(zMax) - 5;
+        const codoLibre = ambiguo[i] && xo >= cj.x0 + 1 && xo <= cj.x1 - 1
+          && cajasRot.every((o, j) => filaRot[j] >= f || xo < o.x0 - 3 || xo > o.x1 + 3);
+        const ancla = ambiguo[i] ? (cj.lado < 0 ? "start" : "end") : "middle";
+        const xTxt = ambiguo[i] ? (cj.lado < 0 ? cj.x0 + 2 : cj.x1 - 2) : xt;
         return (
-          <g key={i} textAnchor="middle">
-            <text x={c} y={y - fs * 1.15} fill={p.texto} fontWeight={600}>{q.lineas[0]}</text>
-            <text x={c} y={y} fill={p.guia}>{q.lineas[1]}</text>
+          <g key={i} textAnchor={ancla}>
+            {libre && <line x1={cj.c} x2={cj.c} y1={y + 3} y2={Y(zMax) - 2} stroke={p.guia} strokeWidth={0.5} />}
+            {codoLibre && <polyline points={`${cj.c},${Y(zMax) - 1} ${cj.c},${yCodo} ${xo},${yCodo} ${xo},${y + 3}`} fill="none" stroke={p.guia} strokeWidth={0.5} />}
+            <text x={xTxt} y={y - fs * 1.15} fill={p.texto} fontWeight={600}>{q.lineas[0]}</text>
+            <text x={xTxt} y={y} fill={p.guia}>{q.lineas[1]}</text>
           </g>
         );
       })}
@@ -197,12 +241,12 @@ export function ElevacionMuro({ sec, r, nivel, label }: { sec: SeccionMuro; r?: 
     <div className="flex h-full w-full flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[3px] text-[10px]">
         <b>Elevación del paño</b>
-        {sec.paneles.length > 1 && sec.paneles.map((q) => (
-          <button key={q.id} type="button" onClick={() => setPanelId(q.id)}
-                  className={`rounded-[3px] border px-1.5 ${q.id === pan.id ? "border-[var(--sb-select)] text-[var(--sb-select)]" : "border-[var(--sb-border)] text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)]"}`}>{q.id}</button>
+        {/* Paños numerados en su orden (sin identificadores internos), con su espesor y largo en la ayuda: .25x3.20 */}
+        {sec.paneles.length > 1 && sec.paneles.map((q, i) => (
+          <button key={q.id} type="button" title={seccionTxt(q.t / 100, largo(q) / 100)} onClick={() => setPanelId(q.id)}
+                  className={`rounded-[3px] border px-1.5 ${q.id === pan.id ? "border-[var(--sb-select)] text-[var(--sb-select)]" : "border-[var(--sb-border)] text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)]"}`}>{i + 1}</button>
         ))}
-        {sec.paneles.length === 1 && <span>{pan.id}</span>}
-        <span className="ml-2 text-[var(--sb-text-dim)]">· entrepiso {ep.nivel} · h = {formatoCota(ep.H / 100)} m · estribos de borde y malla en toda la altura libre</span>
+        <span className="ml-2 text-[var(--sb-text-dim)]">{ep.nivel} · h = {formatoCota(ep.H / 100)}</span>
       </div>
       <div className="flex min-h-0 flex-1">
         <div ref={ref} className="min-h-0 min-w-0 flex-1">

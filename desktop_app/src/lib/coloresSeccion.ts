@@ -24,8 +24,9 @@ export function colorPieza(p: Pick<PiezaSeccion, "tipo" | "elemento">): string {
 
 /**
  * Color de cada diámetro de acero en el armado 3D, con un filtro por diámetro:
- * colores plenos y distintos entre sí que se leen bien sombreados. 1/2" verde, 5/8" rojo, 3/4" azul y 1" magenta son
- * los mismos de los planos (lib/planoMuro.colorDiametro); el resto completa la paleta clásica.
+ * colores plenos y distintos entre sí que se leen bien sombreados (1/2" verde, 5/8" rojo, 3/4" azul, 1" magenta y el
+ * resto de la paleta clásica). Solo el 3D y el IFC distinguen el diámetro por color: en los planos de AutoCAD todo el
+ * acero va en el gris de su capa.
  */
 export const COLOR_DIAMETRO_3D: [string, number, number][] = [
   // [diámetro, db (cm), color]

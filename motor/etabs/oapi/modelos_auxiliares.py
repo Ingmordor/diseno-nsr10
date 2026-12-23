@@ -59,7 +59,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from .casos_memoria import (NOMBRE_ENVOLVENTE_PROPIA, LectorCaso, casos_espectrales, clasificar_casos_memoria, envolvente_de_campo,
+from .casos_memoria import (NOMBRE_ENVOLVENTE_PROPIA, LectorCaso, casos_espectrales, sin_sismo_vacio, clasificar_casos_memoria, envolvente_de_campo,
                             etiquetas_casos, nombres_caso, series_memoria,
                             servicio_de_casos)
 from .conector import ConectorEtabs
@@ -148,6 +148,11 @@ class ConfigModelosAuxiliares:
     limpiar_temporales: bool = True
     config_armado: Optional[ConfiguracionArmado] = None
     casos_columnas: Optional[Dict[str, str]] = None   # {"CM": "Dead+SCM", "CV": "Live", "SX": ..., "SY": ...}
+    # Modelos auxiliares hechos por el usuario (copias del modelo base modificadas solo en lo suyo): si se indican, se
+    # usan en lugar de las copias automáticas. Se abren desde una copia de trabajo (su archivo no se toca) y se analizan
+    # solo con los casos de gravedad (CM y CV)
+    ruta_articulado_usuario: Optional[str] = None    # vigas con M33 liberado: Vg isostático
+    ruta_axial_usuario: Optional[str] = None         # corrección de la caída de momentos (EA grande o apoyos en Z)
 
     def __post_init__(self) -> None:
         if self.metodo_gravedad not in ("modificadores_ea", "apoyos_z"):
@@ -213,6 +218,8 @@ class ExtraccionFuerzasVigasTresModelos:
     articulado_vg: Dict[str, Dict[str, SerieElementoCaso]] = field(default_factory=dict)
     gravedad_axial: Dict[str, Dict[str, SerieElementoCaso]] = field(default_factory=dict)
     sismo_base: Dict[str, Dict[str, SerieElementoCaso]] = field(default_factory=dict)
+    # Vigas a las que no se les pudo dar el Vg del modelo articulado (quedan con el del análisis)
+    vigas_sin_vg_isostatico: List[str] = field(default_factory=list)
     combinadas: Dict[str, Dict[str, SerieElementoCaso]] = field(default_factory=dict)
 
 
@@ -345,6 +352,27 @@ def indices_modificador_axial_muro(e1_z: float, e2_z: float) -> Tuple[int, ...]:
     if a1 >= 0.90 and a2 <= 0.20:
         return (0,)
     return (0, 1, 2)
+
+
+def validar_ruta_modelo_usuario(ruta: str, ruta_base: str, nombre: str) -> str:
+    """Ruta absoluta de un modelo auxiliar del usuario, o un error que dice qué falta: que exista, que sea un .EDB y que
+    no sea el mismo archivo del modelo base."""
+    ruta = os.path.abspath(os.path.expanduser(str(ruta).strip().strip('"')))
+    if not os.path.isfile(ruta):
+        raise FileNotFoundError(f"No se encontró el {nombre}: {ruta}")
+    if os.path.splitext(ruta)[1].lower() != ".edb":
+        raise ValueError(f"El {nombre} debe ser un archivo de ETABS (.EDB): {ruta}")
+    if os.path.normcase(ruta) == os.path.normcase(os.path.abspath(ruta_base)):
+        raise ValueError(f"El {nombre} es el mismo archivo del modelo original; indique su copia modificada.")
+    return ruta
+
+
+def comparar_con_base(base: List[BarraModelo], copia: List[BarraModelo]) -> Dict[str, List[str]]:
+    """Vigas y columnas del modelo base que faltan en la copia del usuario (por su nombre único en ETABS) y las que
+    sobran: la copia debe tener los mismos elementos para que sus fuerzas se lean barra por barra."""
+    ids = lambda bs: {b.id for b in bs if b.tipo in ("viga", "columna")}  # noqa: E731
+    b0, b1 = ids(base), ids(copia)
+    return {"faltan": sorted(b0 - b1), "sobran": sorted(b1 - b0)}
 
 
 def clasificar_articulaciones_vigas(
@@ -946,6 +974,10 @@ def combinar_fuerzas_tres_modelos(
         fm.casos_columnas = dict(fuerzas_base.casos_columnas)
         fm.columnas_casos = mezclar_casos_columnas(fuerzas_base.columnas_casos, columnas_casos_axial)
         fm.piers_casos = copy.deepcopy(fuerzas_base.piers_casos)
+        fm.muros_reacciones = copy.deepcopy(fuerzas_base.muros_reacciones)
+        fm.columnas_reacciones = copy.deepcopy(fuerzas_base.columnas_reacciones)
+        if columnas_casos_axial:
+            fm.columnas_casos_base = {b: copy.deepcopy(fuerzas_base.columnas_casos[b]) for b in fm.columnas_reacciones if b in fuerzas_base.columnas_casos}
         fm.sismo_con_signo = dict(fuerzas_base.sismo_con_signo)
 
     detalle_vigas = ExtraccionFuerzasVigasTresModelos(
@@ -997,19 +1029,27 @@ def combinar_fuerzas_tres_modelos(
         s_serv_final: Optional[SerieElementoCaso] = mapa_base.get(combo_serv) if combo_serv else None
 
         if b.tipo == "viga" and config.usar_articulado_vg:
+            vg_isostatico = False
             if combo_serv and combo_serv in mapa_art:
                 s_serv_final = mapa_art[combo_serv]
+                vg_isostatico = True
             elif combo_serv:
                 s_serv_final = evaluar_arbol_combinacion_barra(
                     combo_serv, cargas, set_grav, mapa_art, mapa_base, s_env_base
                 )
+                vg_isostatico = s_serv_final is not None
             elif casos_gravedad:
-                # Sintetizar 1.0*CM + 1.0*CV directamente de los casos gravitatorios articulados
+                # Sintetizar 1.0*CM + 1.0*CV directamente de los casos gravitatorios articulados: con los casos que el
+                # usuario asignó a CM y CV al importar, solo esos (no otro caso estático de gravedad del modelo)
                 acc_hi = {c: np.zeros_like(s_env_base.obj_sta) for c in CAMPOS_SEIS}
                 acc_lo = {c: np.zeros_like(s_env_base.obj_sta) for c in CAMPOS_SEIS}
                 sumados = 0
+                asig = config.casos_asignados or {}
+                cm_cv = set((asig.get("CM") or []) + (asig.get("CV") or []))
                 for cg in casos_gravedad:
-                    if cg in patrones_reduce and patrones_live:
+                    if cm_cv and cg not in cm_cv:
+                        continue
+                    if not cm_cv and cg in patrones_reduce and patrones_live:
                         continue
                     sg = mapa_art.get(cg)
                     if sg is None:
@@ -1023,6 +1063,9 @@ def combinar_fuerzas_tres_modelos(
                     s_serv_final = SerieElementoCaso(
                         s_env_base.obj_sta, s_env_base.elm_ids, s_env_base.elm_sta, acc_hi, acc_lo
                     )
+                    vg_isostatico = True
+            if not vg_isostatico:
+                detalle_vigas.vigas_sin_vg_isostatico.append(b.id)
         elif corregir and combo_serv:
             s_serv_ax = mapa_ax.get(combo_serv)
             if s_serv_ax is None:
@@ -1204,6 +1247,11 @@ class GestorModelosAuxiliaresEtabs:
                 "Especifique ruta_edb_base o mantenga el modelo abierto en ETABS."
             )
         ruta_base = os.path.abspath(ruta_base)
+        # Modelos auxiliares del usuario: antes de abrir ETABS, que existan, sean .EDB y no sean el modelo original
+        ruta_art_usr = (validar_ruta_modelo_usuario(self.config.ruta_articulado_usuario, ruta_base, "modelo articulado")
+                        if self.config.usar_articulado_vg and self.config.ruta_articulado_usuario else None)
+        ruta_ax_usr = (validar_ruta_modelo_usuario(self.config.ruta_axial_usuario, ruta_base, "modelo corregido de axiales")
+                       if self.config.usar_corregido_axiales and self.config.ruta_axial_usuario else None)
         hash_inicial = _sha256(ruta_base)
         nombre_limpio =os.path.splitext(os.path.basename(ruta_base))[0].replace(" ", "_")
 
@@ -1242,6 +1290,9 @@ class GestorModelosAuxiliaresEtabs:
             cargas = modelo_base.cargas
             combo_env_sug, combo_serv_sug = sugerir_combos(cargas)
             combo_env = self.config.combo_envolvente or combo_env_sug
+            # Sismo asignado a una combinación vacía en ETABS: se cambia por la de diseño y se avisa
+            self.config.casos_asignados = sin_sismo_vacio(self.config.casos_asignados, cargas, combo_env, self.advertencias)
+            self.config.casos_columnas = sin_sismo_vacio(self.config.casos_columnas, cargas, combo_env, [])
             # Envolvente propia: se arma aquí con CM, CV y sismo; en ETABS no hay nada que leer con ese nombre
             env_deduccion = combo_env
             propia = self.config.envolvente_propia
@@ -1336,6 +1387,20 @@ class GestorModelosAuxiliaresEtabs:
             if casos_col:
                 modelo_base.fuerzas.casos_columnas = etiquetas_casos(casos_col)
                 modelo_base.fuerzas.columnas_casos = ext_columnas._extraer_casos_columnas(columnas, casos_col, combos_nombres)
+                # Placas (y albañilería): fuerza de cada pier por caso, como en la importación directa
+                modelo_base.fuerzas.piers_casos = ext_columnas._extraer_casos_piers(casos_col, combos_nombres)
+                (modelo_base.fuerzas.desplazamiento_tope_piers,
+                 modelo_base.fuerzas.factores_sismo) = ext_columnas._desplazamientos_tope_piers(
+                    modelo_base.areas, {n.id: n for n in modelo_base.nudos}, casos_col, combos_nombres, cargas)
+                self.advertencias.extend(a for a in ext_columnas.advertencias if a not in self.advertencias)
+                # Cimentación, como en la importación directa: columnas y muros por las reacciones de sus nudos y sismo
+                # espectral con el signo del modo dominante (en el modelo base, el que se analizó con el sismo)
+                nudos_muro = ext_columnas._nudos_base_muros(modelo_base.areas, {n.id: n for n in modelo_base.nudos})
+                if nudos_muro:
+                    modelo_base.fuerzas.muros_reacciones = ext_columnas._extraer_reacciones(nudos_muro, casos_col, combos_nombres)
+                modelo_base.fuerzas.columnas_reacciones = ext_columnas._extraer_reacciones(
+                    ext_columnas._nudos_base_columnas(columnas), casos_col, combos_nombres)
+                ext_columnas._firmar_sismo(modelo_base.fuerzas, columnas, casos_col, combos_nombres, cargas)
             modelo_base.meta.combos_diseno = [combo_env] if combo_env else []
             modelo_base.meta.servicio = [combo_serv] if combo_serv else []
             tiempos["extraccion_fuerzas_base_lote"] = round(time.perf_counter() - t0, 3)
@@ -1350,20 +1415,42 @@ class GestorModelosAuxiliaresEtabs:
             if self.config.usar_articulado_vg:
                 t_art_total = time.perf_counter()
                 carpeta_art = os.path.join(dir_trabajo, "articulado_vg")
-                ruta_art = self._preparar_copia_aislada(
-                    ruta_base, carpeta_art, f"{nombre_limpio}_ARTICULADO_VG.EDB"
-                )
-
                 t0 = time.perf_counter()
-                self._abrir_modelo(sap, ruta_art)
-                self._desbloquear_modelo(sap)
-                stats_art = self._articular_vigas_m33(
-                    sap=sap,
-                    barras=modelo_base.barras,
-                    nudos=modelo_base.nudos,
-                    areas=modelo_base.areas,
-                    proteger_voladizos=self.config.proteger_voladizos,
-                )
+                if ruta_art_usr:
+                    # Modelo del usuario: se usa tal cual (sus liberaciones), desde una copia de trabajo
+                    ruta_art, modelo_art = self._abrir_copia_usuario(
+                        sap, ruta_art_usr, carpeta_art, f"{nombre_limpio}_ARTICULADO_USUARIO.EDB", modelo_base,
+                        casos_gravedad, "modelo articulado")
+                    extremos = {b.id: (bool(b.liberaciones_i[5]), bool(b.liberaciones_j[5]))
+                                for b in modelo_art.barras if b.tipo == "viga" and len(b.liberaciones_i) == 6 and len(b.liberaciones_j) == 6}
+                    n_lib = sum(1 for li, lj in extremos.values() if li or lj)
+                    if not n_lib:
+                        raise ValueError("El modelo articulado indicado no tiene vigas con M33 liberado en sus extremos.")
+                    # Vigas que el programa articularía y que en su modelo siguen continuas en algún extremo
+                    esperados, _ = clasificar_articulaciones_vigas(
+                        barras=modelo_base.barras, nudos=modelo_base.nudos, areas=modelo_base.areas,
+                        proteger_voladizos=self.config.proteger_voladizos)
+                    sin_liberar = sorted(i for i, (ei, ej) in esperados.items() if i in extremos
+                                         and ((ei and not extremos[i][0]) or (ej and not extremos[i][1])))
+                    if sin_liberar:
+                        self.advertencias.append(
+                            f"Modelo articulado: {len(sin_liberar)} vigas tienen un extremo sin M33 liberado donde se "
+                            f"esperaba articulación ({', '.join(sin_liberar[:6])}); su Vg no es isostático en ese extremo.")
+                    stats_art = {"origen": "usuario", "ruta": ruta_art_usr, "vigas_articuladas": n_lib,
+                                 "extremos_articulados": extremos, "vigas_sin_liberar": sin_liberar}
+                else:
+                    ruta_art = self._preparar_copia_aislada(
+                        ruta_base, carpeta_art, f"{nombre_limpio}_ARTICULADO_VG.EDB"
+                    )
+                    self._abrir_modelo(sap, ruta_art)
+                    self._desbloquear_modelo(sap)
+                    stats_art = self._articular_vigas_m33(
+                        sap=sap,
+                        barras=modelo_base.barras,
+                        nudos=modelo_base.nudos,
+                        areas=modelo_base.areas,
+                        proteger_voladizos=self.config.proteger_voladizos,
+                    )
                 self._configurar_solo_casos(sap, casos_gravedad)
                 ret_save = _ret_code(sap.File.Save(ruta_art))
                 if ret_save != 0:
@@ -1405,15 +1492,26 @@ class GestorModelosAuxiliaresEtabs:
             if self.config.usar_corregido_axiales:
                 t_ax_total = time.perf_counter()
                 carpeta_ax = os.path.join(dir_trabajo, "axial_corregido")
-                ruta_ax = self._preparar_copia_aislada(
-                    ruta_base, carpeta_ax, f"{nombre_limpio}_AXIAL_CORREGIDO.EDB"
-                )
-
                 t0 = time.perf_counter()
-                self._abrir_modelo(sap, ruta_ax)
-                self._desbloquear_modelo(sap)
+                if ruta_ax_usr:
+                    # Modelo del usuario: se usa tal cual, desde una copia de trabajo. Su método se reconoce por sus
+                    # apoyos: nudos restringidos sobre la base → apoyos en Z (las columnas siguen con el modelo base)
+                    ruta_ax, modelo_ax = self._abrir_copia_usuario(
+                        sap, ruta_ax_usr, carpeta_ax, f"{nombre_limpio}_AXIAL_USUARIO.EDB", modelo_base,
+                        casos_gravedad, "modelo corregido de axiales")
+                    z_base = min((nd.z for nd in modelo_ax.nudos), default=0.0)
+                    apoyos_altos = sum(1 for nd in modelo_ax.nudos if len(nd.restricciones) > 2 and nd.restricciones[2] and nd.z > z_base + 0.5)
+                    self.config.metodo_gravedad = "apoyos_z" if apoyos_altos else "modificadores_ea"
+                    stats_ax = {"origen": "usuario", "ruta": ruta_ax_usr, "metodo_gravedad": self.config.metodo_gravedad,
+                                "nudos_con_apoyo_sobre_la_base": apoyos_altos}
+                else:
+                    ruta_ax = self._preparar_copia_aislada(
+                        ruta_base, carpeta_ax, f"{nombre_limpio}_AXIAL_CORREGIDO.EDB"
+                    )
+                    self._abrir_modelo(sap, ruta_ax)
+                    self._desbloquear_modelo(sap)
 
-                if self.config.metodo_gravedad == "apoyos_z":
+                if not ruta_ax_usr and self.config.metodo_gravedad == "apoyos_z":
                     stats_apoyos = self._aplicar_apoyos_z_entrepisos(
                         sap=sap,
                         nudos=modelo_base.nudos,
@@ -1425,7 +1523,7 @@ class GestorModelosAuxiliaresEtabs:
                         "apoyos_z": stats_apoyos,
                         "nudos_modificados": stats_apoyos["nudos_modificados"],
                     }
-                else:
+                elif not ruta_ax_usr:
                     stats_col_ax = self._incrementar_rigidez_axial_columnas(
                         sap=sap,
                         barras=modelo_base.barras,
@@ -1532,6 +1630,11 @@ class GestorModelosAuxiliaresEtabs:
                 columnas_casos_axial=columnas_casos_ax,
             )
             self.advertencias.extend(ext_columnas.advertencias)
+            if self.config.usar_articulado_vg and fuerzas_vigas_3.vigas_sin_vg_isostatico:
+                sin = fuerzas_vigas_3.vigas_sin_vg_isostatico
+                self.advertencias.append(
+                    f"Modelo articulado: {len(sin)} viga(s) sin cortante isostático de gravedad (CM + CV); el cortante por "
+                    f"capacidad usa el del modelo original en ellas: {', '.join(sin[:8])}{'…' if len(sin) > 8 else ''}.")
 
             meta_integrado = copy.deepcopy(modelo_base.meta)
             meta_integrado.advertencias.extend(self.advertencias)
@@ -1645,6 +1748,37 @@ class GestorModelosAuxiliaresEtabs:
             ret = _ret_code(sap.SetModelIsLocked(False))
             if ret != 0:
                 raise RuntimeError(f"No se pudo desbloquear la copia auxiliar en ETABS (ret={ret})")
+
+    def _abrir_copia_usuario(self, sap: Any, ruta_usuario: str, carpeta: str, nombre_edb: str, modelo_base: Any,
+                             casos_gravedad: List[str], nombre: str) -> Tuple[str, Any]:
+        """
+        Abre un modelo auxiliar hecho por el usuario desde una copia de trabajo (su archivo no se toca) y comprueba que
+        sea una copia del modelo base: las mismas vigas y columnas (nombres únicos de ETABS, con los que se leen sus
+        fuerzas barra por barra) y los casos de gravedad que se van a correr. Devuelve (ruta de la copia, su geometría).
+        """
+        ruta = self._preparar_copia_aislada(ruta_usuario, carpeta, nombre_edb)
+        try:
+            self._abrir_modelo(sap, ruta)
+        except RuntimeError as exc:
+            raise RuntimeError(f"ETABS no pudo abrir el {nombre} ({ruta_usuario}): {exc}. Verifique que se guardó con esta "
+                               "versión de ETABS o una anterior.") from exc
+        self._desbloquear_modelo(sap)
+        modelo_u = ExtractorEtabsCompleto(sap, extraer_fuerzas=False).extraer()
+        dif = comparar_con_base(modelo_base.barras, modelo_u.barras)
+        n_base = sum(1 for b in modelo_base.barras if b.tipo in ("viga", "columna"))
+        if n_base and len(dif["faltan"]) >= n_base:
+            raise ValueError(f"El {nombre} no tiene las vigas ni las columnas del modelo original (sus nombres únicos no "
+                             "coinciden): debe ser una copia de este modelo, modificada solo en lo suyo.")
+        if dif["faltan"] or dif["sobran"]:
+            self.advertencias.append(
+                f"El {nombre} no coincide del todo con el modelo original: faltan {len(dif['faltan'])} y sobran "
+                f"{len(dif['sobran'])} vigas o columnas ({', '.join((dif['faltan'] + dif['sobran'])[:6])}); en ellas se "
+                "usan las fuerzas del modelo original.")
+        casos_u = {c.nombre for c in modelo_u.cargas.casos}
+        faltan = [c for c in casos_gravedad if c not in casos_u]
+        if faltan:
+            raise ValueError(f"El {nombre} no tiene los casos de carga {', '.join(faltan)} del modelo original.")
+        return ruta, modelo_u
 
     @staticmethod
     def _preparar_copia_aislada(ruta_origen: str, carpeta_destino: str, nombre_edb: str) -> str:

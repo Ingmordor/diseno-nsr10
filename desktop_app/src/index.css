@@ -3,7 +3,18 @@
 @tailwind utilities;
 
 /* Paleta técnica compartida por la UI, los SVG de D3 y (vía JS) la escena Three.js. */
-:root {
+/* La hoja de una memoria de cálculo es papel blanco: toma siempre los colores del tema claro, también con la app en
+   oscuro, y sus gráficos usan los mismos colores del visor */
+:root, .sb-imprimible {
+  /* Escala de la interfaz como SISMO E.030: la ventana de Electron va con zoom ×1.136 (main.cjs, ZOOM_INTERFAZ) y
+     estas alturas, ×1.136, dan las de E.030: título 34, menús 30, opción de menú 30 y estado 24 px. Las pestañas de
+     las vistas van ajustadas a su texto (≈ 26 px), sin la franja vacía de E.030 */
+  --sb-alto-titulo: 30px;
+  --sb-alto-menus: 26.4px;
+  --sb-alto-opcion-menu: 26.4px;
+  --sb-alto-pestanas: 23px;
+  --sb-alto-pestana: 21px;
+  --sb-alto-estado: 21.1px;
   /* Azul marino institucional (acento de controles, foco, progreso) */
   --sb-brand: #1c3557;
   --sb-titlebar: #1c3557;
@@ -52,14 +63,17 @@
   --sb-baston: #1f5fa8;
   --sb-estribo: #9aa2ad;
   --sb-cota: #374151;
+  /* Cota o texto de un plano que se edita en el dibujo */
+  --sb-cota-editable: #1666c5;
+  /* Bordes de losa simplemente apoyados */
+  --sb-borde-apoyado: #1666c5;
   --sb-label-orange: #d9822b;
   --sb-estribo-txt: #0f7a5a;
-  --sb-phi: #2e9d4a;
+  --sb-phi: #334155;   /* resistencia de diseño (ϕMn, ϕPn-ϕMn, ϕVn): gris pizarra, sobrio */
   --sb-vcap1: #8e3a8e;
   --sb-vcap2: #2b8fa3;
   --sb-cut: #29a9d6;
-  --sb-section-fill: #c9ccd1;
-  --sb-ok: #16a34a;
+  --sb-ok: #1f2328;   /* «cumple» y demandas que cumplen: tinta normal (solo lo que falla va en color, rojo) */
   --sb-fail: #dc2626;
 
   /* Sección transversal de columnas, igual en ambos temas (se lee como un plano): concreto plomo, estribo principal
@@ -75,6 +89,14 @@
   --sb-acero-azul: #1f4fd1;
   --sb-acero-verde: #1a8f3a;
   --sb-acero-magenta: #b01fb5;
+  --sb-terreno: #9c7b45;        /* achurado de terreno y rellenos (capa «terreno») */
+  --sb-plano-zapata: #e8e4d6;   /* relleno de zapatas en la vista app de los planos */
+  --sb-plano-columna: #9a9a9a;
+  --sb-piedra: #8a8886;          /* piedra del cimiento corrido y punteado del sobrecimiento en la vista app */
+  /* Rellenos suaves de la vista app, iguales en ambos temas (como --sb-col-concreto): ladrillo, sobrecimiento y cimiento */
+  --sb-plano-ladrillo: #f6d3b0;
+  --sb-plano-sobrecimiento: #ebebe8;
+  --sb-plano-cimiento: #c7c5c0;
 }
 
 .dark {
@@ -82,6 +104,10 @@
   --sb-acero-azul: #6f9bff;
   --sb-acero-verde: #4fcf73;
   --sb-acero-magenta: #e76cf0;
+  --sb-terreno: #b89660;        /* achurado de terreno y rellenos (capa «terreno») */
+  --sb-plano-zapata: #3b3a33;
+  --sb-plano-columna: #77797c;
+  --sb-piedra: #6f7175;
   --sb-brand: #5b86c4;
   --sb-titlebar: #142640;
   --sb-app: #1b1f24;
@@ -124,27 +150,30 @@
   --sb-baston: #5b9be6;
   --sb-estribo: #6b7480;
   --sb-cota: #c4ccd6;
+  --sb-cota-editable: #6aa8f2;
+  /* Bordes de losa simplemente apoyados */
+  --sb-borde-apoyado: #6aa8f2;
   --sb-label-orange: #f0a04b;
   --sb-estribo-txt: #34c38f;
-  --sb-phi: #4cc06a;
+  --sb-phi: #cbd5e1;
+  --sb-ok: #e3e7ec;
   --sb-vcap1: #c56ac5;
   --sb-vcap2: #48b5ca;
   --sb-cut: #38bdf8;
-  --sb-section-fill: #4b525c;
 }
 
 /* Ventanas acoplables (dockview) con la paleta de la app: pestañas pequeñas */
 .dockview-theme-sd {
   --dv-paneview-active-outline-color: var(--sb-brand);
-  --dv-tabs-and-actions-container-font-size: 10px;
-  --dv-tabs-and-actions-container-height: 22px;
+  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-tabs-and-actions-container-height: var(--sb-alto-pestanas);
   --dv-drag-over-background-color: rgba(28, 53, 87, 0.16);
   --dv-drag-over-border-color: var(--sb-brand);
   --dv-tabs-container-scrollbar-color: var(--sb-border-strong);
   --dv-icon-hover-background-color: var(--sb-hover-ui);
   --dv-floating-box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
   --dv-overlay-z-index: 40;
-  --dv-tab-font-size: 10px;
+  --dv-tab-font-size: 11px;
   --dv-border-radius: 3px;
   --dv-tab-margin: 0;
   --dv-sash-color: transparent;
@@ -173,7 +202,7 @@
   border-bottom: 1px solid var(--sb-border);
 }
 .dockview-theme-sd .dv-tab {
-  height: 19px;
+  height: var(--sb-alto-pestana);
   padding: 0;
   margin-right: 2px;
   border-radius: 3px 3px 0 0;
@@ -235,20 +264,13 @@ body {
 .sb-anot text:not([data-sin-escala] text) {
   paint-order: stroke; stroke: var(--sb-bg); stroke-width: 2.5px; stroke-linejoin: round; vector-effect: non-scaling-stroke;
 }
+/* Detallado de vigas: con zoom ≥ 1 las líneas y los halos de texto no engrosan; alejado, escalan con el dibujo */
+svg.sb-trazo-fijo g.raiz :is(path, line, rect, circle, ellipse, polyline, polygon, text) { vector-effect: non-scaling-stroke; }
 @keyframes sb-giro { to { transform: rotate(360deg); } }
 .sb-girar { animation: sb-giro 0.9s linear infinite; transform-origin: center; }
 @keyframes sb-pulso { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 .sb-pulso { animation: sb-pulso 1.1s ease-in-out infinite; }
 
-@media print {
-  /* Sin recortes de las ventanas contenedoras: la memoria ocupa todas las páginas que necesite */
-  html, body { overflow: visible !important; height: auto !important; }
-  body * { visibility: hidden; }
-  *:has(.sb-imprimible) {
-    position: static !important; overflow: visible !important; height: auto !important; max-height: none !important;
-    width: auto !important; min-width: 0 !important; padding: 0 !important; background: none !important; box-shadow: none !important; border: none !important;
-  }
-  .sb-imprimible, .sb-imprimible * { visibility: visible; }
-  .sb-imprimible { zoom: 1 !important; width: 100% !important; padding: 0 !important; box-shadow: none !important; }
-  .sb-imprimible table, .sb-imprimible figure { break-inside: avoid; }
-}
+/* Cotas y textos de un plano que se editan en el dibujo: solo el azul las distingue; al pasar, se subrayan */
+.sb-editable { cursor: pointer; }
+.sb-editable:hover { text-decoration: underline; }

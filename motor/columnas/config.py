@@ -130,7 +130,8 @@ FACTORES_PHI: dict[Norma, FactoresPhi] = {
 @dataclass
 class ParametrosMotor:
     n_puntos_tabla: int = 20            # puntos del diagrama en tablas (5 a 60)
-    factor_sobrerresistencia: float = 1.25   # fy probable = factor·fy
+    factor_sobrerresistencia: float = 1.25   # Mpr = factor·Mn (E.060 21.6.5.1); con mpr_por_fy, fy probable = factor·fy
+    mpr_por_fy: bool = False            # criterio ACI 318 (18.7.6.1): Mpr con fs = 1.25·fy y Ø = 1
     meridianos: int = 24                # superficie dibujada (4 a 48)
     anillos: int = 8                    # superficie dibujada (2 a 12)
     n_angulos: int = 72                 # orientaciones del eje neutro para el cálculo
@@ -144,7 +145,7 @@ class ParametrosMotor:
 # ----------------------------------------------------------------------------
 @dataclass
 class OpcionesDiseno:
-    norma_diagrama: Norma = Norma.ACI318    # el diagrama de interacción se hace con ACI 318
+    norma_diagrama: Norma = Norma.E060      # Ø de la E.060 (9.3.2.2); ACI 318 solo como criterio ACI
     norma_cortante: Norma = Norma.E060      # Ø de cortante y todo lo demás: E.060
     sistema: Sistema = Sistema.PORTICOS     # dirección X-X (y la Y-Y si sistema_y es None)
     sistema_y: Sistema | None = None        # dirección Y-Y (E.060: el sistema puede diferir por dirección)
@@ -163,17 +164,18 @@ class OpcionesDiseno:
     separar_por_corte: bool = True          # S (y So) se juntan hasta que ØVn ≥ Vud (la hoja de validación no lo hace)
     paso_zuncho: float = 0.5                # cm, redondeo hacia abajo del paso del zuncho
     # --- criterios de cálculo (cada uno con su alternativa; Ash y Vu de pórticos siguen la norma)
-    uniaxial_por_direccion: bool = True     # P-Mx con las combinaciones X-X y P-My con las Y-Y
+    uniaxial_por_direccion: bool = True     # P-Mx con las combinaciones Y-Y y P-My con las X-X (el sismo que genera cada momento)
     pandeo_por_direccion: bool = True       # Pu máximo de cada dirección
     vud_minimo_porticos: str = "Vu"         # "Vu" del análisis (E.060 21.6.5.1) o "V2.5S" (sismo × 2.5)
     vud_muros_no_menor_vu: bool = False     # muros: Vud ≥ Vu además del mínimo de 21.4.3
     ash_bc_norma: bool = True               # bc ⟂ a las ramas, por rectángulo en T y L (norma) o paralelo y de la caja
+    exencion_nucleo: bool = True            # 21.6.4.1(d): sin la ec. (21-3) si el núcleo solo resiste las combinaciones (la hoja no lo aplica)
     corte_por_dc: bool = True               # gobierna la combinación de mayor D/C, cada una con su Pu (norma) o la de mayor Vud
-    nudo_minimo_35: bool = False            # Av,mín ≥ 3.5·b·s/fy además de 0.2·√f'c·b·s/fy
+    nudo_minimo_35: bool = True             # 11.11.2 → ec. 11-13: Av,mín = 0.2·√f'c·b·s/fy, «pero no menor que» 3.5·b·s/fy
     bresler_po_reducido: bool = True        # Bresler con Po = ØPn,máx y, bajo 0.1f'cAg, D/C a Pu constante
     # --- empalmes por traslape (solo si se activa)
     empalme: bool = False                   # calcula, verifica y dibuja el empalme
-    empalme_clase: float = 1.3              # todas las barras en un punto (caso A): Ls = 1.3·T (tabla) o 1.3·ld
+    empalme_clase: float = 1.0              # Ls = T de la tabla (ya es clase B, 1.3·ld con ψt = 1); Ø1" o mayor: mecánico
     confinar_empalme: bool = True           # estribos a So en la longitud de empalme (21.6.3.2)
 
     def sistema_en(self, direccion: str) -> Sistema:
@@ -199,7 +201,7 @@ class OpcionesDiseno:
     def criterios_alternativos(cls, **kw) -> "OpcionesDiseno":
         """Todas las alternativas a la norma: P-M por eje neutro, magnificación siempre, V2.5S, Ash por caja y corte por Vud."""
         base = dict(diagrama_pm=DiagramaPM.EJE_NEUTRO, magnificar_todas=False, despreciar_esbeltez=False,
-                    vud_minimo_porticos="V2.5S", ash_bc_norma=False, corte_por_dc=False, confinar_empalme=False)
+                    vud_minimo_porticos="V2.5S", ash_bc_norma=False, corte_por_dc=False, exencion_nucleo=False, confinar_empalme=False)
         base.update(kw)
         return cls(**base)
 

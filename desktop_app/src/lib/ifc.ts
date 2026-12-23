@@ -12,9 +12,12 @@ import { useBeamStore } from "../store/useBeamStore";
 import { estadoColumna, useColumnStore } from "../store/useColumnStore";
 import type { Columna, Edificio, OffsetApoyo } from "../types/beamDTO";
 import { refuerzoCimentacion, refuerzoEdificio, type P3, type Refuerzo3D } from "./armado3d";
+import { diametro3D } from "./coloresSeccion";
+import { losasFisicas, refuerzoLosas, type DatosLosas3D } from "./losas3d";
+import { resultadoVigente as losasVigentes, useLosaStore } from "../store/useLosaStore";
 import { columnaFisica, extensionPlanta, perfilColumna, rectSegmento } from "./geometria";
 import { areaPoligono, modeloFisico, type PiezaViga } from "./modeloFisico";
-import { baseEdificio, columnasBase, piezasVigaCimentacion, poligonoCaja } from "./cimentacion";
+import { apoyosBase, baseEdificio, columnasBase, cotasCim3D, piezasVigaCimentacion, placasBase, poligonoCaja, type ApoyoBase } from "./cimentacion";
 import { NOMBRE_TIPO_ZAPATA, resultadoVigente, useCimentacionStore } from "../store/useCimentacionStore";
 import { vigaVerifica } from "./verificaciones";
 import { sistemaDeViga } from "./sistemaViga";
@@ -242,26 +245,32 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
       `(${ejesU.map((a) => a.eje).join(",")}),(${ejesV.map((a) => a.eje).join(",")}),$,$)`));
   }
 
+  // Columnas y placas del primer piso desde la cara de su zapata o viga de cimentación (como la vista 3D)
+  const apoyos = apoyosBase(useCimentacionStore.getState(), ed, offsets), nivelBase = baseEdificio(ed).nivel;
   orden.forEach((n) => {
     const piso = pisos.get(n.nombre)!;
     const pisoBase = pisoBaseDe(n);
     const z0Rel = n.z - n.altura - pisoBase.elev;
+    /** Arranque (relativo a su piso) y altura de un elemento vertical: con su apoyo en el primer piso. */
+    const tramo = (ap: ApoyoBase | undefined): [number, number] =>
+      (n.nombre === nivelBase && ap ? [ap.cara - pisoBase.elev, n.z - ap.cara] : [z0Rel, n.altura]);
     // Columnas
     ed.columnas.filter((c) => c.nivel == null || c.nivel === n.nombre).forEach((c) => {
       const cf = columnaFisica(c, off(c.id)), a = ((c.angulo ?? 0) * Math.PI) / 180;   // punto de inserción y movimiento en planta
-      const pos = w.ejes([cf.x, cf.y, z0Rel], [0, 0, 1], [Math.cos(a), Math.sin(a), 0]);
+      const [zc, alto] = tramo(apoyos.columnas[c.id]);
+      const pos = w.ejes([cf.x, cf.y, zc], [0, 0, 1], [Math.cos(a), Math.sin(a), 0]);
       const pf = perfilIFC(c);
       const perfil = "radio" in pf
         ? w.add(`IFCCIRCLEPROFILEDEF(.AREA.,$,${w.add(`IFCAXIS2PLACEMENT2D(${w.punto([0, 0])},$)`)},${r(pf.radio)})`)
         : poligonal(pf);
       const el = w.add(`IFCCOLUMN('${guid("Columna", c.id, n.nombre)}',$,${txt(`${c.label} ${n.nombre}`)},${txt(c.seccion || "")},$,${lugar(pisoBase.pl)},` +
-        `${forma([extrusion(perfil, pos, n.altura)])},${txt(c.id)},.COLUMN.)`);
+        `${forma([extrusion(perfil, pos, alto)])},${txt(c.id)},.COLUMN.)`);
       pisoBase.elementos.push(el);
       concreto(c.fc || fcRef, el);
       nConcreto += 1;
       const area = "radio" in pf ? Math.PI * pf.radio ** 2 : areaPoligono(pf);
       comunes(el, "Pset_ColumnCommon", c.seccion || c.label);
-      cantidades(el, "Qto_ColumnBaseQuantities", [["L", "Length", n.altura], ["A", "CrossSectionArea", area], ["V", "GrossVolume", area * n.altura]]);
+      cantidades(el, "Qto_ColumnBaseQuantities", [["L", "Length", alto], ["A", "CrossSectionArea", area], ["V", "GrossVolume", area * alto]]);
       if (c.nivel != null || ed.niveles.length === 1) anfitriones.set(c.id, el);
       const pc = props.columnas[c.id];
       if (pc) pset(el, pc);
@@ -313,14 +322,14 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
       const L = Math.hypot(p.x2 - p.x1, p.y2 - p.y1);
       if (L < 1e-3) return;
       const contornoMuro = (fisico.muros.contornos.get(p.id) ?? rectSegmento(p.x1, p.y1, p.x2, p.y2, p.espesor)) as [number, number][];
-      const area = areaPoligono(contornoMuro);
+      const area = areaPoligono(contornoMuro), [zm, alto] = tramo(p.material !== "albanileria" ? apoyos.placas[p.label] : undefined);
       const el = w.add(`IFCWALL('${guid("Muro", p.id, n.nombre)}',$,${txt(`${p.label} ${n.nombre}`)},$,$,${lugar(pisoBase.pl)},` +
-        `${forma([extrusion(poligonal(contornoMuro), w.ejes([0, 0, z0Rel]), n.altura)])},${txt(p.id)},.SHEAR.)`);
+        `${forma([extrusion(poligonal(contornoMuro), w.ejes([0, 0, zm]), alto)])},${txt(p.id)},.SHEAR.)`);
       pisoBase.elementos.push(el);
       concreto(fcRef, el);
       nConcreto += 1;
       comunes(el, "Pset_WallCommon", p.seccion || p.label);
-      cantidades(el, "Qto_WallBaseQuantities", [["L", "Length", area / p.espesor], ["L", "Height", n.altura], ["L", "Width", p.espesor], ["V", "GrossVolume", area * n.altura]]);
+      cantidades(el, "Qto_WallBaseQuantities", [["L", "Length", area / p.espesor], ["L", "Height", alto], ["L", "Width", p.espesor], ["V", "GrossVolume", area * alto]]);
     });
     // Losas
     ed.losas.filter((l) => l.nivel === n.nombre && l.poligono.length >= 3).forEach((l, k) => {
@@ -332,7 +341,7 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
             return extrusion(poligonal(pl.perfil), w.ejes(pl.origen.map((v, i) => v - pl.normal[i] * l.espesor) as P3, pl.normal, pl.ejeX), l.espesor);
           })()
         : extrusion(poligonal(l.poligono.map((q) => [q[0], q[1]] as [number, number])), w.ejes([0, 0, -l.espesor]), l.espesor);
-      const el = w.add(`IFCSLAB('${guid("Losa", n.nombre, l.id ?? k)}',$,${txt(`Losa ${n.nombre}-${k + 1}`)},$,$,${lugar(piso.pl)},${forma([solido])},$,.FLOOR.)`);
+      const el = w.add(`IFCSLAB('${guid("Losa", n.nombre, l.id ?? k)}',$,${txt(`Losa ${n.nombre}-${l.id || k + 1}`)},$,$,${lugar(piso.pl)},${forma([solido])},$,.FLOOR.)`);
       piso.elementos.push(el);
       concreto(fcRef, el);
       nConcreto += 1;
@@ -345,10 +354,11 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
   // con la cara superior en la base y el espesor hacia abajo; su armado (si está verificada) se agrega a cada una.
   const cim = useCimentacionStore.getState();
   if (cim.zapatas.length || cim.vigas.length) {
+    const cotas = cotasCim3D(cim, ed), zBase = baseEdificio(ed).z;      // fondo común: cada pieza a su cota, desde la base
     cim.zapatas.forEach((z) => {
       const perfil = poligonoCaja(z), area = areaPoligono(perfil);
       const el = w.add(`IFCFOOTING('${guid("Zapata", z.id)}',$,${txt(`${z.id} ${NOMBRE_TIPO_ZAPATA[z.tipo]}`)},$,$,${lugar(base.pl)},` +
-        `${forma([extrusion(poligonal(perfil), w.ejes([0, 0, -z.espesor]), z.espesor)])},${txt(z.id)},.PAD_FOOTING.)`);
+        `${forma([extrusion(poligonal(perfil), w.ejes([0, 0, cotas.zapata(z)[0] - zBase]), z.espesor)])},${txt(z.id)},.PAD_FOOTING.)`);
       base.elementos.push(el);
       anfitriones.set(z.id, el);
       concreto(fcRef, el);
@@ -356,11 +366,13 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
       comunes(el, "Pset_FootingCommon", `Zapata ${NOMBRE_TIPO_ZAPATA[z.tipo].toLowerCase()}`);
       cantidades(el, "Qto_FootingBaseQuantities", [["L", "Length", z.x1 - z.x0], ["L", "Width", z.y1 - z.y0], ["L", "Height", z.espesor], ["V", "GrossVolume", area * z.espesor]]);
     });
-    const cols = columnasBase(ed, offsets);
-    cim.vigas.forEach((v) => piezasVigaCimentacion(v, cols, cim.zapatas).forEach((q, k, todas) => {
+    const edC = cim.edificioCim ?? ed;                  // nudos del modelo de la cimentación (el importado para ella)
+    const cols = columnasBase(edC, cim.edificioCim ? {} : offsets);
+    const placas = placasBase(edC);
+    cim.vigas.forEach((v) => piezasVigaCimentacion(v, cols, cim.zapatas, placas).forEach((q, k, todas) => {
       const area = areaPoligono(q.poligono), suf = todas.length > 1 ? `-${k + 1}` : "";
       const el = w.add(`IFCFOOTING('${guid("VigaCim", v.id, k)}',$,${txt(`${v.id}${suf}`)},${txt(`Viga de cimentación ${Math.round(v.b * 100)}x${Math.round(v.h * 100)}`)},$,${lugar(base.pl)},` +
-        `${forma([extrusion(poligonal(q.poligono), w.ejes([0, 0, -v.h]), v.h)])},${txt(v.id)},.FOOTING_BEAM.)`);
+        `${forma([extrusion(poligonal(q.poligono), w.ejes([0, 0, cotas.viga(v)[0] - zBase]), v.h)])},${txt(v.id)},.FOOTING_BEAM.)`);
       base.elementos.push(el);
       if (k === 0) anfitriones.set(v.id, el);
       concreto(fcRef, el);
@@ -376,13 +388,26 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
   // en un edificio se repiten cientos de veces, así el archivo pesa una fracción.
   const mapas = new Map<string, string>();
   const ejesOrigen = w.ejes(origen);
-  const representacion = (pts: P3[], db: number): string => {
+  // Cada diámetro con su color, el mismo del armado 3D de la app (lib/coloresSeccion.ts)
+  const estilos = new Map<string, string>();
+  const estiloDe = (diametro: string, db: number): string => {
+    const { nombre, color } = diametro3D(diametro, db);
+    let e = estilos.get(nombre);
+    if (!e) {
+      const rgb = w.add(`IFCCOLOURRGB($,${r(((color >> 16) & 255) / 255)},${r(((color >> 8) & 255) / 255)},${r((color & 255) / 255)})`);
+      e = w.add(`IFCSURFACESTYLE(${txt(`Acero Ø${nombre}`)},.BOTH.,(${w.add(`IFCSURFACESTYLESHADING(${rgb},0.)`)}))`);
+      estilos.set(nombre, e);
+    }
+    return e;
+  };
+  const representacion = (pts: P3[], db: number, diametro: string): string => {
     const o = pts[0];
     const rel = pts.map((p) => [p[0] - o[0], p[1] - o[1], p[2] - o[2]] as P3);
     const firma = `${db.toFixed(4)}|${rel.map((p) => p.map((v) => v.toFixed(3)).join(",")).join(";")}`;
     let mapa = mapas.get(firma);
     if (!mapa) {
       const solido = w.add(`IFCSWEPTDISKSOLID(${w.add(`IFCPOLYLINE((${rel.map((p) => w.punto(p)).join(",")}))`)},${r(db / 2)},$,$,$)`);
+      w.add(`IFCSTYLEDITEM(${solido},(${estiloDe(diametro, db)}),$)`);
       const rep = w.add(`IFCSHAPEREPRESENTATION(${cuerpo},'Body','AdvancedSweptSolid',(${solido}))`);
       mapa = w.add(`IFCREPRESENTATIONMAP(${ejesOrigen},${rep})`);
       mapas.set(firma, mapa);
@@ -401,7 +426,7 @@ export function generarIFC(ed: Edificio, refuerzo: Refuerzo3D[], offsets: Record
     const fy = fyPor.get(b.idElemento) ?? 4200;
     const area = (Math.PI * b.db * b.db) / 4;
     const firma = pts.map((p) => p.map((v) => v.toFixed(3)).join(",")).join(";");
-    const bar = w.add(`IFCREINFORCINGBAR('${guid("Barra", b.idElemento, firma)}',$,${txt(nombre)},$,$,${plOrigen},${representacion(pts, b.db)},${txt(`${b.idElemento}-${i}`)},` +
+    const bar = w.add(`IFCREINFORCINGBAR('${guid("Barra", b.idElemento, firma)}',$,${txt(nombre)},$,$,${plOrigen},${representacion(pts, b.db, b.diametro)},${txt(`${b.idElemento}-${i}`)},` +
       `${txt(`fy = ${fy} kgf/cm²`)},${r(b.db)},${r(area)},${r(largo)},${b.tipo === "estribo" ? ".LIGATURE." : ".MAIN."},.TEXTURED.)`);
     acero(fy, bar);
     nBarras += 1;
@@ -443,16 +468,26 @@ export async function exportarIFC(): Promise<void> {
   if (!ed) { s.setMensaje("No hay un modelo cargado para exportar a IFC."); return; }
   const cim = useCimentacionStore.getState();
   const baseEd = baseEdificio(ed);
-  const refuerzo = [...refuerzoEdificio(ed, { vigas: true, columnas: true }, s.disenos, s.ediciones, s.edicionesEstribos, cs.armado3d, s.offsetsApoyos),
+  // Losas trabajadas en «Losas»: su concreto con la forma real y su acero
+  const ls = useLosaStore.getState();
+  const datosLosas: DatosLosas3D = { niveles: ls.niveles, secciones: ls.secciones, config: ls.config,
+    resultados: Object.fromEntries(Object.keys(ls.niveles).map((n) => [n, losasVigentes(n, ls)])) };
+  const edFisico = { ...ed, losas: losasFisicas(ed, datosLosas) };
+  const refuerzo = [...refuerzoEdificio(ed, { vigas: true, columnas: true }, s.disenos, s.ediciones, s.edicionesEstribos, cs.armado3d, s.offsetsApoyos, apoyosBase(cim, ed, s.offsetsApoyos).columnas),
+    ...refuerzoLosas(ed, datosLosas),
     ...(cim.resultado && resultadoVigente(cim)
-      ? refuerzoCimentacion(cim.zapatas, cim.vigas, cim.resultado, cim.config, baseEd.z, columnasBase(ed, s.offsetsApoyos), baseEd.nivel ?? "") : [])];
+      ? refuerzoCimentacion(cim.zapatas, cim.vigas, cim.resultado, cim.config, cotasCim3D(cim, ed), columnasBase(cim.edificioCim ?? ed, cim.edificioCim ? {} : s.offsetsApoyos), placasBase(cim.edificioCim ?? ed), baseEd.nivel ?? "") : [])];
   const vigas: Record<string, Record<string, string | number>> = {};
   Object.entries(s.disenos).forEach(([id, p]) => {
     const edB = s.ediciones[id] ?? {}, edE = s.edicionesEstribos[id] ?? {};
     const sistema = sistemaDeViga(s.config, ed, ed.vigas.find((v) => v.id_viga === id));
+    // Con las ediciones del usuario y sus alertas ignoradas, como las barras del IFC y la planta
+    const rec = recalcularCapacidad(p, edB, edE);
+    const corrida = (cara: "sup" | "inf") => [...new Set(rec.barras.filter((b) => b.cara === cara && b.tipo.startsWith("CORRIDA"))
+      .map((b) => b.rotulo_texto.replace(/ L=.*$/, "")))].join(" / ") || p.resumen_diseno.corridas[cara].texto;
     vigas[id] = {
-      "Acero superior corrido": p.resumen_diseno.corridas.sup.texto, "Acero inferior corrido": p.resumen_diseno.corridas.inf.texto,
-      Estado: vigaVerifica(p, recalcularCapacidad(p, edB, edE), { edB, edE, sistema }) ? "Cumple" : "No cumple", Norma: "NTE E.060 / ACI 318",
+      "Acero superior corrido": corrida("sup"), "Acero inferior corrido": corrida("inf"),
+      Estado: vigaVerifica(p, rec, { edB, edE, sistema }, s.ignoradas[id]) ? "Cumple" : "No cumple", Norma: "NTE E.060 / ACI 318",
     };
   });
   const columnas: Record<string, Record<string, string | number>> = {};
@@ -460,7 +495,7 @@ export async function exportarIFC(): Promise<void> {
     columnas[q.id] = { Armado: q.texto_acero, Estribos: q.estribos, "Cuantía (%)": Math.round(q.rho * 10000) / 100,
       "D/C máximo": q.dc_max, Estado: estadoColumna(q).texto, Norma: "NTE E.060 / ACI 318" };
   });
-  const res = generarIFC(ed, refuerzo, s.offsetsApoyos, { vigas, columnas });
+  const res = generarIFC(edFisico, refuerzo, s.offsetsApoyos, { vigas, columnas });
   const nombre = `${ed.nombre.replace(/[^\w\- ]+/g, "").trim() || "modelo"}.ifc`;
   const ruta = await backend.guardarArchivo(nombre, res.contenido, { nombre: "IFC 4", extensiones: ["ifc"] });
   if (!ruta) { s.setMensaje("Exportación IFC cancelada."); return; }

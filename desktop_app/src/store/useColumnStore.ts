@@ -11,8 +11,22 @@ export type HerramientaSeccion = "seleccion" | "estribo" | "grapa" | "rombo";
 
 const CONFIG_INICIAL: ConfiguracionColumnas = {
   sistema_x: "SPE", sistema_y: "SPE", fc: 210, fy: 4200, recubrimiento: 4, estribo: 'Ø3/8"', rho_inicial: 0.01,
-  criterio_dc: "RADIAL", norma_diagrama: "ACI318", empalme: false, confinar_toda: false, compartir_armado: "no",
-  tramos_pisos: [], pisos_tipicos: {}, secciones_uniformes: [], pisos_tipicos_columna: {}, h_viga_defecto: 0.6, paso_estribos: 2.5,
+  criterio_dc: "RADIAL", norma_diagrama: "E060", mpr_por_fy: false, empalme: false, confinar_toda: false, compartir_armado: "no",
+  tramos_pisos: [], pisos_tipicos: {}, secciones_uniformes: [], pisos_tipicos_columna: {}, h_viga_defecto: 0.5, paso_estribos: 2.5,
+  rho_max_recomendada: 0.04,
+};
+
+/** Los criterios ACI de columnas (Ø por deformación unitaria, Mpr con 1.25 fy) tienen código, pero aún no se ofrecen. */
+export const CRITERIOS_ACI_COLUMNAS = false;
+
+/** Criterios fijos (ya no se eligen en Parámetros de columnas; un proyecto guardado puede traer otros): armado inicial
+ *  desde ρ = 1 %, D/C radial, So y S cada 2.5 cm, viga de 0.50 m si no se conoce y sin confinar toda la altura. */
+const CRITERIOS_FIJOS_COLUMNAS = { rho_inicial: 0.01, criterio_dc: "RADIAL", paso_estribos: 2.5, h_viga_defecto: 0.5, confinar_toda: false } as const;
+
+/** Configuración que se usa: con los criterios fijos y sin los criterios ACI mientras no estén disponibles. */
+export const configColumnasVigente = (c: ConfiguracionColumnas): ConfiguracionColumnas => {
+  const f = { ...c, ...CRITERIOS_FIJOS_COLUMNAS, rho_max_recomendada: c.rho_max_recomendada ?? 0.04 };
+  return CRITERIOS_ACI_COLUMNAS ? f : { ...f, norma_diagrama: "E060", mpr_por_fy: false };
 };
 
 /** Estado a mostrar: la falta de refuerzo transversal va aparte de una falla de resistencia a flexocompresión. */
@@ -32,7 +46,38 @@ export const estadoColumna = (q: EstadoDe): { texto: string; clase: string } => 
   const e = estadoEfectivo(q);
   return e === "cumple" ? { texto: q.cumple ? "Cumple" : "Cumple (alertas ignoradas)", clase: q.cumple ? "text-[var(--sb-ok)]" : "text-[var(--sb-text-dim)]" }
     : e === "falta_transversal" ? { texto: "Falta refuerzo transversal", clase: "text-[var(--sb-label-orange)]" }
-    : { texto: "No cumple", clase: "text-[var(--sb-fail)]" };
+    : { texto: textoNoCumple(fallasVivas(q)), clase: "text-[var(--sb-fail)]" };
+};
+
+/** Verificaciones que fallan sin las alertas ignoradas. */
+const fallasVivas = (q: EstadoDe): string[] => {
+  const ign = q.id ? useColumnStore.getState().ignoradas[q.id] ?? [] : [];
+  return (q.fallan ?? []).filter((n) => !ign.includes(n));
+};
+
+/** Familia de cada verificación de columnas (columnas/diseno.py, verificaciones) y su prioridad en el estado; las de
+ *  placas (fallasPlaca) y vigas (estadoViga) ya llegan por familia: «flexión» de vigas va primero, como flexocompresión.
+ *  Lo que no está aquí va al final, con su nombre y en su orden. */
+const FAMILIAS_FALLA: [RegExp, string, number][] = [
+  [/^flexi[oó]n$/i, "flexión", 0],
+  [/^flexocompresión/i, "flexocompresión", 0], [/^(pandeo|esbeltez)/i, "esbeltez", 1], [/^cuantía \d/i, "cuantía", 2],
+  [/^cortante/i, "cortante", 3], [/^nudo/i, "nudo", 4], [/^Ash\b/, "Ash", 5], [/^S(o)? colocado/, "separación de estribos", 5],
+];
+/** Los símbolos (Ash, So, S, hx) no pasan a minúscula. */
+const SIMBOLO = /^(Ash|So|S|Lo|hx)\b/;
+
+/** «No cumple: flexocompresión, cortante»: las dos primeras familias que fallan, sin repetir (P-Mx, P-My y biaxial son
+ *  «flexocompresión»), por prioridad (flexión o flexocompresión, esbeltez, cuantía, cortante, nudo, resto); el mismo
+ *  formato en columnas, placas (estadoPlaca) y vigas (estadoViga: «No cumple: flexión, cortante»). */
+export const textoNoCumple = (fallas: string[]): string => {
+  const familias = new Map<string, number>();
+  fallas.forEach((n) => {
+    const f = FAMILIAS_FALLA.find(([re]) => re.test(n));
+    const t = f ? f[1] : SIMBOLO.test(n) ? n : n.charAt(0).toLowerCase() + n.slice(1);
+    if (!familias.has(t)) familias.set(t, f ? f[2] : 5);
+  });
+  const orden = [...familias].sort((a, b) => a[1] - b[1]).map(([t]) => t);   // sort estable: el resto, en su orden
+  return orden.length ? `No cumple: ${orden.slice(0, 2).join(", ")}${orden.length > 2 ? "…" : ""}` : "No cumple";
 };
 
 /** Pestaña donde se ve cada verificación. */
@@ -95,6 +140,8 @@ interface EstadoColumnas {
   deshacer: () => Promise<void>;
   rehacer: () => Promise<void>;
   aplicarConfig: (c: ConfiguracionColumnas) => Promise<void>;
+  /** Rediseña solo la columna activa (y las de su grupo de armado) con la configuración actual. */
+  redisenarActiva: () => Promise<void>;
   /**
    * Pisos donde la columna activa lleva el mismo armado (incluye el suyo): pasa a ser la columna patrón de esos pisos.
    * Se quitan de sus grupos anteriores; los demás grupos marcados siguen igual.
@@ -106,6 +153,9 @@ const resumenDe = (r: ResultadoColumna): ResumenColumna => ({
   id: r.id, label: r.label, nivel: r.nivel, cumple: r.cumple, dc_max: r.estado.dc_max, dc_flexion: r.estado.dc_flexion,
   dc_corte: r.estado.dc_corte, texto_acero: r.seccion.texto_acero, designacion: r.seccion.designacion,
   estribos: r.estado.estribos, rho: r.seccion.rho, grupo_armado: r.grupo_armado, extremo: r.extremo,
+  // El juego del rótulo de estribos, como columnas_engine.resumen_columna
+  n_grapas: r.seccion.piezas.filter((p) => p.tipo === "G").length,
+  n_estribos: r.seccion.piezas.filter((p) => p.tipo !== "G").length,
   estado_global: r.estado_global, falta_transversal: r.falta_transversal, fallan: r.fallan, completo: r.completo,
 });
 
@@ -114,7 +164,7 @@ export const armado3DDe = (r: ResultadoColumna): Armado3DColumna => ({
   id: r.id, label: r.label, nivel: r.nivel, x: r.x, y: r.y, angulo: r.angulo, hn: r.hn, h_viga: r.h_viga, cumple: r.cumple,
   barras: r.seccion.barras.map((b) => [b.x, b.y, b.db]),
   piezas: r.seccion.piezas.map((p) => ({ db: p.db, cerrada: p.cerrada, tipo: p.tipo, puntos: p.puntos })),
-  perimetrales: r.seccion.piezas.flatMap((p, i) => (["E", "C", "Z"].includes(p.tipo) ? [i] : [])),
+  piezas_nudo: r.seccion.piezas.flatMap((p, i) => (r.confinamiento.nudo_completo || ["E", "C", "Z"].includes(p.tipo) ? [i] : [])),
   posiciones: r.confinamiento.posiciones, posiciones_nudo: r.confinamiento.posiciones_nudo,
   zuncho: r.confinamiento.zuncho, So: r.confinamiento.So,
 });
@@ -123,6 +173,14 @@ export type CapaSeccion = "armado" | "cad";
 /** Capa con la que se abre la sección: ARMADO (la de trabajo); AUTOCAD se elige en el panel. */
 function capaInicial(): CapaSeccion {
   return "armado";
+}
+
+/** Memoria de la columna activa: antes completa el diseño con la superficie P-Mx-My (verificación biaxial radial). Es
+ *  la única entrada a la memoria: menú Archivo, menú Diseño, barra principal y barra de la columna. */
+export async function abrirMemoriaColumna(): Promise<void> {
+  await useColumnStore.getState().completar();
+  const { useBeamStore } = await import("./useBeamStore");
+  useBeamStore.getState().abrirModal("memoria_columna");
 }
 
 export const useColumnStore = create<EstadoColumnas>((set, get) => {
@@ -193,7 +251,7 @@ export const useColumnStore = create<EstadoColumnas>((set, get) => {
     inicializar: async () => {
       try {
         const c = await backend.configColumnasDefault();
-        set({ config: { ...CONFIG_INICIAL, ...c } });
+        set({ config: configColumnasVigente({ ...CONFIG_INICIAL, ...c }) });
       } catch { /* demo sin snapshot de columnas: valores iniciales */ }
     },
     reiniciar: () => set({ columnaActiva: null, columnaHover: null, disenos: {}, resumen: {}, armado3d: {}, errores: {}, ediciones: {}, pendiente: {}, historial: {}, ignoradas: {}, alerta: null }),
@@ -252,16 +310,21 @@ export const useColumnStore = create<EstadoColumnas>((set, get) => {
     },
 
     disenarTodas: async (nivel) => {
+      if (get().ocupado) return "Ya se están diseñando columnas.";
       set({ ocupado: true });
       try {
-        const d = await backend.disenarColumnas(get().config, get().ediciones, nivel);
+        // Las de confinamiento de albañilería las diseña E.070: aquí no se diseñan y se quita su diseño anterior
+        // (importación diferida: el store de albañilería lee este al cargar)
+        const confinamiento = (await import("./useAlbanileriaStore")).idsConfinamiento();
+        const d = await backend.disenarColumnas(get().config, get().ediciones, nivel, undefined, [...confinamiento]);
         const resumen = Object.fromEntries(d.resumen.map((r) => [r.id, r]));
         // Los resultados en caché de las columnas recalculadas ya no valen: el panel activo se vuelve a pedir
         const activa = get().columnaActiva;
         set((s) => {
-          const disenos = { ...s.disenos }, pendiente = { ...s.pendiente };
+          const disenos = { ...s.disenos }, pendiente = { ...s.pendiente }, res = { ...s.resumen, ...resumen }, a3 = { ...s.armado3d, ...d.armado3d };
           d.resumen.forEach((r) => { delete disenos[r.id]; delete pendiente[r.id]; });
-          return { disenos, pendiente, resumen: { ...s.resumen, ...resumen }, armado3d: { ...s.armado3d, ...d.armado3d }, errores: d.errores };
+          confinamiento.forEach((id) => { delete disenos[id]; delete pendiente[id]; delete res[id]; delete a3[id]; });
+          return { disenos, pendiente, resumen: res, armado3d: a3, errores: d.errores };
         });
         if (activa && resumen[activa]) await get().seleccionar(activa);
         const faltan = d.resumen.filter((r) => r.estado_global === "falta_transversal").length;
@@ -269,7 +332,8 @@ export const useColumnStore = create<EstadoColumnas>((set, get) => {
         const nErr = Object.keys(d.errores).length;
         return `${d.resumen.length} columnas diseñadas${nivel ? ` en ${nivel}` : ""}: ${d.resumen.length - fallan - faltan} cumplen, ` +
           `${faltan} con falta de refuerzo transversal, ${fallan} no cumplen` +
-          (nErr ? ` · ${nErr} sin diseñar (${Object.values(d.errores)[0]})` : "");
+          (nErr ? ` · ${nErr} sin diseñar (${Object.values(d.errores)[0]})` : "") +
+          (confinamiento.size ? " · sin las de confinamiento (E.070)" : "");
       } finally {
         set({ ocupado: false });
       }
@@ -372,6 +436,16 @@ export const useColumnStore = create<EstadoColumnas>((set, get) => {
         (p.faltan.length ? ` · aún falta en ${p.faltan.join(" y ")}: reduzca So o aumente el estribo` : " · cumple soporte lateral, Ash y cortante");
     },
 
+    redisenarActiva: async () => {
+      const id = get().columnaActiva;
+      if (!id) return;
+      const g = get().disenos[id]?.grupo_armado;
+      const ids = new Set([id, ...Object.values(get().disenos).filter((d) => g && d.grupo_armado === g).map((d) => d.id)]);
+      const quitar = <T,>(r: Record<string, T>) => Object.fromEntries(Object.entries(r).filter(([k]) => !ids.has(k)));
+      set((s) => ({ disenos: quitar(s.disenos), pendiente: quitar(s.pendiente), errores: quitar(s.errores) }));
+      await get().seleccionar(id);
+    },
+
     restablecer: async () => {
       const g = grupoActivo();
       if (!g || !get().ediciones[g]) return;
@@ -405,7 +479,8 @@ export const useColumnStore = create<EstadoColumnas>((set, get) => {
       await previsualizar();
     },
 
-    aplicarConfig: async (config) => {
+    aplicarConfig: async (cfg) => {
+      const config = configColumnasVigente(cfg);
       set({ config, disenos: {}, resumen: {}, armado3d: {}, errores: {}, pendiente: {} });
       const id = get().columnaActiva;
       if (id) await get().seleccionar(id);

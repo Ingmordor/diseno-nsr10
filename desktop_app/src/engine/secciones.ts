@@ -19,7 +19,14 @@ export function seccionesEditadas(
     const dbEst = est ? (diamBarra(est.diametro) || secs[s.tramo_idx].db_estribo) : secs[s.tramo_idx].db_estribo;
     const sec = { ...secs[s.tramo_idx], db_estribo: dbEst };
     const recLat = (sec.rec_libre + sec.db_estribo) / 100;
-    const varillas: Varilla[] = s.varillas.filter((v) => v.cara === "lateral");
+    // Piel: la del tramo (editada o del diseño) repartida en la altura, contra las ramas del estribo; sin estribos, la del motor
+    const piel = est ? est.piel ?? null : undefined;
+    const varillas: Varilla[] = piel === undefined ? s.varillas.filter((v) => v.cara === "lateral") : [];
+    if (piel && piel.n > 0) {
+      const db = diamBarra(piel.diametro) / 100, x0 = recLat + db / 2, x1 = s.b - recLat - db / 2;
+      Array.from({ length: piel.n }, (_, k) => (s.h * (k + 1)) / (piel.n + 1)).forEach((y) => [x0, x1].forEach((x) =>
+        varillas.push({ x, y, r: db / 2, diametro: piel.diametro, id_barra: `PIEL_TRAMO_${s.tramo_idx + 1}`, tipo: "PIEL", capa: 0, cara: "lateral" })));
+    }
     (["sup", "inf"] as const).forEach((cara) => {
       const presentes = barras.filter((b) => b.cara === cara && b.x_inicio - 1e-9 <= s.x_global && s.x_global <= b.x_fin + 1e-9);
       [1, 2, 3].forEach((capa) => {
@@ -46,14 +53,16 @@ export function seccionesEditadas(
     const texto = (cara: string) => {
       const m = new Map<string, number>();
       varillas.filter((v) => v.cara === cara).forEach((v) => m.set(v.diametro, (m.get(v.diametro) ?? 0) + 1));
-      return [...m.entries()].sort((a, b) => diamBarra(b[0]) - diamBarra(a[0])).map(([d, k]) => `${k}ø${d}`).join(" + ");
+      return [...m.entries()].sort((a, b) => diamBarra(b[0]) - diamBarra(a[0])).map(([d, k]) => `${k}Ø${d}`).join(" + ");
     };
     return {
       ...s,
       varillas,
       texto_superior: texto("sup"),
       texto_inferior: texto("inf"),
-      texto_estribo: est ? `${est.n_ramas > 2 ? `${est.n_ramas} ramas ` : ""}ø${est.diametro}` : s.texto_estribo,
+      texto_estribo: est ? `${est.n_ramas > 2 ? `${est.n_ramas} ramas ` : ""}Ø${est.diametro}` : s.texto_estribo,
+      // «1Ø3/8" c/cara», como el rótulo de piel del alzado (lib/pielViga.ts)
+      texto_piel: piel === undefined ? s.texto_piel : piel && piel.n > 0 ? `${piel.n}Ø${piel.diametro} c/cara` : "No requerido",
     };
   });
 }

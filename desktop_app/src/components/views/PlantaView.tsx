@@ -3,22 +3,24 @@ import { extensionZoom, filtroPaneo, sinAutoscroll } from "../../lib/zoomSeguro"
 import { useEffect, useMemo, useRef } from "react";
 import {
   columnaFisica, deNivel, extensionPlanta, fichaColumna, fmt2, huellaColumna, placaEnModo, puntoViga, rectSegmento, tramosEnPlanta, valorFuerza,
-  NOMBRE_FUERZA, claveFuerzaVista, type ClaveFuerza,
-} from "../../lib/geometria";
+  NOMBRE_FUERZA, claveFuerzaVista, trazoMurosUnidos, type ClaveFuerza, seccionTxt } from "../../lib/geometria";
+import { muroComoAlbanileria } from "../../lib/sistemaProyecto";
 import { modeloFisico } from "../../lib/modeloFisico";
 import { ajustarAnotaciones } from "../../lib/anotaciones";
 import { alinear, cajaColumna, lineasDeAlineacion, type LineaGuia, type ResultadoAlineacion } from "../../lib/alineacion";
 import { analisisViga, type FallaViga } from "../../lib/verificaciones";
 import { estadoColumna, estadoEfectivo, useColumnStore } from "../../store/useColumnStore";
 import { useVistaPanel } from "../../store/vistaPanel";
-import { filtroDe, NOMBRE_MODO, useBeamStore, vigaDe } from "../../store/useBeamStore";
+import { filtroDe, NOMBRE_MODO, representanteViga, useBeamStore, vigaDe } from "../../store/useBeamStore";
+import { pisoMaestro } from "../../lib/pisosEtabs";
 import type { Columna, VigaEdificio } from "../../types/beamDTO";
 import { PlantaBase } from "./PlantaBase";
+import { PlantaLosa } from "./PlantaLosa";
+import { FILA_COTA, FILA_TOTAL, K_PLANTA, MARCA_COTA, MARGEN_EJE, OFF_BURBUJA, R_BURBUJA, TXT_BURBUJA, TXT_COTA, TXT_NOMBRE, TXT_NOMBRE_VIGA } from "./EjesPlanta";
 import { sistemaDeViga } from "../../lib/sistemaViga";
 import { clavesPier } from "../../lib/pierMuro";
 
-const K = 40;              // px por metro a zoom 1
-const TXT = 0.16;          // altura de texto en m
+const K = K_PLANTA;        // px por metro a zoom 1; medidas de ejes, cotas y nombres: las de todas las plantas (EjesPlanta)
 type Sel = d3.Selection<SVGGElement, unknown, null, undefined>;
 
 const X = (x: number) => x * K;
@@ -27,15 +29,15 @@ const P = ([x, y]: [number, number]) => `${X(x)},${Y(y)}`;
 
 function burbuja(g0: Sel, x: number, y: number, texto: string) {
   // Se escala entera alrededor de su centro (anotación con tamaño mínimo en pantalla)
-  const g = g0.append("g").attr("data-ancla", `${X(x)},${Y(y)},${0.26 * K}`);
-  g.append("circle").attr("cx", X(x)).attr("cy", Y(y)).attr("r", 0.3 * K)
+  const g = g0.append("g").attr("data-ancla", `${X(x)},${Y(y)},${TXT_BURBUJA * K}`);
+  g.append("circle").attr("cx", X(x)).attr("cy", Y(y)).attr("r", R_BURBUJA * K)
     .attr("fill", "var(--sb-bg)").attr("stroke", "var(--sb-bubble)").attr("stroke-width", 1).attr("vector-effect", "non-scaling-stroke");
   g.append("text").attr("x", X(x)).attr("y", Y(y)).attr("dy", "0.35em").attr("text-anchor", "middle")
-    .attr("font-size", 0.26 * K).attr("fill", "var(--sb-bubble)").text(texto);
+    .attr("font-size", TXT_BURBUJA * K).attr("fill", "var(--sb-bubble)").text(texto);
 }
 
 function cota(g: Sel, a: [number, number], b: [number, number], texto: string, vertical: boolean) {
-  const t = 0.09;
+  const t = MARCA_COTA;
   g.append("line").attr("x1", X(a[0])).attr("y1", Y(a[1])).attr("x2", X(b[0])).attr("y2", Y(b[1]))
     .attr("stroke", "var(--sb-cota)").attr("stroke-width", 0.7).attr("vector-effect", "non-scaling-stroke");
   [a, b].forEach((p) => {
@@ -43,7 +45,7 @@ function cota(g: Sel, a: [number, number], b: [number, number], texto: string, v
       .attr("stroke", "var(--sb-cota)").attr("stroke-width", 0.9).attr("vector-effect", "non-scaling-stroke");
   });
   const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
-  const txt = g.append("text").attr("font-size", TXT * K).attr("fill", "var(--sb-cota)").attr("text-anchor", "middle").text(texto);
+  const txt = g.append("text").attr("font-size", TXT_COTA * K).attr("fill", "var(--sb-cota)").attr("text-anchor", "middle").text(texto);
   if (vertical) txt.attr("transform", `translate(${X(mx) - 4},${Y(my)}) rotate(-90)`);
   else txt.attr("x", X(mx)).attr("y", Y(my) - 3);
 }
@@ -94,10 +96,10 @@ function marcaEdicion(g: d3.Selection<SVGGElement, unknown, null, undefined> | d
   m.append("text").attr("text-anchor", "middle").attr("dy", "0.36em").attr("font-size", r).attr("fill", "#ffffff").text("✎");
 }
 
-/** Planta del nivel; con «Diseño: Cimentación», la planta de la base (solo accesible en ese modo). */
+/** Planta del nivel; con «Diseño: Cimentación», la planta de la base, y con «Diseño: Losas», la de losas del nivel. */
 export function PlantaView() {
   const modo = useBeamStore((s) => s.modoDiseno);
-  return modo === "cimentacion" ? <PlantaBase /> : <PlantaNivel />;
+  return modo === "cimentacion" ? <PlantaBase /> : modo === "losas" ? <PlantaLosa /> : <PlantaNivel />;
 }
 
 function PlantaNivel() {
@@ -106,10 +108,15 @@ function PlantaNivel() {
   const transformRef = useRef<d3.ZoomTransform | null>(null);
   const ajustadoPara = useRef<string>("");
   const ed = useBeamStore((s) => s.edificio);
-  const { vis, nivel } = useVistaPanel();
+  const { vis, nivel: nivelPanel } = useVistaPanel();
+  const gruposPisos = useBeamStore((s) => s.gruposPisos);
+  const gruposEjes = useBeamStore((s) => s.gruposEjes);
   const colorArea = useBeamStore((s) => s.colorArea);
+  const sistemas = useBeamStore((s) => `${s.config.sistema_x}|${s.config.sistema_y}`);
   const filtro = useMemo(() => filtroDe(vis), [vis]);
   const modo = useBeamStore((s) => s.modoDiseno);
+  // Vigas: la planta del piso maestro (la envolvente de su piso típico)
+  const nivel = ed && modo === "vigas" && nivelPanel ? pisoMaestro(ed, gruposPisos, nivelPanel) : nivelPanel;
   const elementoActivo = useBeamStore((s) => s.elementoActivo);
   const seleccionarElemento = useBeamStore((s) => s.seleccionarElemento);
   const hover = useBeamStore((s) => s.vigaHover);
@@ -171,7 +178,7 @@ function PlantaNivel() {
     if (raiz.empty()) raiz = sel.append("g").attr("class", "raiz");
     raiz.selectAll("*").remove();
     const e = extensionPlanta(ed);
-    const m = 1.6;
+    const m = MARGEN_EJE;
 
     const gLosa = raiz.append("g");
     const gEjes = raiz.append("g");
@@ -198,7 +205,7 @@ function PlantaNivel() {
         gEjes.append("line").attr("x1", X(a[0])).attr("y1", Y(a[1])).attr("x2", X(b[0])).attr("y2", Y(b[1]))
           .attr("stroke", "var(--sb-grid)").attr("stroke-width", 0.7).attr("stroke-dasharray", "10 3 2 3")
           .attr("vector-effect", "non-scaling-stroke");
-        const off = 0.32;
+        const off = OFF_BURBUJA;
         if (ej.orientacion === "X") { burbuja(gEjes, a[0], a[1] - off, ej.nombre); burbuja(gEjes, b[0], b[1] + off, ej.nombre); }
         else { burbuja(gEjes, a[0] - off, a[1], ej.nombre); burbuja(gEjes, b[0] + off, b[1], ej.nombre); }
       });
@@ -207,12 +214,12 @@ function PlantaNivel() {
     if (vis.cotas) {
       const ex = ed.ejes.filter((q) => q.orientacion === "X").sort((p, q) => p.coordenada - q.coordenada);
       const ey = ed.ejes.filter((q) => q.orientacion === "Y").sort((p, q) => p.coordenada - q.coordenada);
-      ex.slice(1).forEach((q, i) => cota(gCotas, [ex[i].coordenada, e.y1 + 0.75], [q.coordenada, e.y1 + 0.75],
+      ex.slice(1).forEach((q, i) => cota(gCotas, [ex[i].coordenada, e.y1 + FILA_COTA], [q.coordenada, e.y1 + FILA_COTA],
         fmt2(q.coordenada - ex[i].coordenada), false));
-      cota(gCotas, [e.x0, e.y1 + 1.15], [e.x1, e.y1 + 1.15], fmt2(e.x1 - e.x0), false);
-      ey.slice(1).forEach((q, i) => cota(gCotas, [e.x0 - 0.75, ey[i].coordenada], [e.x0 - 0.75, q.coordenada],
+      cota(gCotas, [e.x0, e.y1 + FILA_TOTAL], [e.x1, e.y1 + FILA_TOTAL], fmt2(e.x1 - e.x0), false);
+      ey.slice(1).forEach((q, i) => cota(gCotas, [e.x0 - FILA_COTA, ey[i].coordenada], [e.x0 - FILA_COTA, q.coordenada],
         fmt2(q.coordenada - ey[i].coordenada), true));
-      cota(gCotas, [e.x0 - 1.15, e.y0], [e.x0 - 1.15, e.y1], fmt2(e.y1 - e.y0), true);
+      cota(gCotas, [e.x0 - FILA_TOTAL, e.y0], [e.x0 - FILA_TOTAL, e.y1], fmt2(e.y1 - e.y0), true);
     }
 
     // Geometría física: vigas cortadas en las caras de columnas, muros y de la viga que las recibe (como en el IFC)
@@ -231,8 +238,16 @@ function PlantaNivel() {
     const vigas = ed.vigas.filter((v) => filtro.vigas && v.nivel === nivel);
     vigas.forEach((v) => {
       const w = v.b / 100;
+      // Eje típico de otro pórtico (vigas): se diseña con él; en gris y sin elegirse
+      const rep = modo === "vigas" ? representanteViga(ed, v, gruposPisos, gruposEjes, config) : v.id_viga;
       // Una pieza por tramo (o más, si otra viga la interrumpe), de cara a cara de lo que la recibe
       fisico.vigas.filter((q) => q.tipo === "portico" && q.id === v.id_viga).forEach((q) => {
+        if (rep !== v.id_viga) {
+          gVigas.append("polygon").attr("points", q.poligono.map(P).join(" ")).attr("vector-effect", "non-scaling-stroke")
+            .attr("fill", "var(--sb-slab)").attr("stroke", "var(--sb-text-dim)").attr("stroke-width", 0.8)
+            .append("title").text(`${v.label}: eje típico, se diseña con ${vigaDe(ed, rep)?.label ?? rep}`);
+          return;
+        }
         const pol = gVigas.append("polygon").attr("points", q.poligono.map(P).join(" ")).attr("data-viga", v.id_viga)
           .attr("vector-effect", "non-scaling-stroke");
         if (modo !== "vigas") return;
@@ -244,17 +259,21 @@ function PlantaNivel() {
             clicPendiente.current = window.setTimeout(() => void seleccionar(v.id_viga), 230);
           })
           .on("dblclick", (ev: MouseEvent) => { ev.stopPropagation(); window.clearTimeout(clicPendiente.current); abrirElevacion(v.id_viga); })
-          .append("title").text(`${v.label} (${(q.b).toFixed(2)}x${(q.h).toFixed(2)}) — clic: detallar · doble clic: elevación del eje`);
+          .append("title").text(`${v.label} (${seccionTxt(q.b, q.h)})`);
       });
       if (vis.nombres) {
-        const Lt = Math.hypot(v.x2 - v.x1, v.y2 - v.y1);
-        const tp = tramosEnPlanta(v);
-        const sTxt = tp.length > 1 ? tp[0].s0 + tp[0].L * 0.5 : Lt / 2;
-        const [tx, ty] = puntoViga(v, sTxt, -(w / 2 + 0.22));
-        gTxt.append("text").attr("font-size", 0.15 * K).attr("fill", "var(--sb-text-dim)").attr("text-anchor", "middle")
-          .attr("pointer-events", "none")
-          .attr("transform", `translate(${X(tx)},${Y(ty)}) rotate(${v.direccion === "Y" ? -90 : 0})`)
-          .text(`V-${v.eje} (${(v.b / 100).toFixed(2).slice(1)}x${(v.h / 100).toFixed(2).slice(1)})`);
+        // Cada tramo con el nombre de su sección en ETABS (como las plantas de losas y cimentación); un modelo importado
+        // sin él, «V (.30x.60)» con las medidas del tramo
+        tramosEnPlanta(v).forEach((tp) => {
+          const t = v.viga.tramos[tp.idx];
+          const nombre = v.secciones?.[tp.idx] || `V (${seccionTxt(t.b / 100, t.h / 100)})`;
+          if (nombre.length * TXT_NOMBRE_VIGA * 0.6 > tp.L) return;                 // no cabe en el tramo
+          const [tx, ty] = puntoViga(v, tp.s0 + tp.L / 2, -(w / 2 + 0.22));
+          gTxt.append("text").attr("font-size", TXT_NOMBRE_VIGA * K).attr("fill", "var(--sb-text-dim)").attr("text-anchor", "middle")
+            .attr("pointer-events", "none")
+            .attr("transform", `translate(${X(tx)},${Y(ty)}) rotate(${v.direccion === "Y" ? -90 : 0})`)
+            .text(nombre);
+        });
       }
     });
 
@@ -326,13 +345,21 @@ function PlantaNivel() {
     // exterior del conjunto se traza una vez, sin las líneas internas de las esquinas
     const murosNivel = ed.placas.filter((p) => filtro.muros && deNivel(p, nivel));
     const unidos = fisico.muros;
-    const claseMuro = colorArea === "albanileria" ? "alb" : "conc";
+    // Albañilería o concreto por muro: su material o la dirección declarada en el sistema (lib/sistemaProyecto.ts)
+    const sistemas = useBeamStore.getState().config;
+    const claseDe = (p: (typeof murosNivel)[number]) => (muroComoAlbanileria(p, sistemas, colorArea) ? "alb" : "conc");
     // Los paños de un mismo pier (L, T, C, H) son un solo muro: se seleccionan y resaltan juntos
     const pierDe = clavesPier(ed.placas);
-    const fillMuro = `var(--sb-wall-${claseMuro})`;
+    // El relleno de los muros, una sola figura por material (como la planta de losas, cimentación y el plano): sin las
+    // costuras ni diagonales de los encuentros de una L, T o C. Encima, cada paño transparente para resaltarlo y elegirlo.
+    (["alb", "conc"] as const).forEach((clase) => {
+      const cs = murosNivel.filter((p) => claseDe(p) === clase).map((p) => unidos.contornos.get(p.id) ?? rectSegmento(p.x1, p.y1, p.x2, p.y2, p.espesor));
+      if (cs.length) gApoyos.append("path").attr("d", trazoMurosUnidos(cs as [number, number][][], P)).attr("fill-rule", "nonzero")
+        .attr("fill", `var(--sb-wall-${clase})`).attr("fill-opacity", 0.92).attr("stroke", "none").attr("pointer-events", "none");
+    });
+    const RESALTE = "rgba(14, 165, 233, 0.25)";
     const resaltarPier = (clave: string, on: boolean) => gApoyos.selectAll<SVGPolygonElement, unknown>(`polygon[data-pier="${clave}"]`)
-      .attr("fill", on ? "rgba(14, 165, 233, 0.25)" : fillMuro).attr("fill-opacity", on ? 1 : 0.92)
-      .attr("stroke", on ? "var(--sb-select)" : "none").attr("stroke-width", on ? 1.4 : 1);
+      .attr("fill", on ? RESALTE : "transparent").attr("stroke", on ? "var(--sb-select)" : "none").attr("stroke-width", on ? 1.4 : 1);
     murosNivel.forEach((p) => {
       const contorno = unidos.contornos.get(p.id) ?? rectSegmento(p.x1, p.y1, p.x2, p.y2, p.espesor);
       const clave = pierDe.get(p.id) ?? `placa:${p.id}`;
@@ -342,7 +369,7 @@ function PlantaNivel() {
       const enDiseno = placaEnModo(p, modo);
       if (enDiseno) pol.style("cursor", "pointer").on("click", () => seleccionarElemento(clave));
       const activo = elementoActivo === clave;
-      pol.attr("fill", activo ? "rgba(14, 165, 233, 0.25)" : fillMuro).attr("fill-opacity", activo ? 1 : 0.92)
+      pol.attr("fill", activo ? RESALTE : "transparent")
         .attr("stroke", activo ? "var(--sb-select)" : "none").attr("stroke-width", activo ? 1.4 : 1)
         .on("mouseenter", () => resaltarPier(clave, true)).on("mouseleave", () => resaltarPier(clave, elementoActivo === clave))
         .append("title").text(`${p.label}${piezas > 1 ? ` (pier de ${piezas} paños)` : ""}${p.seccion ? ` · ${p.seccion}` : ""} · e = ${p.espesor.toFixed(2)} m${enDiseno ? " — clic: seleccionar el muro completo" : ""}`);
@@ -350,27 +377,44 @@ function PlantaNivel() {
       if ((vis.nombres || (claveEl && enDiseno && p.fuerzas)) && !rotulos.has(p.label)) {
         rotulos.add(p.label);
         const vertical = Math.abs(p.x2 - p.x1) < Math.abs(p.y2 - p.y1);
-        const sep = p.espesor / 2 + 0.12;
-        const [tx, ty] = vertical ? [(p.x1 + p.x2) / 2 + sep, (p.y1 + p.y2) / 2] : [(p.x1 + p.x2) / 2, (p.y1 + p.y2) / 2 + sep];
-        // Nombre y fuerza crecen juntos desde el eje del muro
-        const gRot = gTxt.append("g").attr("data-ancla", `${X((p.x1 + p.x2) / 2)},${Y((p.y1 + p.y2) / 2)},${0.15 * K}`);
+        // Pegado a la cara del muro como el de las columnas (5 cm), creciendo hacia afuera: cada texto se escala desde su
+        // propio punto, así al alejar el zoom no se separa del muro ni cae sobre las cotas de los ejes
+        const sep = p.espesor / 2 + 0.05;
+        const [cx, cy] = [(p.x1 + p.x2) / 2, (p.y1 + p.y2) / 2];
+        const texto = (x: number, y: number, base: number, haciaAfuera: boolean) => gTxt.append("g").attr("data-ancla", `${X(x)},${Y(y)},${base}`)
+          .append("text").attr("text-anchor", "middle").attr("font-size", base).attr("pointer-events", "none")
+          .attr("dominant-baseline", haciaAfuera ? "auto" : "hanging")
+          .attr("transform", `translate(${X(x)},${Y(y)}) rotate(${vertical ? -90 : 0})`);
         if (vis.nombres) {
-          gRot.append("text").attr("text-anchor", "middle").attr("font-size", 0.15 * K).attr("fill", "var(--sb-text-dim)")
-            .attr("pointer-events", "none").attr("transform", `translate(${X(tx)},${Y(ty)}) rotate(${vertical ? -90 : 0})`).text(p.label);
+          // Horizontal: bajo el muro, como el de las vigas (lejos de las cotas de los ejes); vertical: a su derecha. En los
+          // dos casos las letras cuelgan hacia afuera del muro
+          const [tx, ty] = vertical ? [cx + sep, cy] : [cx, cy - sep];
+          texto(tx, ty, TXT_NOMBRE_VIGA * K, false).attr("fill", "var(--sb-text-dim)").text(p.label);
         }
         if (claveEl && enDiseno && p.fuerzas?.[`${claveEl}_max`]?.length) {
           const val = valorFuerza(p.fuerzas, claveEl);
-          const [qx, qy] = vertical ? [tx - 2 * sep, ty] : [tx, ty - 2 * sep - 0.1];
-          gRot.append("text").attr("text-anchor", "middle").attr("font-size", 0.14 * K)
-            .attr("fill", colorValor(val)).attr("pointer-events", "none")
-            .attr("transform", `translate(${X(qx)},${Y(qy)}) rotate(${vertical ? -90 : 0})`).text(`${claveEl} ${fmt2(val)}`);
+          const [qx, qy] = vertical ? [cx - sep, cy] : [cx, cy + sep];
+          texto(qx, qy, 0.14 * K, true).attr("fill", colorValor(val)).text(`${claveEl} ${fmt2(val)}`);
         }
       }
     });
     if (murosNivel.length && unidos.bordes.length) {
-      gApoyos.append("path").attr("d", unidos.bordes.map(([a, b]) => `M${P(a)}L${P(b)}`).join(""))
-        .attr("fill", "none").attr("stroke", `var(--sb-wall-${claseMuro}-stroke)`).attr("stroke-width", 1)
-        .attr("vector-effect", "non-scaling-stroke").attr("pointer-events", "none");
+      // Cada borde con el color de su muro: el del eje más cercano a su punto medio
+      const deBorde = ([a, b]: (typeof unidos.bordes)[number]) => {
+        const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+        const dist = (p: (typeof murosNivel)[number]) => {
+          const dx = p.x2 - p.x1, dy = p.y2 - p.y1, l2 = dx * dx + dy * dy || 1;
+          const u = Math.max(0, Math.min(1, ((m[0] - p.x1) * dx + (m[1] - p.y1) * dy) / l2));
+          return Math.hypot(m[0] - p.x1 - u * dx, m[1] - p.y1 - u * dy);
+        };
+        return claseDe(murosNivel.reduce((q, p) => (dist(p) < dist(q) ? p : q)));
+      };
+      (["alb", "conc"] as const).forEach((clase) => {
+        const tramos = unidos.bordes.filter((s) => deBorde(s) === clase);
+        if (tramos.length) gApoyos.append("path").attr("d", tramos.map(([a, b]) => `M${P(a)}L${P(b)}`).join(""))
+          .attr("fill", "none").attr("stroke", `var(--sb-wall-${clase}-stroke)`).attr("stroke-width", 1)
+          .attr("vector-effect", "non-scaling-stroke").attr("pointer-events", "none");
+      });
     }
     ed.columnas.filter((c) => filtro.columnas && deNivel(c, nivel)).forEach((c) => {
       const o = off(c.id);
@@ -393,10 +437,10 @@ function PlantaNivel() {
       pol.append("title").text(`${fichaColumna(c)}${rc ? `\n${rc.texto_acero} · D/C ${rc.dc_max.toFixed(2)} · ${estadoColumna(rc).texto}` : ""}\n(${movil ? "arrastre para moverla y alinearla (Alt: libre) · clic: soltar la selección" : modo === "vigas" ? "clic: seleccionar para moverla" : modo === "columnas" ? "clic: diseñar la columna" : ""})`);
       const xMax = Math.max(...huella.map((q) => q[0])), yMax = Math.max(...huella.map((q) => q[1]));
       // Nombre, lápiz y fuerza crecen juntos desde la esquina de la columna: no se tapan entre sí
-      const gRot = gTxt.append("g").attr("data-ancla", `${X(xMax)},${Y(yMax)},${0.14 * K}`);
+      const gRot = gTxt.append("g").attr("data-ancla", `${X(xMax)},${Y(yMax)},${TXT_NOMBRE * K}`);
       if (vis.nombres) {
-        gRot.append("text").attr("x", X(xMax + 0.06)).attr("y", Y(yMax + 0.04)).attr("font-size", 0.14 * K)
-          .attr("fill", "var(--sb-text-dim)").attr("pointer-events", "none").text(c.label);
+        gRot.append("text").attr("x", X(xMax + 0.06)).attr("y", Y(yMax + 0.04)).attr("font-size", TXT_NOMBRE * K)
+          .attr("fill", "var(--sb-text-dim)").attr("pointer-events", "none").text(c.seccion || c.label);   // nombre de la sección, no la etiqueta del frame
       }
       if (modo === "columnas" && edicionesCol[rc?.grupo_armado ?? c.id]) {
         marcaEdicion(gRot, X(xMax + 0.14), Y(yMax + 0.26), 0.2 * K, `${c.label}: tiene cambios manuales`);
@@ -528,7 +572,7 @@ function PlantaNivel() {
   };
 
   dibujarRef.current = () => { dibujar(); estilizar(); previoSel.current = { hover, activa }; };
-  useEffect(() => { dibujar(); estilizar(); previoSel.current = { hover, activa }; }, [ed, nivel, vis, offsets, colorArea, filtro, modo, elementoActivo, columnaMovil, resumenCol, colActiva, ignoradasCol, edicionesCol, visualizacion]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { dibujar(); estilizar(); previoSel.current = { hover, activa }; }, [ed, nivel, vis, offsets, colorArea, sistemas, filtro, modo, elementoActivo, columnaMovil, resumenCol, colActiva, ignoradasCol, edicionesCol, visualizacion, gruposPisos, gruposEjes]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { estilizar(); previoSel.current = { hover, activa }; }, [fallasPorViga]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(estilizarSeleccion, [hover, activa]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -540,7 +584,7 @@ function PlantaNivel() {
   return (
     <div className="absolute inset-0 flex flex-col bg-[var(--sb-bg)]">
       <div className="relative min-h-0 flex-1">
-        <svg ref={svgRef} className="sb-anot h-full w-full" />
+        <svg ref={svgRef} className="sb-anot relative h-full w-full" />
         {leyenda && (
           <div className="absolute bottom-2 left-1.5 rounded-[2px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] px-1 text-[9.5px]">
             {leyenda}

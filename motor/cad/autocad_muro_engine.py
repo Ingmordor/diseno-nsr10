@@ -15,8 +15,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
 
-from .autocad_engine import (H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_TEXTO_GEN, LAY_TITULOS,
-                             GeneradorPlanoAutoCAD)
+from .autocad_engine import (H_TXT_ACERO, H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_ACHURADO, LAY_CONCRETO, LAY_COTAS, LAY_EJE, LAY_ESTRIBOS,
+                             LAY_TERRENO, LAY_TEXTO_COTA, LAY_TEXTO_GEN, LAY_TITULOS, GeneradorPlanoAutoCAD)
 from .cuadro import Celda, agrupar_pisos, dibujar_cuadro
 from .dxf_documento import DocumentoDXF
 
@@ -41,9 +41,10 @@ class TextoPlano(TypedDict):
     capa: str
     texto: str
     p: List[float]
-    altura: Literal["titulo", "texto"]
+    altura: Literal["titulo", "subtitulo", "texto", "acero"]
     alinear: Literal["centro", "izq", "der"]
     giro: float
+    subrayado: bool          # %%U: títulos de vigas y «SECCIÓN-A»
     encabezado: bool         # título y f'c de la placa: en el cuadro los dan la fila NIVEL y la columna f'c
 
 
@@ -54,6 +55,21 @@ class CotaPlano(TypedDict):
     pos: float
     ref: float
     texto: str
+    arriba: bool             # horizontal con el texto sobre la línea (cotas de bastones superiores)
+    p1: List[float]          # alineada (opcional): mide de p1 a p2, con su línea a ``sep`` m a la izquierda de p1→p2
+    p2: List[float]
+    sep: float
+    tp: List[float]          # alineada: centro del texto, en la prolongación de la línea (opcional)
+    detalle: bool            # cota de un elemento o de su acero: texto a H_TXT_ACERO (sin ella, la de la planta)
+
+
+class AchuradoPlano(TypedDict):
+    tipo: str
+    contornos: List[List[List[float]]]
+    patron: str              # de acadiso.pat: EARTH, ANSI31, ANSI37, AR-CONC, GRAVEL…
+    escala: float
+    angulo: float
+    capa: Literal["achurado", "terreno"]
 
 
 class PlanoMuro(TypedDict):
@@ -62,15 +78,20 @@ class PlanoMuro(TypedDict):
     barras: List[BarraPlano]
     textos: List[TextoPlano]
     cotas: List[CotaPlano]
+    achurados: List[AchuradoPlano]   # opcional: zonas con patrón (lib/patronesAchurado.ts)
     caja: List[float]
     escala: float            # textos y cotas respecto de una sección de muro (1:25); 2 en planos a 1:50
     ficha: Dict[str, Any]    # label, nivel, fc y caja «cuerpo» (sin encabezado), para el cuadro de placas
 
 
 # Capas lógicas del plano (claves del diálogo) → capas del motor; alturas lógicas → alturas normalizadas
-CAPAS_PLANO: Dict[str, str] = {"concreto": LAY_CONCRETO, "acero": LAY_ACERO, "cotas": LAY_COTAS,
-                               "rotulos": LAY_TEXTO_GEN, "titulos": LAY_TITULOS}
-ALTURAS_PLANO: Dict[str, float] = {"titulo": H_TXT_TITULO, "texto": H_TXT_GEN}
+CAPAS_PLANO: Dict[str, str] = {"concreto": LAY_CONCRETO, "acero": LAY_ACERO, "cotas": LAY_COTAS, "texto_cotas": LAY_TEXTO_COTA,
+                               "rotulos": LAY_TEXTO_GEN, "titulos": LAY_TITULOS, "achurado": LAY_ACHURADO,
+                               "terreno": LAY_TERRENO, "estribos": LAY_ESTRIBOS, "eje": LAY_EJE,
+                               **{k: v for k, v in GeneradorPlanoAutoCAD.CLAVES_CAPA.items() if k not in ("texto_cotas",)}}
+ALTURAS_PLANO: Dict[str, float] = {"titulo": H_TXT_TITULO, "texto": H_TXT_GEN, "acero": H_TXT_ACERO}
+H_SUBTITULO = H_TXT_GEN * 1.4     # «SECCIÓN-A» de los cortes de vigas (autocad_continuo_engine.dibujar_secciones)
+ESCALA_EJE = 0.40                 # DASHED del eje de la viga (dibujar_eje_viga)
 ESCALA_SEGMENTADO = 0.15          # HIDDEN de los límites de los elementos de borde (como el concreto oculto de vigas)
 R_BARRA_MIN = 0.006               # m, radio mínimo de una barra dibujada
 ACI_COLOR: Dict[str, int] = {"rojo": 1, "azul": 5, "verde": 3, "magenta": 6}   # = COLORES_PLANO de lib/planoMuro.ts
@@ -113,31 +134,49 @@ class GeneradorPlanoMurosAutoCAD(GeneradorPlanoAutoCAD):
         self.color_forzado = ACI_COLOR.get(str(item.get("color") or ""))
 
     def _primitivas(self, plano: PlanoMuro, dx: float, dy: float, e: float) -> None:
+        detalle0 = self.cotas_detalle
+        try:
+            self._primitivas_en(plano, dx, dy, e)
+        finally:
+            self.cotas_detalle = detalle0
+
+    def _primitivas_en(self, plano: PlanoMuro, dx: float, dy: float, e: float) -> None:
+        for a in plano.get("achurados") or []:
+            self.achurado_patron([[(dx + float(x), dy + float(y)) for x, y in c] for c in a["contornos"]], str(a["patron"]),
+                                 float(a["escala"]), float(a.get("angulo") or 0.0), self._capa(str(a.get("capa") or "achurado")))
         for t in plano["trazos"]:
             self._color(t)  # type: ignore[arg-type]
             capa = self._capa(t["capa"])
             pts: List[P2] = [(dx + float(x), dy + float(y)) for x, y in t["puntos"]]
-            if t.get("cerrado") and len(pts) > 2:
-                pts.append(pts[0])
-            lt, esc = ("HIDDEN", ESCALA_SEGMENTADO * e) if t.get("segmentado") else (None, None)
-            for (x1, y1), (x2, y2) in zip(pts[:-1], pts[1:]):
-                self.linea(x1, y1, x2, y2, capa, lt=lt, lt_scale=esc)
+            if t["capa"] in ("eje", "ejes_planta"):      # el tipo de línea de su capa (DASHED), como el plano de vigas
+                lt, esc = None, ESCALA_EJE * e
+            else:
+                lt, esc = ("HIDDEN", ESCALA_SEGMENTADO * e) if t.get("segmentado") else (None, None)
+            # Un contorno (columna, placa, zapata, viga) o una barra con ganchos: una sola polilínea, no lados sueltos
+            self.polilinea(pts, capa, cerrada=bool(t.get("cerrado")) and len(pts) > 2, lt=lt, lt_scale=esc)
         for b in plano["barras"]:
             self._color(b)  # type: ignore[arg-type]
             self.circulo_cad(dx + float(b["c"][0]), dy + float(b["c"][1]), max(R_BARRA_MIN, float(b["r"])), LAY_ACERO)
         for tx in plano["textos"]:
             self._color(tx)  # type: ignore[arg-type]
             alinear = {"centro": "center", "izq": "left", "der": "right"}[tx["alinear"]]
-            h = self.alturas.get(ALTURAS_PLANO[tx["altura"]], ALTURAS_PLANO[tx["altura"]]) * e
-            self.draw_text_compact(tx["texto"], dx + float(tx["p"][0]), dy + float(tx["p"][1]), self._capa(tx["capa"]),
+            h = (H_SUBTITULO if tx["altura"] == "subtitulo" else self.alturas.get(ALTURAS_PLANO[tx["altura"]], ALTURAS_PLANO[tx["altura"]])) * e
+            texto = f"%%U{tx['texto']}" if tx.get("subrayado") else tx["texto"]
+            self.draw_text_compact(texto, dx + float(tx["p"][0]), dy + float(tx["p"][1]), self._capa(tx["capa"]),
                                    h_text=h, align=alinear, rot_deg=float(tx.get("giro") or 0.0))
         self.color_forzado = None
         for c in plano["cotas"]:
+            self.cotas_detalle = bool(c.get("detalle"))      # la de un elemento o su acero; sin ella, la de la planta
+            if c.get("p1") and c.get("p2"):          # alineada (escaleras): garganta y anclajes a lo largo de la rampa
+                self.cota_alineada_cad((dx + float(c["p1"][0]), dy + float(c["p1"][1])), (dx + float(c["p2"][0]), dy + float(c["p2"][1])),
+                                       float(c.get("sep") or 0.0), texto_override=c["texto"],
+                                       texto_en=(dx + float(c["tp"][0]), dy + float(c["tp"][1])) if c.get("tp") else None)
+                continue
             a, b, pos, ref = float(c["a"]), float(c["b"]), float(c["pos"]), float(c["ref"])
             if c["vertical"]:
                 self.cota_vertical_cad(dy + a, dy + b, dx + pos, x_obj=dx + ref, texto_override=c["texto"], text_right=True)
             else:
-                self.cota_lineal_cad(dx + a, dy + ref, dx + b, dy + ref, dy + pos, texto_override=c["texto"], text_below=True)
+                self.cota_lineal_cad(dx + a, dy + ref, dx + b, dy + ref, dy + pos, texto_override=c["texto"], text_below=not c.get("arriba"))
 
     def celda(self, plano: PlanoMuro) -> Celda:
         """La placa como celda del cuadro: su plano sin encabezado, centrado por su cuerpo."""

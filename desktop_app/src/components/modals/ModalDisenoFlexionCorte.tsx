@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { calcularBloquesTramo, Estado, f1, fDim, NOMBRES_SISTEMA } from "../../engine/bloquesTramo";
-import { recalcularCapacidad, verificarDeflexionViga } from "../../engine/capacidad";
+import { seccionTxt } from "../../lib/geometria";
+import { calcularBloquesTramo, Estado, f1, filaFlexion, indicesFlexion, NOMBRES_SISTEMA } from "../../engine/bloquesTramo";
+import { recalcularCapacidad, verificarDeflexionViga, verificarFisuracionViga, Z_MAXIMO } from "../../engine/capacidad";
 import { useBeamStore, vigaDe } from "../../store/useBeamStore";
 import type { EdicionBarra, EdicionEstribo } from "../../types/beamDTO";
 import { VentanaModal } from "./VentanaModal";
@@ -93,20 +94,26 @@ function Tabla({
             <tr
               key={i}
               className={`h-[18px] border-b border-[var(--sb-border)]/55 ${
-                res ? "bg-[var(--sb-hover-ui)] outline outline-1 outline-[var(--sb-border-strong)]" : ""
+                res ? "bg-[var(--sb-hover-ui)]" : ""
               }`}
             >
               {f.map((c, j) => {
-                const marcada = sel?.rangos.some((r) => enRango(r, id, i, j));
+                const en = (a: number, b: number) => !!sel?.rangos.some((r) => enRango(r, id, a, b));
+                const marcada = en(i, j);
+                // Como una hoja de cálculo: un tinte suave y un solo borde alrededor del grupo, no una caja por celda
+                const borde = marcada ? [
+                  !en(i - 1, j) && "inset 0 1px 0 var(--sb-select)", !en(i + 1, j) && "inset 0 -1px 0 var(--sb-select)",
+                  !en(i, j - 1) && "inset 1px 0 0 var(--sb-select)", !en(i, j + 1) && "inset -1px 0 0 var(--sb-select)",
+                ].filter(Boolean).join(", ") : "";
                 return (
                   <td
                     key={j}
-                    style={j === 0 ? { width: anchoPrimera } : undefined}
+                    style={{ ...(j === 0 ? { width: anchoPrimera } : {}), ...(marcada ? { background: "rgba(14, 165, 233, 0.10)", boxShadow: borde || undefined } : {}) }}
                     onMouseDown={(e) => sel?.iniciar(id, i, j, e)}
                     onMouseEnter={() => sel?.extender(id, i, j)}
                     className={`cursor-cell px-1.5 ${j === 0 ? "text-left" : "text-center"} ${
                       j === colDim ? "text-[var(--sb-text-dim)]" : ""
-                    } ${marcada ? "bg-[var(--sb-select-ui)] outline outline-1 -outline-offset-1 outline-[var(--sb-brand)]" : ""}`}
+                    }`}
                   >
                     {c}
                   </td>
@@ -160,6 +167,7 @@ export function ModalDisenoFlexionCorte() {
     () => (p && rec && servicio ? verificarDeflexionViga(p, rec, s.casosDeflexion[id]) : null),
     [p, rec, servicio, s.casosDeflexion, id],
   );
+  const fisuracion = useMemo(() => (p && rec && servicio ? verificarFisuracionViga(p, rec) : null), [p, rec, servicio]);
 
   const bloquesTramo = useMemo(
     () => (p?.detallado && rec ? calcularBloquesTramo(p, rec, edE, hayEdicionBarras, sistema) : []),
@@ -170,9 +178,9 @@ export function ModalDisenoFlexionCorte() {
     if (!bloquesTramo.length) return;
     const lineas: string[] = [];
     bloquesTramo.forEach((bl) => {
-      lineas.push(`Tramo ${bl.k + 1} (${fDim(bl.b)}x${fDim(bl.h)} cm)`);
+      lineas.push(`Tramo ${bl.k + 1} (${seccionTxt(bl.b / 100, bl.h / 100)})`);
       lineas.push(["Concepto", "Unidad", "Sup. izq", "Sup. der", "Inf. izq", "Inf. centro", "Inf. der"].join("\t"));
-      bl.flex.tsv.forEach((f) => lineas.push(f.join("\t")));
+      indicesFlexion(bl).forEach((i) => lineas.push(filaFlexion(bl, i, bl.flex.tsv[i]).join("\t")));
       lineas.push("", ["Verificación flexión", "E.060", "Unidad", "Límite", "Colocado", "Estado"].join("\t"));
       bl.verFlex.tsv.forEach((f) => lineas.push(f.join("\t")));
       lineas.push("", ["Diseño por corte", "Unidad", "Sismo izq.→der. (ext. der.)", "Sismo der.→izq. (ext. izq.)"].join("\t"));
@@ -242,19 +250,20 @@ export function ModalDisenoFlexionCorte() {
           <>
             {bloquesTramo.map((bl) => {
               const defTramo = deflexion?.tramos[bl.k];
+              const fisTramo = fisuracion?.tramos[bl.k];
               return (
                 <div key={bl.k} className="mt-3">
                   <div className="mb-1.5 text-[13px] font-medium">
-                    Tramo {bl.k + 1} · {fDim(bl.b)}x{fDim(bl.h)} cm
+                    Tramo {bl.k + 1} · {seccionTxt(bl.b / 100, bl.h / 100)}
                   </div>
 
-                  {/* Flexión: tabla de 23 filas + verificaciones normativas */}
+                  {/* Flexión: las filas que deciden (como la memoria) + verificaciones normativas */}
                   <div className="flex flex-wrap items-start gap-5">
                     <div className="bg-[var(--sb-panel)]">
                       <Tabla
                         id={`f${bl.k}`}
                         anchoPrimera={130}
-                        filas={bl.flex.filas}
+                        filas={indicesFlexion(bl).map((i) => filaFlexion(bl, i, bl.flex.filas[i]))}
                         cabecera={
                           <>
                             <tr className="text-[10px]">
@@ -332,7 +341,7 @@ export function ModalDisenoFlexionCorte() {
                   {/* Servicio opcional (deflexiones E.060 9.5.2) */}
                   {servicio && defTramo && (
                     <div className="mt-3">
-                      <div className="mb-1 text-[11px] font-medium">Estado límite de servicio (deflexiones E.060 9.5.2)</div>
+                      <div className="mb-1 text-[11px] font-medium">Estado límite de servicio (deflexiones y fisuración)</div>
                       <div className="inline-block bg-[var(--sb-panel)]">
                         <Tabla
                           id={`d${bl.k}`}
@@ -355,6 +364,10 @@ export function ModalDisenoFlexionCorte() {
                               f1(defTramo.delta_dif_mm),
                               <Estado ok={defTramo.delta_dif_mm <= defTramo.lim_dif_mm + 1e-3} />,
                             ]] : []),
+                            ...(fisTramo?.secciones ?? []).map((q) => [
+                              <>Fisuración Z = f<sub>s</sub>∛(d<sub>c</sub>A<sub>ct</sub>) ≤ {Z_MAXIMO}, {q.lugar === "centro" ? "centro" : `cara ${q.lugar}`}</>,
+                              "9.9.3", "kN/mm", Z_MAXIMO.toFixed(1), q.Z.toFixed(2), <Estado ok={q.cumple} />,
+                            ]),
                           ]}
                           cabecera={
                             <tr className="text-[10px] text-[var(--sb-text-dim)]">

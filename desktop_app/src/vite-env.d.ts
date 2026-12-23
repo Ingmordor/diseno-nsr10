@@ -1,10 +1,4 @@
 /// <reference types="vite/client" />
 
-interface ImportMetaEnv {
-  /** "1" enciende las funciones en desarrollo (ver src/lib/funciones.ts). */
-  readonly VITE_FUNCIONES_EN_DESARROLLO?: string;
-}
-
-interface ImportMeta {
-  readonly env: ImportMetaEnv;
-}
+/** Versión de package.json (vite.config.ts). */
+declare const __VERSION_APP__: string;

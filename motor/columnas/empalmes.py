@@ -1,13 +1,13 @@
 """Empalmes por traslape del refuerzo longitudinal.
 
-- Longitud de desarrollo en tracción (E.060 12.2.2, barras con separación libre ≥ db,
-  recubrimiento ≥ db y estribos mínimos):
-      ld = fy·ψt·ψe·λ·db / (6.6·√f'c)   db ≤ 3/4"
-      ld = fy·ψt·ψe·λ·db / (5.3·√f'c)   db > 3/4"      (kgf/cm2, cm), ld ≥ 30 cm
-- Longitud T de la tabla de los planos de detalle (por diámetro y f'c 175/210/280; 245 interpolado, 350 = 280): es la
-  clase A de E.060 12.15 (1.0·ld redondeado). En la columna todas las barras se empalman en el mismo punto (caso A):
-  Ls = 1.3·T, redondeado hacia arriba a 5 cm. Ø1" y mayores no están en la tabla (empalme mecánico): se conserva
-  Ls = 1.3·ld (clase B de E.060 12.15). La tabla es la misma de desktop_app/src/lib/traslapes.ts.
+- Longitud de desarrollo en tracción (E.060-2009 12.2.2, Tabla 12.1 en kgf/cm² del Anexo II; barras con separación
+  libre ≥ db, recubrimiento ≥ db y estribos mínimos):
+      ld = fy·ψt·ψe·λ·db / (8.2·√f'c)   db ≤ 3/4"
+      ld = fy·ψt·ψe·λ·db / (6.6·√f'c)   db > 3/4"      (kgf/cm2, cm), ld ≥ 30 cm
+- Longitud T de la tabla de los planos de detalle (por diámetro y f'c 175/210/280; 245 interpolado, 350 = 280): para
+  barras con ψt = 1 (verticales de columna) ya es 1.3·ld redondeado, la clase B de E.060 12.15.1 que pide 12.17.2 cuando
+  todas se empalman en el mismo punto: Ls = T. Ø1" y mayores no están en la tabla: empalme mecánico (igual en vigas).
+  La tabla es la misma de desktop_app/src/lib/traslapes.ts.
 - Pórticos (21.6.3.2): solo en la mitad central de la columna y con estribos a So en Ls.
   Se aplica el mismo criterio de zona a los demás sistemas.
 Cotas en cm medidas desde la cara superior de la viga inferior.
@@ -44,7 +44,7 @@ def longitud_traslape_tabla(diametro: str, fc: float) -> float | None:
 
 def longitud_desarrollo(db: float, mat: Materiales, psi_t: float = 1.0, psi_e: float = 1.0,
                         lam: float = 1.0) -> float:
-    k = 6.6 if db <= DB_34 + 1e-6 else 5.3
+    k = 8.2 if db <= DB_34 + 1e-6 else 6.6        # E.060-2009 Tabla 12.1 (2.6 y 2.1 en el SI de la norma)
     return max(mat.fy * psi_t * psi_e * lam * db / (k * math.sqrt(mat.fc)), 30.0)
 
 
@@ -56,7 +56,11 @@ class Empalme:
     zona: tuple[float, float]     # mitad central permitida
     tramo: tuple[float, float]    # ubicación del empalme (centrado)
     confinado: bool               # estribos a So en Ls
-    T: float | None = None        # cm, T de la tabla (None: fuera de la tabla, Ls = 1.3·ld)
+    T: float | None = None        # cm, T de la tabla (None: fuera de la tabla, empalme mecánico)
+
+    @property
+    def mecanico(self) -> bool:
+        return self.T is None
 
     @property
     def cabe(self) -> bool:
@@ -64,15 +68,17 @@ class Empalme:
 
     @property
     def texto(self) -> str:
+        if self.mecanico:
+            return f"Empalme mecánico {self.diametro} en la mitad central"
         return f"Empalme {self.diametro}: Ls = {self.Ls / 100:.2f} m en la mitad central"
 
 
-def empalme(sec: Seccion, mat: Materiales, hn: float, clase: float = 1.3,
+def empalme(sec: Seccion, mat: Materiales, hn: float, clase: float = 1.0,
             confinado: bool = True) -> Empalme:
     d = max({b.diametro for b in sec.barras}, key=lambda n: acero(n).db)
     ld = longitud_desarrollo(acero(d).db, mat)
-    T = longitud_traslape_tabla(d, mat.fc)                      # caso A: 1.3·T; fuera de la tabla, 1.3·ld
-    Ls = math.ceil(clase * (T if T is not None else ld) / 5.0 - 1e-9) * 5.0
+    T = longitud_traslape_tabla(d, mat.fc)                      # Ls = T (clase B); fuera de la tabla, empalme mecánico
+    Ls = math.ceil(clase * T / 5.0 - 1e-9) * 5.0 if T is not None else 0.0
     H = hn * 100
     zona = (H / 4, 3 * H / 4)
     tramo = (H / 2 - Ls / 2, H / 2 + Ls / 2)

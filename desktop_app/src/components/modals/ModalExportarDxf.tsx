@@ -1,15 +1,22 @@
 import { Copy } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { reglaMuroAlb } from "../../lib/sistemaProyecto";
+import { useState } from "react";
 import { backend } from "../../api/backend";
 import { useBeamStore, type AlcanceVigas } from "../../store/useBeamStore";
 import { disenarColumnas } from "../layout/MenuYToolbar";
 import { useColumnStore } from "../../store/useColumnStore";
 import { useMuroStore } from "../../store/useMuroStore";
 import { planoMuro } from "../../lib/planoMuro";
-import { planoCimentacionDe } from "../../lib/planoCimentacion";
+import { planoCimentacionDe, type HojaPlano } from "../../lib/planoCimentacion";
 import { resultadoVigente, useCimentacionStore } from "../../store/useCimentacionStore";
+import { grupoTipico } from "../../lib/planoLosa";
+import { hojaLosasPiso, hojasLosasEdificio, useLosaStore } from "../../store/useLosaStore";
+import { elevacionMuro, hojaAlbanileria } from "../../lib/planoAlbanileria";
+import { murosDe, resultadoVigente as albanileriaVigente, useAlbanileriaStore } from "../../store/useAlbanileriaStore";
+import { hojaEscaleras, planoEscalera } from "../../lib/planoEscalera";
+import { escaleraActiva, resultadoVigente as escalerasVigentes, useEscaleraStore } from "../../store/useEscaleraStore";
 import type { CapaCad, EstilosCad } from "../../types/beamDTO";
-import { CLAVE_FORMATOS, ESTILOS_DEFECTO, FORMATO_BASE, PREFIJO_FORMATO, aciHex, leerFormatos } from "../../lib/estiloAutocad";
+import { CAPAS_DE_MODO, CLAVE_FORMATOS, ESTILOS_DEFECTO, FORMATO_BASE, PREFIJO_FORMATO, aciHex, leerFormatos } from "../../lib/estiloAutocad";
 
 export { ESTILOS_DEFECTO, aciHex };
 import { VentanaModal } from "./VentanaModal";
@@ -17,8 +24,7 @@ import { VentanaModal } from "./VentanaModal";
 const PREFIJO = PREFIJO_FORMATO;
 const TIPOS_LINEA = ["Continuous", "HIDDEN", "HIDDEN2", "DASHED", "DASHED2", "CENTER", "CENTER2", "DASHDOT", "DOT"];
 const GROSORES = [0.0, 0.05, 0.09, 0.13, 0.15, 0.18, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.53, 0.6, 0.7, 0.8, 1.0];
-const FUENTES = ["isocp.shx", "romans.shx", "simplex.shx", "txt.shx", "arial.ttf"];
-const NOMBRES_ACI: Record<number, string> = { 1: "Rojo", 2: "Amarillo", 3: "Verde", 4: "Cian", 5: "Azul", 6: "Magenta", 7: "Blanco / negro", 8: "Gris", 9: "Gris claro", 11: "Salmón", 12: "Rojo oscuro", 14: "Granate", 140: "Celeste" };
+const NOMBRES_ACI: Record<number, string> = { 1: "Rojo", 2: "Amarillo", 3: "Verde", 4: "Cian", 5: "Azul", 6: "Magenta", 7: "Blanco / negro", 8: "Gris", 9: "Gris claro", 11: "Salmón", 12: "Rojo oscuro", 14: "Granate", 140: "Celeste", 153: "Azul acero", 251: "Gris oscuro" };
 
 const CLAVE_LS = CLAVE_FORMATOS;
 const guardarFormatos = (f: Record<string, EstilosCad>) => {
@@ -50,15 +56,18 @@ async function exportarPlacas(destino: "autocad" | "archivo", estilos: EstilosCa
   b.setMensaje(ruta ? `Cuadro de placas guardado: ${ruta}` : "Guardado cancelado.");
 }
 
-/** Cimentación: el plano que muestra «Mostrar: Plano» en la planta de la base (planta, cuadro de zapatas y vigas). */
+/** Cimentación: la hoja que muestra «Mostrar: Plano» en la planta de la base (planta y detalle de vigas de cimentación). */
 async function exportarCimentacion(destino: "autocad" | "archivo", estilos: EstilosCad): Promise<void> {
   const b = useBeamStore.getState(), cim = useCimentacionStore.getState();
-  const plano = b.edificio ? planoCimentacionDe(b.edificio, b.offsetsApoyos, { ...cim, vigente: resultadoVigente(cim) }) : null;
-  if (!plano) { b.setMensaje("Verifique la cimentación (planta de la base) antes de dibujar su plano."); return; }
+  // Con albañilería, la planta lleva sus cimientos corridos y sobrecimientos, y la hoja sus cortes
+  const edCim = cim.edificioCim, edBase = edCim ?? b.edificio;
+  const hoja = edBase ? planoCimentacionDe(edBase, edCim ? {} : b.offsetsApoyos, { ...cim, vigente: resultadoVigente(cim) }, albanileriaVigente(useAlbanileriaStore.getState()), reglaMuroAlb(b.config, b.colorArea), useAlbanileriaStore.getState().linderos) : null;
+  if (!hoja) { b.setMensaje("Verifique la cimentación (planta de la base) antes de dibujar su plano."); return; }
+  const plano = hoja.planos, aviso = hoja.avisos.length ? ` Revise: ${hoja.avisos.join("; ")}.` : "";
   if (destino === "autocad") {
     b.setMensaje("Dibujando el plano de cimentación en AutoCAD: haga clic en el punto de inserción…");
     const r = await backend.enviarAutocadCimentacion(plano, estilos);
-    b.setMensaje(r.mensaje);
+    b.setMensaje(r.mensaje + aviso);
     return;
   }
   b.setMensaje("Generando el plano de cimentación en .dxf…");
@@ -68,8 +77,70 @@ async function exportarCimentacion(destino: "autocad" | "archivo", estilos: Esti
   b.setMensaje(ruta ? `Plano de cimentación guardado: ${ruta}` : "Guardado cancelado.");
 }
 
-function Campo({ etiqueta, children }: { etiqueta: string; children: ReactNode }) {
-  return <label className="flex items-center gap-2"><span className="w-[120px] shrink-0 text-[var(--sb-text-dim)]">{etiqueta}</span>{children}</label>;
+/** Losas: la planta del nivel activo (la de su piso patrón si es típico) o todas: una por piso típico y una por nivel suelto. */
+async function exportarLosas(destino: "autocad" | "archivo", estilos: EstilosCad, alcance: "nivel" | "tipicos"): Promise<void> {
+  const b = useBeamStore.getState(), st = useLosaStore.getState();
+  if (!b.edificio) return;
+  const ctx = { ed: b.edificio, offs: b.offsetsApoyos, esAlb: reglaMuroAlb(b.config, b.colorArea) };
+  const grupo = grupoTipico(st.tipicos, b.nivel);
+  const hoja: (HojaPlano & { faltan?: string[] }) | null = alcance === "tipicos" ? hojasLosasEdificio(st, ctx) : hojaLosasPiso(b.nivel, st, ctx);
+  if (!hoja || !hoja.planos.length) { b.setMensaje(`Diseñe las losas de ${grupo?.patron ?? b.nivel} antes de dibujar su plano.`); return; }
+  const faltan = hoja.faltan?.length ? ` Sin diseñar: ${hoja.faltan.join(", ")}.` : "";
+  const aviso = (hoja.avisos.length ? ` Revise: ${hoja.avisos.join("; ")}.` : "") + faltan;
+  if (destino === "autocad") {
+    b.setMensaje("Dibujando el plano de losas en AutoCAD: haga clic en el punto de inserción…");
+    const r = await backend.enviarAutocadLosas(hoja.planos, estilos);
+    b.setMensaje(r.mensaje + aviso);
+    return;
+  }
+  b.setMensaje("Generando el plano de losas en .dxf…");
+  const r = await backend.exportarDxfLosas(hoja.planos, estilos);
+  if (!r.generado || !r.contenido) { b.setMensaje(r.mensaje); return; }
+  const ruta = await backend.guardarArchivo(`${alcance === "tipicos" ? "Losas" : `Losas ${b.nivel}`}.dxf`.replace(/[\/:*?"<>|]/g, "_"), r.contenido, { nombre: "Dibujo DXF", extensiones: ["dxf"] });
+  b.setMensaje(ruta ? `Plano de losas guardado: ${ruta}` : "Guardado cancelado.");
+}
+
+/** Albañilería: la elevación del muro activo, o la hoja con las elevaciones (del nivel o de todos), los cortes de cimiento y los cuadros. */
+async function exportarAlbanileria(destino: "autocad" | "archivo", estilos: EstilosCad, alcance: "muro" | "nivel" | "todo"): Promise<void> {
+  const b = useBeamStore.getState(), st = useAlbanileriaStore.getState();
+  const res = albanileriaVigente(st);
+  const muros = murosDe(res);
+  const activo = muros.find((m) => m.id === st.muroActivo) ?? muros[0];
+  if (!res || !activo) { b.setMensaje("Diseñe los muros de albañilería antes de dibujar sus planos."); return; }
+  const elevacion = alcance === "muro" ? elevacionMuro(res, activo.id) : null;
+  const hoja = elevacion ? { planos: [elevacion], avisos: [] as string[] }
+    : hojaAlbanileria(res, muros.filter((m) => alcance === "todo" || m.nivel === activo.nivel).map((m) => m.id), useAlbanileriaStore.getState().linderos);
+  const aviso = hoja.avisos.length ? ` Revise: ${hoja.avisos.join("; ")}.` : "";
+  if (destino === "autocad") {
+    b.setMensaje("Dibujando los planos de albañilería en AutoCAD: haga clic en el punto de inserción…");
+    const r = await backend.enviarAutocadAlbanileria(hoja.planos, estilos);
+    b.setMensaje(r.mensaje + aviso);
+    return;
+  }
+  b.setMensaje("Generando los planos de albañilería en .dxf…");
+  const r = await backend.exportarDxfAlbanileria(hoja.planos, estilos);
+  if (!r.generado || !r.contenido) { b.setMensaje(r.mensaje); return; }
+  const nombre = alcance === "muro" ? `Muro ${activo.label} ${activo.nivel}` : alcance === "nivel" ? `Albanileria ${activo.nivel}` : "Albanileria";
+  const ruta = await backend.guardarArchivo(`${nombre}.dxf`.replace(/[\/:*?"<>|]/g, "_"), r.contenido, { nombre: "Dibujo DXF", extensiones: ["dxf"] });
+  b.setMensaje(ruta ? `Planos de albañilería guardados: ${ruta}` : "Guardado cancelado.");
+}
+
+/** Escaleras: el detalle del tramo activo o la hoja con todos los tramos. */
+async function exportarEscaleras(destino: "autocad" | "archivo", estilos: EstilosCad, alcance: "tramo" | "todos"): Promise<void> {
+  const b = useBeamStore.getState(), st = useEscaleraStore.getState();
+  const res = escalerasVigentes(st), { e, r } = escaleraActiva(st);
+  if (!res || !e) { b.setMensaje("Defina un tramo de escalera antes de dibujar su detalle."); return; }
+  const planos = alcance === "tramo" ? [planoEscalera(e, r, st.config, { escaleras: st.escaleras, resultados: res.escaleras })] : hojaEscaleras(st.escaleras, res.escaleras, st.config);
+  if (destino === "autocad") {
+    b.setMensaje("Dibujando el detalle de escaleras en AutoCAD: haga clic en el punto de inserción…");
+    b.setMensaje((await backend.enviarAutocadEscaleras(planos, estilos)).mensaje);
+    return;
+  }
+  b.setMensaje("Generando el detalle de escaleras en .dxf…");
+  const d = await backend.exportarDxfEscaleras(planos, estilos);
+  if (!d.generado || !d.contenido) { b.setMensaje(d.mensaje); return; }
+  const ruta = await backend.guardarArchivo(`${alcance === "tramo" ? `Escalera ${e.nombre || e.id}` : "Escaleras"}.dxf`.replace(/[\/:*?"<>|]/g, "_"), d.contenido, { nombre: "Dibujo DXF", extensiones: ["dxf"] });
+  b.setMensaje(ruta ? `Detalle de escaleras guardado: ${ruta}` : "Guardado cancelado.");
 }
 
 export function ModalExportarDxf() {
@@ -84,18 +155,20 @@ export function ModalExportarDxf() {
   // Alcance del plano según el modo: vigas (activa, un tramo o todas), columnas y placas (actual, nivel o todas)
   const modo = useBeamStore((s) => s.modoDiseno);
   const nTramos = useBeamStore((s) => (s.vigaActiva ? s.disenos[s.vigaActiva]?.tramos_render.length ?? 0 : 0));
-  const [alcance, setAlcance] = useState<string>(modo === "vigas" ? "viga" : modo === "columnas" ? "nivel" : "nivel");
+  const [alcance, setAlcance] = useState<string>(modo === "vigas" ? "viga" : modo === "albanileria" ? "muro" : modo === "escaleras" ? "tramo" : "nivel");
   const opcionesAlcance: [string, string][] = modo === "columnas"
     ? [["seccion", "Sección de la columna activa"], ["nivel", "Cuadro del nivel"], ["todas", "Cuadro de todas las columnas"]]
     : modo === "placas" ? [["actual", "Placa activa"], ["nivel", "Placas del nivel"], ["todas", "Todas las placas abiertas"]]
     : modo === "cimentacion" ? [["plano", "Planta de cimentación y vigas de cimentación"]]
+    : modo === "losas" ? [["nivel", "Planta de losas del nivel"], ["tipicos", "Todas las plantas (una por piso típico)"]]
+    : modo === "albanileria" ? [["muro", "Elevación del muro activo"], ["nivel", "Muros del nivel, cortes y cuadros"], ["todo", "Todos los muros, cortes y cuadros"]]
+    : modo === "escaleras" ? [["tramo", "Tramo activo"], ["todos", "Todos los tramos"]]
     : [["viga", "Viga activa"], ...Array.from({ length: nTramos }, (_, k) => [`tramo:${k}`, `Tramo ${k + 1} de la viga activa`] as [string, string]), ["todas", "Todas las vigas diseñadas"]];
 
   const elegir = (n: string) => { setNombre(n); setE(copia(formatos[n] ?? ESTILOS_DEFECTO)); };
   const setCapa = (i: number, parcial: Partial<CapaCad>) => setE({ ...e, capas: e.capas.map((c, k) => (k === i ? { ...c, ...parcial } : c)) });
-  const setTexto = (parcial: Partial<EstilosCad["texto"]>) => setE({ ...e, texto: { ...e.texto, ...parcial } });
-  const setCotas = (parcial: Partial<EstilosCad["cotas"]>) => setE({ ...e, cotas: { ...e.cotas, ...parcial } });
-  const num = (v: string, d = 0) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
+  // Solo las capas que usa el plano de este modo; el estilo de texto y de cotas es el de la plantilla (no se edita aquí)
+  const delModo = CAPAS_DE_MODO[modo] ?? CAPAS_DE_MODO.vigas;
 
   const nuevo = () => {
     let k = Object.keys(formatos).length + 1;
@@ -131,7 +204,7 @@ export function ModalExportarDxf() {
    * Destino del plano: «autocad» lo inserta en el AutoCAD abierto con un clic; «archivo» lo guarda como .dxf sin AutoCAD.
    * Columnas: el cuadro del nivel de la columna activa (las diseñadas en la sesión).
    */
-  const exportar = async (destino: "autocad" | "archivo") => {
+  const exportarInterno = async (destino: "autocad" | "archivo") => {
     const f = { ...formatos, [nombre]: { ...e, formato: nombre } };
     guardarFormatos(f);
     try { localStorage.setItem(`${CLAVE_LS}-activo`, nombre); } catch { /* sin almacenamiento */ }
@@ -144,6 +217,18 @@ export function ModalExportarDxf() {
     }
     if (b.modoDiseno === "cimentacion") {
       await exportarCimentacion(destino, estilos);
+      return;
+    }
+    if (b.modoDiseno === "losas") {
+      await exportarLosas(destino, estilos, alcance === "tipicos" ? "tipicos" : "nivel");
+      return;
+    }
+    if (b.modoDiseno === "albanileria") {
+      await exportarAlbanileria(destino, estilos, alcance as "muro" | "nivel" | "todo");
+      return;
+    }
+    if (b.modoDiseno === "escaleras") {
+      await exportarEscaleras(destino, estilos, alcance === "todos" ? "todos" : "tramo");
       return;
     }
     if (b.modoDiseno !== "columnas") {
@@ -174,6 +259,12 @@ export function ModalExportarDxf() {
     const ids = alcance === "seccion" ? (cs.columnaActiva && cs.resumen[cs.columnaActiva] ? [cs.columnaActiva] : [])
       : Object.values(cs.resumen).filter((r) => alcance === "todas" || r.nivel === nivel).map((r) => r.id);
     if (!ids.length) { b.setMensaje(alcance === "seccion" ? "Diseñe la columna activa antes de dibujarla." : "No hay columnas diseñadas para dibujar."); return; }
+    // Tras abrir un proyecto el motor no tiene sus diseños: los niveles que faltan se diseñan antes (como «todas»)
+    const faltan = await backend.columnasSinDiseno(ids);
+    if (faltan.length) {
+      b.setMensaje("Diseñando las columnas sin diseño en esta sesión antes de dibujar el cuadro…");
+      for (const nv of new Set(faltan.map((i) => cs.resumen[i]?.nivel).filter(Boolean))) await useColumnStore.getState().disenarTodas(nv);
+    }
     if (destino === "autocad") {
       b.setMensaje(`Dibujando ${ids.length} columna(s) de ${nivel} en AutoCAD: haga clic en el punto de inserción…`);
       const r = await backend.enviarAutocadColumnas(ids, estilos);
@@ -188,8 +279,16 @@ export function ModalExportarDxf() {
   };
 
   const cab = "px-1.5 py-1 text-left font-normal text-[var(--sb-text-dim)]";
+  // Todos los módulos: si el motor o AutoCAD fallan, el error queda en la barra de estado
+  const exportar = async (destino: "autocad" | "archivo") => {
+    try {
+      await exportarInterno(destino);
+    } catch (err) {
+      useBeamStore.getState().setMensaje(`No se pudo ${destino === "autocad" ? "enviar el plano a AutoCAD" : "guardar el .dxf"}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
   return (
-    <VentanaModal titulo="Exportar a AutoCAD (DXF)" ancho={700} alto={640} onCerrar={cerrar}
+    <VentanaModal titulo="Plano en AutoCAD" ancho={700} alto={Math.min(560, 252 + 23 * delModo.length)} onCerrar={cerrar}
                   pie={<>
                     <button type="button" className="sb-btn" onClick={() => setE(copia({ ...ESTILOS_DEFECTO, formato: nombre }))}>Restaurar valores</button>
                     <button type="button" className="sb-btn flex items-center gap-1" onClick={() => void copiarDeAutocad()}><Copy size={11} /> Copiar estilos de AutoCAD</button>
@@ -213,7 +312,7 @@ export function ModalExportarDxf() {
         </div>
 
         <div className="mb-1 mt-3 text-[var(--sb-text-dim)]">Capas</div>
-        <div className="sb-scroll max-h-[300px] overflow-y-auto border border-[var(--sb-border)]">
+        <div className="border border-[var(--sb-border)]">
           <table className="w-full table-fixed border-collapse">
             <colgroup><col className="w-[150px]" /><col /><col className="w-[118px]" /><col className="w-[96px]" /><col className="w-[88px]" /></colgroup>
             <thead className="sticky top-0 z-10 bg-[var(--sb-bg)]">
@@ -223,8 +322,8 @@ export function ModalExportarDxf() {
               </tr>
             </thead>
             <tbody>
-              {e.capas.map((c, i) => (
-                <tr key={c.clave} className={i % 2 ? "bg-[var(--sb-panel)]" : ""}>
+              {e.capas.map((c, i) => ({ c, i })).filter(({ c }) => delModo.includes(c.clave)).map(({ c, i }, fila) => (
+                <tr key={c.clave} className={fila % 2 ? "bg-[var(--sb-panel)]" : ""}>
                   <td className="truncate px-1.5" title={c.elemento}>{c.elemento}</td>
                   <td className="px-1"><input className="sb-input h-[19px] w-full" value={c.nombre} onChange={(ev) => setCapa(i, { nombre: ev.target.value })} /></td>
                   <td className="px-1">
@@ -251,28 +350,6 @@ export function ModalExportarDxf() {
           </table>
         </div>
 
-        <div className="mb-1 mt-3 text-[var(--sb-text-dim)]">Texto</div>
-        <div className="grid grid-cols-2 gap-x-4 gap-y-1">
-          <Campo etiqueta="Estilo de texto"><input className="sb-input w-full" value={e.texto.estilo} onChange={(ev) => setTexto({ estilo: ev.target.value })} /></Campo>
-          <Campo etiqueta="Fuente">
-            <select className="sb-input w-full" value={e.texto.fuente} onChange={(ev) => setTexto({ fuente: ev.target.value })}>
-              {[...new Set([e.texto.fuente, ...FUENTES])].map((f) => <option key={f}>{f}</option>)}
-            </select>
-          </Campo>
-          <Campo etiqueta="Factor de ancho"><input className="sb-input w-full text-right" value={e.texto.factor_ancho} onChange={(ev) => setTexto({ factor_ancho: num(ev.target.value, 1) })} /></Campo>
-          <Campo etiqueta="Altura título (m)"><input className="sb-input w-full text-right" value={e.texto.altura_titulo} onChange={(ev) => setTexto({ altura_titulo: num(ev.target.value, 0.095) })} /></Campo>
-          <Campo etiqueta="Altura textos (m)"><input className="sb-input w-full text-right" value={e.texto.altura_textos} onChange={(ev) => setTexto({ altura_textos: num(ev.target.value, 0.045) })} /></Campo>
-          <Campo etiqueta="Altura despiece (m)"><input className="sb-input w-full text-right" value={e.texto.altura_despiece} onChange={(ev) => setTexto({ altura_despiece: num(ev.target.value, 0.045) })} /></Campo>
-          <Campo etiqueta="Inclinación (°)"><input className="sb-input w-full text-right" value={e.texto.inclinacion} onChange={(ev) => setTexto({ inclinacion: num(ev.target.value) })} /></Campo>
-        </div>
-
-        <div className="mb-1 mt-3 text-[var(--sb-text-dim)]">Cotas (nativas de AutoCAD)</div>
-        <div className="grid grid-cols-2 gap-x-4 gap-y-1">
-          <Campo etiqueta="Estilo de cota"><input className="sb-input w-full" value={e.cotas.estilo} onChange={(ev) => setCotas({ estilo: ev.target.value })} /></Campo>
-          <Campo etiqueta="Altura de texto (m)"><input className="sb-input w-full text-right" value={e.cotas.altura_texto} onChange={(ev) => setCotas({ altura_texto: num(ev.target.value, 0.045) })} /></Campo>
-          <Campo etiqueta="Marca oblicua (m)"><input className="sb-input w-full text-right" value={e.cotas.marca_oblicua} onChange={(ev) => setCotas({ marca_oblicua: num(ev.target.value, 0.025) })} /></Campo>
-          <Campo etiqueta="Decimales"><input className="sb-input w-full text-right" value={e.cotas.decimales} onChange={(ev) => setCotas({ decimales: Math.round(num(ev.target.value, 2)) })} /></Campo>
-        </div>
         {aviso && <p className="mt-2 rounded-[3px] border border-[var(--sb-label-orange)] px-2 py-1 text-[10.5px] text-[var(--sb-label-orange)]">{aviso}</p>}
       </div>
     </VentanaModal>

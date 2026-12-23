@@ -5,7 +5,7 @@
 // patrón y se verifica con las fuerzas de todos ellos (su P-M engloba los pares y ternas de todas esas alturas).
 import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { fmt2, formatoCota } from "../../lib/geometria";
+import { fmt2, formatoCota, nombreCombo } from "../../lib/geometria";
 import { useBeamStore } from "../../store/useBeamStore";
 import { partirUbicacion, textoUbicacion, useMuroStore } from "../../store/useMuroStore";
 import type { Edificio } from "../../types/beamDTO";
@@ -18,10 +18,11 @@ import { FS } from "./graficosComunes";
 interface PisoMuro { nivel: string; z: number; altura: number; id: string; idPlaca: string; firma: string }
 
 const MARGEN = 14, CIMIENTO = 0.6, LOSA = 0.2, FILA_MIN = 58, ANCHO_SVG = 160;
-/** Columnas de los pares y ternas: extremo, Pu, Mu3, Mu2 y D/C. */
-const COLUMNAS = "30px 50px 54px 44px 36px";
-/** Extremo corto («Sup.» / «Inf.»), sin el piso: cada fila ya es de su piso. */
-const extremo = (u: string) => textoUbicacion(partirUbicacion(u)[1], true);
+/** Columnas de los pares y ternas: extremo («Bottom»), Pu, Mu3, Mu2 y D/C. */
+const COLUMNAS = "38px 50px 54px 44px 36px";
+/** Extremo «Bottom» / «Top», sin el piso: cada fila ya es de su piso. */
+const extremo = (u: string) => textoUbicacion(partirUbicacion(u)[1]);
+const esTop = (u: string) => /top/i.test(extremo(u));
 
 /** Altura crítica de la placa en su base: la mayor h = máx(lm, Mu/4Vu) de los casos de compresión del piso más bajo. */
 export function alturaCritica(r: ResultadoMuro | undefined): PlanoBorde | null {
@@ -39,7 +40,8 @@ function gobernantes(r: ResultadoMuro, nivel: string): FilaFlexo[] {
   const porExtremo = new Map<string, FilaFlexo>();
   r.flexocompresion.filas.filter((f) => delPiso(f.ubicacion, nivel))
     .forEach((f) => { const g = porExtremo.get(f.ubicacion); if (!g || f.dc > g.dc) porExtremo.set(f.ubicacion, f); });
-  return [...porExtremo.values()].sort((a, b) => (extremo(a.ubicacion) === "Sup." ? -1 : 1) - (extremo(b.ubicacion) === "Sup." ? -1 : 1));
+  // Top arriba y Bottom abajo, como se leen en el dibujo
+  return [...porExtremo.values()].sort((a, b) => (esTop(a.ubicacion) ? -1 : 1) - (esTop(b.ubicacion) ? -1 : 1));
 }
 
 /** D/C a flexocompresión y a cortante de las fuerzas de un piso (en un grupo, las de ese piso). */
@@ -63,6 +65,17 @@ function firmaPlaca(ed: Edificio, label: string, nivel: string): string {
 }
 
 const largo = (sec: SeccionMuro) => Math.max(...sec.paneles.map((q) => Math.hypot(q.x2 - q.x1, q.y2 - q.y1)), 1);
+
+/** Pisos de la zona crítica: los que empiezan por debajo de la altura crítica medida desde la base del muro, con la
+ * misma sección que el piso más bajo. Llevan un solo armado, el de la base, verificado con las fuerzas de todos. */
+function pisosCriticos(pisos: PisoMuro[], hc: PlanoBorde | null): PisoMuro[] {
+  if (!pisos.length || !hc?.h_conf) return [];
+  const base = pisos[0], tope = base.z - base.altura + hc.h_conf / 100;
+  return pisos.filter((q) => q.firma === base.firma && q.z - q.altura < tope - 1e-3);
+}
+
+/** Placas cuya zona crítica ya se agrupó sola en esta sesión: después manda lo que él marque a mano. */
+const zonaCriticaAplicada = new Set<string>();
 
 export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: string; nivelActivo: string; secActiva: SeccionMuro }) {
   const ed = useBeamStore((s) => s.edificio);
@@ -90,19 +103,29 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
   const actuales = useMemo(() => (patron ? pisos.filter((q) => ms.grupoDe[q.id] === patron).map((q) => q.nivel) : [nivelActivo]), [pisos, ms.grupoDe, patron, nivelActivo]);
   const [marcados, setMarcados] = useState<Set<string>>(() => new Set(actuales));
   useEffect(() => setMarcados(new Set(actuales)), [actuales]);
-  if (!pisos.length) return <div className="p-2 text-[10.5px] text-[var(--sb-text-dim)]">Sin modelo del edificio: la altura total se arma con los niveles del modelo.</div>;
+
+  // Zona crítica (21.9.7.4 b): en cuanto la base tiene resultado, sus pisos críticos toman el armado de la base
+  const baseId = pisos[0]?.id;
+  const hcBase = baseId && !ms.pendiente[baseId] ? alturaCritica(ms.resultados[baseId]) : null;
+  const criticos = useMemo(() => pisosCriticos(pisos, hcBase), [pisos, hcBase]);
+  useEffect(() => {
+    if (!baseId || idActivo !== baseId || criticos.length < 2 || ms.grupoDe[baseId] || ms.ocupado || zonaCriticaAplicada.has(baseId)) return;
+    zonaCriticaAplicada.add(baseId);
+    void ms.agruparPisos(criticos.map((q) => q.id)).then((t) => { if (t) setMensaje(`Zona crítica: ${t}`); });
+  }, [baseId, idActivo, criticos, ms, setMensaje]);
+
+  if (!pisos.length) return <div className="p-2 text-[10.5px] text-[var(--sb-text-dim)]">Sin modelo del edificio.</div>;
 
   const activoP = pisos.find((q) => q.nivel === nivelActivo);
   const elegible = (q: PisoMuro) => !!activoP && q.firma === activoP.firma;
-  const cambiado = marcados.size !== actuales.length || actuales.some((n) => !marcados.has(n));
-  const alternar = (q: PisoMuro) => setMarcados((prev) => { const n = new Set(prev); if (n.has(q.nivel)) n.delete(q.nivel); else n.add(q.nivel); return n; });
-  const aplicar = () => { void ms.agruparPisos(pisos.filter((q) => marcados.has(q.nivel)).map((q) => q.id)).then((t) => { if (t) setMensaje(t); }); };
+  // Cada marca se aplica al hacer clic (sin «Aplicar»), como en los pisos típicos de columnas
+  const fijar = (n: Set<string>) => { setMarcados(n); void ms.agruparPisos(pisos.filter((q) => n.has(q.nivel)).map((q) => q.id)).then((t) => { if (t) setMensaje(t); }); };
+  const alternar = (q: PisoMuro) => { const n = new Set(marcados); if (n.has(q.nivel)) n.delete(q.nivel); else n.add(q.nivel); fijar(n); };
   const enGrupo = (q: PisoMuro) => !!ms.grupoDe[q.id];
   const patronDe = (q: PisoMuro) => ms.grupoDe[q.id]?.slice(0, ms.grupoDe[q.id].indexOf("|"));
 
   const base = pisos[0];
-  const rBase = ms.pendiente[base.id] ? undefined : ms.resultados[base.id];
-  const hc = alturaCritica(rBase);
+  const hc = hcBase;
   const faltan = pisos.filter((q) => !ms.resultados[q.id] || ms.pendiente[q.id]);
 
   // Escala vertical única: cada piso deja lugar a su fila de pares y ternas
@@ -120,26 +143,20 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-center gap-1">
-        <span className="mr-1 font-semibold">Altura total · placa {label} ({pisos.length} {pisos.length === 1 ? "piso" : "pisos"})</span>
+        <span className="mr-1 font-semibold">Pisos típicos · placa {label}</span>
         <div className="flex-1" />
+        {/* Los comunes con columnas (mismo orden y título) y después lo propio de placas */}
+        <button type="button" className="sb-btn" title="Marcar todos los pisos con la misma sección" disabled={ms.ocupado} onClick={() => fijar(new Set(pisos.filter(elegible).map((q) => q.nivel)))}>Todos</button>
+        <button type="button" className="sb-btn" title="Solo este piso: armado propio" disabled={ms.ocupado} onClick={() => fijar(new Set([nivelActivo]))}>Solo este</button>
         <button type="button" className="sb-btn" disabled={!faltan.length || ms.ocupado}
-                title="Diseña cada piso que aún no tiene resultado (los que comparten armado, con su patrón)" onClick={disenar}>
-          {ms.ocupado ? "Diseñando…" : faltan.length ? `Diseñar ${faltan.length} piso(s)` : "Todos diseñados"}
+                title="Diseñar los pisos sin resultado (los que comparten armado, con su patrón)" onClick={disenar}>
+          {ms.ocupado ? "Diseñando…" : faltan.length ? `Diseñar ${faltan.length} piso${faltan.length === 1 ? "" : "s"}` : "Todos diseñados"}
         </button>
       </div>
-      <div className="mb-1 flex flex-wrap items-center gap-1">
-        <span className="text-[var(--sb-text-dim)]">Mismo armado que {nivelActivo}:</span>
-        <button type="button" className="sb-btn" title="Marcar todos los pisos con la misma sección" onClick={() => setMarcados(new Set(pisos.filter(elegible).map((q) => q.nivel)))}>Todos</button>
-        <button type="button" className="sb-btn" title="Solo este piso: armado propio" onClick={() => setMarcados(new Set([nivelActivo]))}>Solo este</button>
-        <button type="button" className="sb-btn sb-btn-primary" disabled={!cambiado || ms.ocupado}
-                title={`Los pisos marcados llevan el armado de ${nivelActivo}, que pasa a ser su patrón y se verifica con las fuerzas de todos ellos`} onClick={aplicar}>Aplicar</button>
-      </div>
-      <p className="mb-1 text-[10px] text-[var(--sb-text-dim)]">
-        Cada piso es una placa con su propio diseño (sin secciones típicas). Marque los pisos que llevan el mismo armado que este: será su patrón y su P-M engloba los pares P-M3 y las ternas P-M2-M3 de todas esas alturas.
-      </p>
       <div className={`mb-1 text-[10.5px] ${hc ? "" : "text-[var(--sb-text-dim)]"}`}>
-        {hc ? <>Sección crítica en la base ({base.nivel}): h = máx(lm, Mu/4Vu) = máx({formatoCota(hc.lm / 100)}, {hc.critico.V ? formatoCota(Math.abs(hc.critico.M) / (4 * Math.abs(hc.critico.V))) : "—"}) = <b>{formatoCota((hc.h_conf ?? 0) / 100)} m</b> · {hc.lado} ({hc.critico.combo}, {textoUbicacion(hc.critico.ubicacion)}){hc.requiere ? "" : " · no requiere borde"}</>
-          : `Diseñe el piso más bajo (${base.nivel}) para obtener la altura de la sección crítica.`}
+        {hc ? <>Sección crítica en la base ({base.nivel}): h = máx(lm, Mu/4Vu) = máx({formatoCota(hc.lm / 100)}, {hc.critico.V ? formatoCota(Math.abs(hc.critico.M) / (4 * Math.abs(hc.critico.V))) : "—"}) = <b>{formatoCota((hc.h_conf ?? 0) / 100)} m</b> · {hc.lado} ({nombreCombo(hc.critico.combo)}, {textoUbicacion(hc.critico.ubicacion)}){hc.requiere ? "" : " · no requiere borde"}
+          {criticos.length > 1 && <> · zona crítica: <b>{criticos.map((q) => q.nivel).join(", ")}</b> (armado de {base.nivel})</>}</>
+          : `Sección crítica: diseñe ${base.nivel}.`}
       </div>
       <div className="relative" style={{ height: alto }}>
         <svg width={ANCHO_SVG} height={alto} className="absolute left-0 top-0" fontSize={FS - 1}>
@@ -166,6 +183,16 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
                 <rect x={xl} y={yL} width={anchoMuro} height={yB - yL} fill={p.columna} />
                 {zonas[0] > 0 && <rect x={xl} y={yL} width={zonas[0]} height={yB - yL} fill={p.zonaLo} />}
                 {zonas[1] > 0 && <rect x={xr - zonas[1]} y={yL} width={zonas[1]} height={yB - yL} fill={p.zonaLo} />}
+                {/* Empalme del vertical en la base del piso: el de la barra mayor, × 1.25 dentro de la altura crítica */}
+                {(() => {
+                  const r = ms.resultados[q.id];
+                  const hcr = r ? Math.max(0, ...Object.values(r.corte).map((c) => c.h_critica ?? 0)) : 0;
+                  const dentro = q.z - q.altura - (base.z - base.altura) < hcr - 1e-6;
+                  const ls = Math.max(0, ...(r?.empalmes ?? []).map((e) => (dentro ? e.Ls_critica : e.Ls) ?? 0));
+                  const dEmp = (ls / 100) * k;
+                  return i > 0 && ls > 0 && dEmp < (yB - yL) * 0.9
+                    ? <rect x={xl} y={yB - dEmp} width={anchoMuro} height={dEmp} fill={p.empalme}><title>{`Empalme Ls = ${formatoCota(ls / 100)}`}</title></rect> : null;
+                })()}
                 {borde(xl, yL, xl, yB, activo ? 1.8 : 0.9)}{borde(xr, yL, xr, yB, activo ? 1.8 : 0.9)}
                 <text x={xr + vuelo + 3} y={yT + FS * 0.35} fill={p.guia} fontSize={FS - 2}>{`+${q.z.toFixed(2)}`}</text>
                 {/* Pisos que comparten el armado del activo (sólida) y los marcados sin aplicar (punteada) */}
@@ -191,7 +218,7 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
           })()}
         </svg>
         {/* Pares P-M3 y ternas P-M2-M3 que gobiernan en cada extremo de cada piso (tonf, tonf·m) */}
-        <div className="absolute grid font-mono text-[9px] text-[var(--sb-text-dim)]" style={{ left: ANCHO_SVG + 25, top: 0, gridTemplateColumns: COLUMNAS }}>
+        <div className="absolute grid tabular-nums text-[9px] text-[var(--sb-text-dim)]" style={{ left: ANCHO_SVG + 25, top: 0, gridTemplateColumns: COLUMNAS }}>
           <span>Ext.</span><span className="text-right">Pu</span><span className="text-right">Mu3</span><span className="text-right">Mu2</span><span className="text-right">D/C</span>
         </div>
         {[...pisos].reverse().map((q) => {
@@ -202,7 +229,7 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
           const ok = !!dc && dc.flex <= 1 && dc.corte <= 1;
           const pat = patronDe(q);
           return (
-            <div key={q.id} className={`absolute flex flex-col justify-center rounded-[3px] px-1 font-mono text-[9.5px] leading-[12.5px] ${activo ? "bg-[var(--sb-hover-ui)]" : ""}`}
+            <div key={q.id} className={`absolute flex flex-col justify-center rounded-[3px] px-1 tabular-nums text-[9.5px] leading-[12.5px] ${activo ? "bg-[var(--sb-hover-ui)]" : ""}`}
                  style={{ left: ANCHO_SVG + 2, right: 0, top: yC - 22, height: 44 }} title={elegible(q) ? undefined : `Sección distinta de la de ${nivelActivo}: no puede compartir su armado`}>
               <label className={`flex items-center gap-1.5 font-sans text-[10px] ${elegible(q) && !activo ? "cursor-pointer" : ""}`}>
                 <input type="checkbox" className="sb-check" checked={marcados.has(q.nivel)} disabled={activo || !elegible(q) || ms.ocupado} onChange={() => alternar(q)} />
@@ -210,13 +237,14 @@ export function AlturaTotalMuro({ label, nivelActivo, secActiva }: { label: stri
                 <span className={!elegible(q) ? "text-[var(--sb-label-orange)]" : "text-[var(--sb-text-dim)]"}>
                   {!elegible(q) ? "sección distinta" : enGrupo(q) ? (pat === q.nivel ? "patrón" : `armado de ${pat}`) : `h = ${formatoCota(q.altura)}`}
                 </span>
-                {dc && <span className={`ml-auto shrink-0 ${ok ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}`}>
-                  D/C {fmt2(dc.flex)} · V {fmt2(dc.corte)}{pend ? " (sin recalcular)" : ""}
+                {/* D/C en gris tenue (rojo si falla), como los pisos típicos de columnas */}
+                {dc && <span className={`ml-auto shrink-0 ${ok ? "text-[var(--sb-text-dim)]" : "text-[var(--sb-fail)]"}`}>
+                  D/C {fmt2(Math.max(dc.flex, dc.corte))}{pend ? " (sin recalcular)" : ""}
                 </span>}
               </label>
               {r ? gobernantes(r, q.nivel).map((f) => (
                 <div key={f.ubicacion} className="grid pl-[19px] text-[var(--sb-text-dim)]" style={{ gridTemplateColumns: COLUMNAS }}
-                     title={`${textoUbicacion(f.ubicacion)} · ${f.combo}: par P-M3 (${fmt2(f.P)}, ${fmt2(f.M3)}) · terna P-M2-M3 (${fmt2(f.P)}, ${fmt2(f.M2)}, ${fmt2(f.M3)}) · D/C ${fmt2(f.dc)}`}>
+                     title={`${textoUbicacion(f.ubicacion)} · ${nombreCombo(f.combo)}: par P-M3 (${fmt2(f.P)}, ${fmt2(f.M3)}) · terna P-M2-M3 (${fmt2(f.P)}, ${fmt2(f.M2)}, ${fmt2(f.M3)}) · D/C ${fmt2(f.dc)}`}>
                   <span>{extremo(f.ubicacion)}</span><span className="text-right">{fmt2(f.P)}</span><span className="text-right">{fmt2(f.M3)}</span>
                   <span className="text-right">{fmt2(f.M2)}</span><span className={`text-right ${f.dc > 1 ? "text-[var(--sb-fail)]" : ""}`}>{fmt2(f.dc)}</span>
                 </div>

@@ -24,11 +24,11 @@ import math
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .casos_memoria import (CASO_MODAL, NOMBRE_ENVOLVENTE_PROPIA, casos_espectrales, clasificar_casos_memoria, envolvente_de_campo, etiquetas_casos,
+from .casos_memoria import (CASO_MODAL, NOMBRE_ENVOLVENTE_PROPIA, casos_espectrales, sin_sismo_vacio, clasificar_casos_memoria, envolvente_de_campo, etiquetas_casos,
                             lector_campo, lector_filas, nombres_caso,
                             series_memoria, servicio_de_casos)
 from .geometria_area import clasificar_area
@@ -40,9 +40,8 @@ from .modelo import (
     SeccionFrameModelo, Vec, ZonaRigida
 )
 
-# Fuerzas de muros por pier (Results.PierForce): desactivadas mientras no se diseñen muros. Son ~7 s de ETABS en un
-# edificio grande y hoy solo se muestran como valores en el modo Placas/Albañilería. Al diseñar muros se vuelve a
-# True: el método _extraer_fuerzas_piers queda intacto y probado.
+# Envolvente de muros por pier (Results.PierForce con la combinación envolvente): desactivada; son ~7 s de ETABS en un
+# edificio grande. Las placas se diseñan con las fuerzas por caso (piers_casos), que se leen siempre.
 EXTRAER_FUERZAS_MUROS = False
 
 CANDIDATOS_ENVOLVENTE = ("ENVOLVENTE", "ENV", "ENVELOPE", "COMB_ENV", "ENVOLVENTE 1")
@@ -92,15 +91,18 @@ class ExtractorEtabsCompleto:
     def __init__(self, sap_model: Any, extraer_fuerzas: bool = True,
                  combo_envolvente: Optional[str] = None, combo_servicio: Optional[str] = None,
                  casos_columnas: Optional[Dict[str, str]] = None,
-                 casos_asignados: Optional[Dict[str, List[str]]] = None, envolvente_propia: bool = False) -> None:
+                 casos_asignados: Optional[Dict[str, List[str]]] = None, envolvente_propia: bool = False,
+                 solo_base: bool = False) -> None:
         self.m = sap_model
         self.extraer_fuerzas_flag = extraer_fuerzas
+        self.solo_base = bool(solo_base)     # sin fuerzas de vigas: el modelo de los muros discretizados de la cimentación
         self.combo_envolvente = combo_envolvente
         self.combo_servicio = combo_servicio
         self.casos_asignados = casos_asignados or None
         self.envolvente_propia = bool(envolvente_propia)
         self.casos_columnas = {k: v for k, v in (casos_columnas or casos_asignados or {}).items() if v}
         self.advertencias: List[str] = []
+        self.material_seccion_area: Dict[str, str] = {}   # sección de área → tipo de su material («albanileria»…)
 
     def leer_casos(self) -> Tuple[MetaModelo, CargasModelo]:
         """Lectura rápida (sin geometría) de metadatos, casos y combinaciones para elegir su uso."""
@@ -137,6 +139,7 @@ class ExtractorEtabsCompleto:
         # 5. Nudos y Apoyos
         print("[5/8] Extrayendo nudos y condiciones de contorno...")
         nudos, mapa_nudos = self._extraer_nudos(niveles)
+        self.mapa_nudos = mapa_nudos
         print(f"      -> {len(nudos)} nudos extraídos.")
 
         # 6. Elementos Frame (Barras: Columnas, Vigas, Arriostres)
@@ -150,6 +153,8 @@ class ExtractorEtabsCompleto:
         # 7. Elementos Area (Shells: Muros/Placas, Losas)
         print("[7/8] Extrayendo elementos de área (placas, muros, losas) y prismas extruidos...")
         mapa_sec_area = {s.nombre: s for s in secciones_area}
+        tipo_material = {q.nombre: q.tipo for q in materiales}
+        self.material_seccion_area = {q.nombre: tipo_material.get(q.material, "") for q in secciones_area}
         areas = self._extraer_areas(mapa_nudos, mapa_sec_area)
         n_mur = sum(1 for a in areas if a.tipo == "muro")
         n_los = sum(1 for a in areas if a.tipo == "losa")
@@ -158,9 +163,10 @@ class ExtractorEtabsCompleto:
         # 8. Cargas y Fuerzas Internas
         print("[8/8] Extrayendo cargas, combinaciones y fuerzas internas...")
         cargas = self._extraer_cargas()
+        self._extraer_cargas_objetos(areas, barras)
         fuerzas = None
         if self.extraer_fuerzas_flag and meta.analizado:
-            fuerzas = self._extraer_fuerzas(barras, cargas)
+            fuerzas = self._extraer_fuerzas(barras, cargas, areas)
             meta.combos_diseno = list(fuerzas.combos)
             meta.servicio = list(fuerzas.servicio)
             print(f"      -> Fuerzas internas extraídas para {len(fuerzas.barras)} barras.")
@@ -577,15 +583,24 @@ class ExtractorEtabsCompleto:
                 mat_name = ""
                 espesor = 0.0
                 tipo_shell = 1
+                tipo_losa = 0
+                nervios: Dict[str, float] = {}
 
                 # 1. Probar Slab
                 try:
                     sl = self.m.PropArea.GetSlab(n, 0, 0, "", 0.0, 0, "", "")
                     if sl and sl[2]:
                         tipo = "losa"
+                        tipo_losa = int(sl[0])
                         tipo_shell = int(sl[1])
                         mat_name = str(sl[2])
                         espesor = float(sl[3])
+                        if tipo_losa in (3, 4):      # nervada o reticular: dimensiones reales de los nervios
+                            rb = (self.m.PropArea.GetSlabRibbed(n, 0, 0, 0, 0, 0, 0) if tipo_losa == 3
+                                  else self.m.PropArea.GetSlabWaffle(n, 0, 0, 0, 0, 0, 0))
+                            if rb and int(rb[-1]) == 0:
+                                nervios = {"h": float(rb[0]), "hf": float(rb[1]), "bw_sup": float(rb[2]), "bw_inf": float(rb[3]),
+                                           "s": float(rb[4]), "direccion": float(rb[5]) if tipo_losa == 3 else 0.0}
                 except Exception:
                     pass
 
@@ -650,9 +665,15 @@ class ExtractorEtabsCompleto:
                     espesor_render=round(espesor_render, 4),
                     espesor_estimado=estimado,
                     modificadores=mods,
+                    tipo_losa=tipo_losa,
+                    nervios=nervios,
                 ))
         except Exception as e:
             self.advertencias.append(f"Error extrayendo secciones area: {e}")
+        # Losas que reparten en una dirección («One Way Load Distribution»): solo está en la tabla
+        una = {str(f.get("Name")) for f in self._tabla("Slab Property Definitions") or [] if str(f.get("OneWayLoad")).lower() == "yes"}
+        for s in secciones:
+            s.una_direccion = s.nombre in una
 
         return secciones
 
@@ -1192,6 +1213,70 @@ class ExtractorEtabsCompleto:
             out[nom] = (prop, False, pier, spandrels.get(nom), diafragmas.get(nom))
         return out
 
+    def _extraer_cargas_objetos(self, areas: List[AreaModelo], barras: List[BarraModelo]) -> None:
+        """Para el diseño de losas: carga uniforme de gravedad de cada losa por patrón (asignada directamente o por
+        conjunto de cargas), carga de las vigas como uniforme equivalente, eje local y bordes liberados de las losas.
+        Todo sale de tablas leídas en bloque; lo que no se pueda leer queda vacío, con una advertencia."""
+        try:
+            disp = self.m.DatabaseTables.GetAvailableTables(0, [], [], [])
+            tablas = {str(k) for k in disp[1]}
+        except Exception:
+            self.advertencias.append("No se pudieron leer las cargas de losas y vigas (tablas de ETABS no disponibles).")
+            return
+
+        def filas(nombre: str) -> List[Dict[str, Any]]:
+            return (self._tabla(nombre) or []) if nombre in tablas else []
+
+        def gravedad(direccion: Any, valor: Any) -> float:
+            """Componente hacia abajo de una carga: «Gravity» tal cual, «Z» global con el signo cambiado."""
+            d, v = str(direccion or "").strip().lower(), float(valor or 0.0)
+            return v if d == "gravity" else -v if d in ("z", "global z") else 0.0
+
+        por_area = {a.id: a for a in areas}
+        for f in filas("Area Load Assignments - Uniform"):
+            a = por_area.get(str(f.get("UniqueName")))
+            q = gravedad(f.get("Dir"), f.get("Load"))
+            if a is not None and q:
+                pat = str(f.get("LoadPattern"))
+                a.cargas[pat] = round(a.cargas.get(pat, 0.0) + q, 6)
+        conjuntos: Dict[str, List[Tuple[str, float]]] = {}
+        for f in filas("Shell Uniform Load Sets"):
+            conjuntos.setdefault(str(f.get("Name")), []).append((str(f.get("LoadPattern")), float(f.get("LoadValue") or 0.0)))
+        for f in filas("Area Load Assignments - Uniform Load Sets"):
+            a = por_area.get(str(f.get("UniqueName")))
+            for pat, q in conjuntos.get(str(f.get("LoadSet")), []) if a is not None else []:
+                a.cargas[pat] = round(a.cargas.get(pat, 0.0) + q, 6)
+        for f in filas("Area Assignments - Local Axes"):
+            a = por_area.get(str(f.get("UniqueName")))
+            if a is not None:
+                a.angulo_local = float(f.get("Angle") or 0.0)
+        for f in filas("Area Assignments - Edge Releases"):
+            a = por_area.get(str(f.get("UniqueName")))
+            if a is not None and str(f.get("RBending")).lower() == "yes":
+                a.bordes_liberados.append(int(float(f.get("EdgeNumber") or 1)) - 1)
+        por_barra = {b.id: b for b in barras}
+        for f in filas("Frame Loads Assignments - Distributed"):
+            b = por_barra.get(str(f.get("UniqueName")))
+            if b is None or b.longitud <= 0 or str(f.get("LoadType")).lower() != "force":
+                continue
+            da, db = float(f.get("AbsDistA") or 0.0), float(f.get("AbsDistB") or 0.0)
+            wa, wb = gravedad(f.get("Dir"), f.get("ForceA")), gravedad(f.get("Dir"), f.get("ForceB"))
+            w = (wa + wb) / 2 * (db - da) / b.longitud
+            if w:
+                pat = str(f.get("LoadPattern"))
+                b.cargas[pat] = round(b.cargas.get(pat, 0.0) + w, 6)
+                b.cargas_tramos.append([pat, round(da, 4), round(db, 4), round(wa, 6), round(wb, 6)])
+        for f in filas("Frame Loads Assignments - Point"):
+            b = por_barra.get(str(f.get("UniqueName")))
+            if b is None or b.longitud <= 0 or str(f.get("LoadType")).lower() != "force":
+                continue
+            P = gravedad(f.get("Dir"), f.get("Force"))
+            if P:
+                pat = str(f.get("LoadPattern"))
+                b.cargas[pat] = round(b.cargas.get(pat, 0.0) + P / b.longitud, 6)
+                d = f.get("AbsDist") if f.get("AbsDist") is not None else float(f.get("RelDist") or 0.0) * b.longitud
+                b.cargas_puntuales.append([pat, round(float(d), 4), round(P, 6)])
+
     def _calcular_normal_poligono(self, poly: List[Vec]) -> Vec:
         """Calcula vector normal unitario de un polígono 3D mediante algoritmo de Newell."""
         nx = 0.0
@@ -1239,7 +1324,11 @@ class ExtractorEtabsCompleto:
             if lp and lp[0] > 0:
                 for nom in lp[1]:
                     t_oapi = self.m.LoadPatterns.GetLoadType(nom, 0)[0]
-                    cargas.patrones.append(PatronCarga(nombre=nom, tipo=str(t_oapi), tipo_etabs=t_oapi))
+                    try:
+                        peso = float(self.m.LoadPatterns.GetSelfWTMultiplier(nom, 0.0)[0])
+                    except Exception:
+                        peso = 0.0
+                    cargas.patrones.append(PatronCarga(nombre=nom, tipo=str(t_oapi), tipo_etabs=t_oapi, peso_propio=peso))
 
             # Casos
             lc = self.m.LoadCases.GetNameList(0, [])
@@ -1280,7 +1369,8 @@ class ExtractorEtabsCompleto:
 
         return cargas
 
-    def _extraer_fuerzas(self, barras: List[BarraModelo], cargas: CargasModelo) -> FuerzasModelo:
+    def _extraer_fuerzas(self, barras: List[BarraModelo], cargas: CargasModelo,
+                         areas: Optional[List[Any]] = None) -> FuerzasModelo:
         """Extrae envolventes de fuerzas internas (M3, V2, T, P) para todas las vigas."""
         fuerzas = FuerzasModelo()
         casos_mem: Dict[str, List[str]] = {}
@@ -1290,6 +1380,9 @@ class ExtractorEtabsCompleto:
         combos_nombres = [c.nombre for c in cargas.combinaciones]
         env_sug, serv_sug = sugerir_combos(cargas)
         combo_env = self.combo_envolvente or env_sug
+        # Sismo asignado a una combinación vacía en ETABS: se cambia por la de diseño y se avisa
+        self.casos_asignados = sin_sismo_vacio(self.casos_asignados, cargas, combo_env, self.advertencias)
+        self.casos_columnas = sin_sismo_vacio(self.casos_columnas, cargas, combo_env, []) or {}
         env_deduccion = combo_env
         propia = self.envolvente_propia
         if propia:
@@ -1310,136 +1403,138 @@ class ExtractorEtabsCompleto:
         elif self.casos_asignados:
             fuerzas.servicio.append("CM+CV")
 
-        # Seleccionar salida en ETABS
-        try:
-            self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
-            if combo_env:
-                self.m.Results.Setup.SetComboSelectedForOutput(combo_env)
-            if combo_serv:
-                if combo_serv in combos_nombres:
-                    self.m.Results.Setup.SetComboSelectedForOutput(combo_serv)
-                else:
-                    self.m.Results.Setup.SetCaseSelectedForOutput(combo_serv)
-            # CM, CV y sismo por separado para la Tabla 3 de la memoria (sin envolvente no se distinguen las filas)
-            if env_deduccion or self.casos_asignados:
-                casos_mem = clasificar_casos_memoria(cargas, env_deduccion, self.casos_asignados)
-                for nombre in {n for lista in casos_mem.values() for n in lista}:
-                    if nombre in combos_nombres:
-                        self.m.Results.Setup.SetComboSelectedForOutput(nombre)
-                    else:
-                        self.m.Results.Setup.SetCaseSelectedForOutput(nombre)
-        except Exception as e:
-            self.advertencias.append(f"Error configurando selección de resultados: {e}")
-            return fuerzas
-
-        # Extraer fuerzas para todas las vigas y columnas
-        barras_fuerzas = [b for b in barras if b.tipo in ("viga", "columna")]
-        n_vigas = sum(1 for b in barras_fuerzas if b.tipo == "viga")
-        n_cols = sum(1 for b in barras_fuerzas if b.tipo == "columna")
-        print(f"      [*] Extrayendo FrameForce para {len(barras_fuerzas)} elementos ({n_vigas} vigas, {n_cols} columnas)...")
-
-        # Todas las barras en una sola lectura (las que falten se piden una por una, como antes)
-        lote = self._frame_force_lote({v.id for v in barras_fuerzas})
-        for v in barras_fuerzas:
+        # La cimentación (solo_base) no lee vigas: solo la base (columnas, piers y muros por caso)
+        if not self.solo_base:
+            # Seleccionar salida en ETABS
             try:
-                # FrameForce para la barra v.id
-                # [0] NumberResults, [1] Obj, [2] ObjSta, [3] Elm, [4] ElmSta, [5] LoadCase, [6] StepType, [7] StepNum,
-                # [8] P, [9] V2, [10] V3, [11] T, [12] M2, [13] M3, [14] ret
-                ff = lote.get(v.id) or self.m.Results.FrameForce(v.id, 0, 0, [], [], [], [], [], [], [], [], [], [], [], [], [])
-                if not ff or ff[0] == 0:
-                    continue
+                self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
+                if combo_env:
+                    self.m.Results.Setup.SetComboSelectedForOutput(combo_env)
+                if combo_serv:
+                    if combo_serv in combos_nombres:
+                        self.m.Results.Setup.SetComboSelectedForOutput(combo_serv)
+                    else:
+                        self.m.Results.Setup.SetCaseSelectedForOutput(combo_serv)
+                # CM, CV y sismo por separado para la Tabla 3 de la memoria (sin envolvente no se distinguen las filas)
+                if env_deduccion or self.casos_asignados:
+                    casos_mem = clasificar_casos_memoria(cargas, env_deduccion, self.casos_asignados)
+                    for nombre in {n for lista in casos_mem.values() for n in lista}:
+                        if nombre in combos_nombres:
+                            self.m.Results.Setup.SetComboSelectedForOutput(nombre)
+                        else:
+                            self.m.Results.Setup.SetCaseSelectedForOutput(nombre)
+            except Exception as e:
+                self.advertencias.append(f"Error configurando selección de resultados: {e}")
+                return fuerzas
 
-                num_res = ff[0]
-                stas = np.array(ff[2], dtype=float)
-                casos = list(ff[5])
-                step_types = list(ff[6])
-                p_arr = np.array(ff[8], dtype=float)
-                v2_arr = np.array(ff[9], dtype=float)
-                v3_arr = np.array(ff[10], dtype=float)
-                t_arr = np.array(ff[11], dtype=float)
-                m2_arr = np.array(ff[12], dtype=float)
-                m3_arr = np.array(ff[13], dtype=float)
+            # Extraer fuerzas para todas las vigas y columnas
+            barras_fuerzas = [b for b in barras if b.tipo in ("viga", "columna")]
+            n_vigas = sum(1 for b in barras_fuerzas if b.tipo == "viga")
+            n_cols = sum(1 for b in barras_fuerzas if b.tipo == "columna")
+            print(f"      [*] Extrayendo FrameForce para {len(barras_fuerzas)} elementos ({n_vigas} vigas, {n_cols} columnas)...")
 
-                # Estaciones únicas ordenadas
-                estaciones_unicas = np.unique(np.round(stas, 4))
-                estaciones_unicas.sort()
+            # Todas las barras en una sola lectura (las que falten se piden una por una, como antes)
+            lote = self._frame_force_lote({v.id for v in barras_fuerzas})
+            for v in barras_fuerzas:
+                try:
+                    # FrameForce para la barra v.id
+                    # [0] NumberResults, [1] Obj, [2] ObjSta, [3] Elm, [4] ElmSta, [5] LoadCase, [6] StepType, [7] StepNum,
+                    # [8] P, [9] V2, [10] V3, [11] T, [12] M2, [13] M3, [14] ret
+                    ff = lote.get(v.id) or self.m.Results.FrameForce(v.id, 0, 0, [], [], [], [], [], [], [], [], [], [], [], [], [])
+                    if not ff or ff[0] == 0:
+                        continue
 
-                p_max, p_min = [], []
-                v2_max, v2_min = [], []
-                v3_max, v3_min = [], []
-                t_max, t_min = [], []
-                m2_max, m2_min = [], []
-                m3_max, m3_min = [], []
-                v2_serv = []
+                    num_res = ff[0]
+                    stas = np.array(ff[2], dtype=float)
+                    casos = list(ff[5])
+                    step_types = list(ff[6])
+                    p_arr = np.array(ff[8], dtype=float)
+                    v2_arr = np.array(ff[9], dtype=float)
+                    v3_arr = np.array(ff[10], dtype=float)
+                    t_arr = np.array(ff[11], dtype=float)
+                    m2_arr = np.array(ff[12], dtype=float)
+                    m3_arr = np.array(ff[13], dtype=float)
 
-                del_env = np.array([c == combo_env for c in casos]) if combo_env else None
-                del_serv = np.array([c == combo_serv for c in casos]) if combo_serv else None
-                for s_val in estaciones_unicas:
-                    mask = np.abs(stas - s_val) < 0.005
-                    # Filtrar por combo_env
-                    if combo_env:
-                        mask_env = mask & del_env
-                        if not np.any(mask_env):
+                    # Estaciones únicas ordenadas
+                    estaciones_unicas = np.unique(np.round(stas, 4))
+                    estaciones_unicas.sort()
+
+                    p_max, p_min = [], []
+                    v2_max, v2_min = [], []
+                    v3_max, v3_min = [], []
+                    t_max, t_min = [], []
+                    m2_max, m2_min = [], []
+                    m3_max, m3_min = [], []
+                    v2_serv = []
+
+                    del_env = np.array([c == combo_env for c in casos]) if combo_env else None
+                    del_serv = np.array([c == combo_serv for c in casos]) if combo_serv else None
+                    for s_val in estaciones_unicas:
+                        mask = np.abs(stas - s_val) < 0.005
+                        # Filtrar por combo_env
+                        if combo_env:
+                            mask_env = mask & del_env
+                            if not np.any(mask_env):
+                                mask_env = mask
+                        else:
                             mask_env = mask
-                    else:
-                        mask_env = mask
 
-                    p_sub = p_arr[mask_env]
-                    v2_sub = v2_arr[mask_env]
-                    v3_sub = v3_arr[mask_env]
-                    t_sub = t_arr[mask_env]
-                    m2_sub = m2_arr[mask_env]
-                    m3_sub = m3_arr[mask_env]
+                        p_sub = p_arr[mask_env]
+                        v2_sub = v2_arr[mask_env]
+                        v3_sub = v3_arr[mask_env]
+                        t_sub = t_arr[mask_env]
+                        m2_sub = m2_arr[mask_env]
+                        m3_sub = m3_arr[mask_env]
 
-                    p_max.append(round(float(p_sub.max()), 3) if len(p_sub) else 0.0)
-                    p_min.append(round(float(p_sub.min()), 3) if len(p_sub) else 0.0)
-                    v2_max.append(round(float(v2_sub.max()), 3) if len(v2_sub) else 0.0)
-                    v2_min.append(round(float(v2_sub.min()), 3) if len(v2_sub) else 0.0)
-                    v3_max.append(round(float(v3_sub.max()), 3) if len(v3_sub) else 0.0)
-                    v3_min.append(round(float(v3_sub.min()), 3) if len(v3_sub) else 0.0)
-                    t_max.append(round(float(t_sub.max()), 3) if len(t_sub) else 0.0)
-                    t_min.append(round(float(t_sub.min()), 3) if len(t_sub) else 0.0)
-                    m2_max.append(round(float(m2_sub.max()), 3) if len(m2_sub) else 0.0)
-                    m2_min.append(round(float(m2_sub.min()), 3) if len(m2_sub) else 0.0)
-                    m3_max.append(round(float(m3_sub.max()), 3) if len(m3_sub) else 0.0)
-                    m3_min.append(round(float(m3_sub.min()), 3) if len(m3_sub) else 0.0)
+                        p_max.append(round(float(p_sub.max()), 3) if len(p_sub) else 0.0)
+                        p_min.append(round(float(p_sub.min()), 3) if len(p_sub) else 0.0)
+                        v2_max.append(round(float(v2_sub.max()), 3) if len(v2_sub) else 0.0)
+                        v2_min.append(round(float(v2_sub.min()), 3) if len(v2_sub) else 0.0)
+                        v3_max.append(round(float(v3_sub.max()), 3) if len(v3_sub) else 0.0)
+                        v3_min.append(round(float(v3_sub.min()), 3) if len(v3_sub) else 0.0)
+                        t_max.append(round(float(t_sub.max()), 3) if len(t_sub) else 0.0)
+                        t_min.append(round(float(t_sub.min()), 3) if len(t_sub) else 0.0)
+                        m2_max.append(round(float(m2_sub.max()), 3) if len(m2_sub) else 0.0)
+                        m2_min.append(round(float(m2_sub.min()), 3) if len(m2_sub) else 0.0)
+                        m3_max.append(round(float(m3_sub.max()), 3) if len(m3_sub) else 0.0)
+                        m3_min.append(round(float(m3_sub.min()), 3) if len(m3_sub) else 0.0)
 
-                    # Servicio
-                    if combo_serv:
-                        mask_s = mask & del_serv
-                        v2_s = v2_arr[mask_s]
-                        v2_serv.append(round(float(abs(v2_s[0])), 3) if len(v2_s) else 0.0)
-                    else:
-                        v2_serv.append(0.0)
+                        # Servicio
+                        if combo_serv:
+                            mask_s = mask & del_serv
+                            v2_s = v2_arr[mask_s]
+                            v2_serv.append(round(float(abs(v2_s[0])), 3) if len(v2_s) else 0.0)
+                        else:
+                            v2_serv.append(0.0)
 
-                fuerzas.barras[v.id] = FuerzasBarra(
-                    estaciones=[round(float(x), 4) for x in estaciones_unicas],
-                    P_max=p_max, P_min=p_min,
-                    V2_max=v2_max, V2_min=v2_min,
-                    V3_max=v3_max, V3_min=v3_min,
-                    T_max=t_max, T_min=t_min,
-                    M2_max=m2_max, M2_min=m2_min,
-                    M3_max=m3_max, M3_min=m3_min,
-                    V2_servicio=v2_serv,
-                )
-                if propia:
-                    filas_cache: Dict[str, Any] = {}     # filas de cada caso por estación: iguales para las 6 fuerzas
-                    for campo, valores in (("P", p_arr), ("V2", v2_arr), ("V3", v3_arr), ("T", t_arr), ("M2", m2_arr), ("M3", m3_arr)):
-                        leer = lector_campo(stas, casos, valores, estaciones_unicas, filas_cache)
-                        env = envolvente_de_campo(casos_mem, leer, leer)
-                        if env is None:
-                            env = (np.zeros(len(estaciones_unicas)), np.zeros(len(estaciones_unicas)))
-                            self.advertencias.append(f"La barra {v.id} no tiene resultados de CM: su envolvente propia queda en cero.")
-                        setattr(fuerzas.barras[v.id], f"{campo}_max", [round(float(x), 3) for x in env[0]])
-                        setattr(fuerzas.barras[v.id], f"{campo}_min", [round(float(x), 3) for x in env[1]])
-                if v.tipo == "viga" and casos_mem:
-                    lector = lector_filas(stas, casos, m3_arr, v2_arr, estaciones_unicas)
-                    fuerzas.barras[v.id].por_combo = series_memoria(len(estaciones_unicas), casos_mem, lector, lector, espectrales)
-                    vg = None if combo_serv else servicio_de_casos(fuerzas.barras[v.id].por_combo)
-                    if vg:
-                        fuerzas.barras[v.id].V2_servicio = vg
-            except Exception as ex_f:
-                self.advertencias.append(f"No se pudieron leer las fuerzas de la barra {v.id}: {ex_f}")
+                    fuerzas.barras[v.id] = FuerzasBarra(
+                        estaciones=[round(float(x), 4) for x in estaciones_unicas],
+                        P_max=p_max, P_min=p_min,
+                        V2_max=v2_max, V2_min=v2_min,
+                        V3_max=v3_max, V3_min=v3_min,
+                        T_max=t_max, T_min=t_min,
+                        M2_max=m2_max, M2_min=m2_min,
+                        M3_max=m3_max, M3_min=m3_min,
+                        V2_servicio=v2_serv,
+                    )
+                    if propia:
+                        filas_cache: Dict[str, Any] = {}     # filas de cada caso por estación: iguales para las 6 fuerzas
+                        for campo, valores in (("P", p_arr), ("V2", v2_arr), ("V3", v3_arr), ("T", t_arr), ("M2", m2_arr), ("M3", m3_arr)):
+                            leer = lector_campo(stas, casos, valores, estaciones_unicas, filas_cache)
+                            env = envolvente_de_campo(casos_mem, leer, leer)
+                            if env is None:
+                                env = (np.zeros(len(estaciones_unicas)), np.zeros(len(estaciones_unicas)))
+                                self.advertencias.append(f"La barra {v.id} no tiene resultados de CM: su envolvente propia queda en cero.")
+                            setattr(fuerzas.barras[v.id], f"{campo}_max", [round(float(x), 3) for x in env[0]])
+                            setattr(fuerzas.barras[v.id], f"{campo}_min", [round(float(x), 3) for x in env[1]])
+                    if v.tipo == "viga" and casos_mem:
+                        lector = lector_filas(stas, casos, m3_arr, v2_arr, estaciones_unicas)
+                        fuerzas.barras[v.id].por_combo = series_memoria(len(estaciones_unicas), casos_mem, lector, lector, espectrales)
+                        vg = None if combo_serv else servicio_de_casos(fuerzas.barras[v.id].por_combo)
+                        if vg:
+                            fuerzas.barras[v.id].V2_servicio = vg
+                except Exception as ex_f:
+                    self.advertencias.append(f"No se pudieron leer las fuerzas de la barra {v.id}: {ex_f}")
 
         casos_col = self.casos_columnas or sugerir_casos_columnas(cargas)
         if casos_col:
@@ -1451,8 +1546,23 @@ class ExtractorEtabsCompleto:
 
         if EXTRAER_FUERZAS_MUROS:
             fuerzas.piers = self._extraer_fuerzas_piers(combo_env, casos_mem if propia else None)
-            if casos_col:   # cimentación: fuerza de cada pier por caso en la base de cada piso
-                fuerzas.piers_casos = self._extraer_casos_piers(casos_col, combos_nombres)
+        # Fuerza de cada pier por caso (CM, CV, SX, SY) en la base de cada piso: con ellas el motor arma las
+        # combinaciones de la E.060 de placas (como en columnas), la cimentación y los muros de albañilería (E.070)
+        albanileria = self._piers_albanileria(areas or [])
+        if casos_col:
+            fuerzas.piers_casos = self._extraer_casos_piers(casos_col, combos_nombres)
+        if casos_col and albanileria:
+            fuerzas.cortantes_piso = self._cortantes_piso(casos_col, combos_nombres)
+        if casos_col and areas:   # cimentación: muros de la base por reacciones de sus nudos (con o sin pier)
+            nudos_muro = self._nudos_base_muros(areas, getattr(self, "mapa_nudos", {}))
+            if nudos_muro:
+                fuerzas.muros_reacciones = self._extraer_reacciones(nudos_muro, casos_col, combos_nombres)
+        if casos_col:             # cimentación: cada columna de la base por la reacción de su nudo
+            fuerzas.columnas_reacciones = self._extraer_reacciones(
+                self._nudos_base_columnas([b for b in barras if b.tipo == "columna"]), casos_col, combos_nombres)
+        if casos_col and areas:   # placas: δ del tope de cada pier con el sismo reducido (δu de E.060 21.9.7.4)
+            fuerzas.desplazamiento_tope_piers, fuerzas.factores_sismo = self._desplazamientos_tope_piers(
+                areas, getattr(self, "mapa_nudos", {}), casos_col, combos_nombres, cargas)
         if casos_col:
             self._firmar_sismo(fuerzas, [b for b in barras if b.tipo == "columna"], casos_col, combos_nombres, cargas)
         if fuerzas.piers:
@@ -1513,20 +1623,95 @@ class ExtractorEtabsCompleto:
                             out[b.id][clave][ext] = [round(a, 4) if abs(a) > abs(p) else p for a, p in zip(v, previo)]
         return out
 
+    @staticmethod
+    def _nudos_base_muros(areas: List[Any], nudos: Dict[str, Any]) -> Dict[str, Dict[str, List[float]]]:
+        """Muros que arrancan en la base del edificio: {etiqueta (pier o muro): {nudo: [x, y]}} de su borde inferior, con
+        las coordenadas del propio nudo (el polígono del muro está reordenado: no va en el orden de sus nudos)."""
+        muros = [a for a in areas if a.tipo == "muro" and not a.es_abertura and a.poligono]
+        if not muros:
+            return {}
+        z0 = min(p[2] for a in muros for p in a.poligono)
+        out: Dict[str, Dict[str, List[float]]] = {}
+        for a in muros:
+            for n in map(str, a.nudos):
+                q = nudos.get(n)
+                if q is not None and abs(q.z - z0) < 0.02:
+                    out.setdefault(a.pier or a.label, {})[n] = [round(float(q.x), 4), round(float(q.y), 4)]
+        return out
+
+    @staticmethod
+    def _nudos_base_columnas(columnas: List[Any]) -> Dict[str, Dict[str, List[float]]]:
+        """Columnas que no arrancan sobre otra: {barra: {nudo inferior: [x, y]}}. Si ese nudo no es un apoyo (columna
+        sobre viga), ETABS no le da reacción y la columna queda sin ella."""
+        ext = {b.id: ((b.nudo_i, b.pi), b.nudo_j) if b.pi[2] <= b.pj[2] else ((b.nudo_j, b.pj), b.nudo_i) for b in columnas}
+        topes = {tope for _, tope in ext.values()}
+        return {k: {str(n): [round(float(p[0]), 4), round(float(p[1]), 4)]} for k, ((n, p), _) in ext.items() if n not in topes}
+
+    def _reacciones_nudos(self, nudos: Any) -> Dict[str, List[float]]:
+        """``Results.JointReact`` del caso o modo seleccionado: {nudo: [F1, F2, F3, M1, M2, M3]} (paso «Max» o el primero)."""
+        out: Dict[str, List[float]] = {}
+        for n in nudos:
+            try:
+                # [0] NumberResults, [1] Obj, [2] Elm, [3] LoadCase, [4] StepType, [5] StepNum, [6..11] F1..M3, [12] ret
+                r = self.m.Results.JointReact(str(n), 0, 0, [], [], [], [], [], [], [], [], [], [], [])
+            except Exception:
+                continue
+            if not r or not r[0]:
+                continue
+            pasos = [str(t).lower() for t in r[4]]
+            k = next((i for i in range(int(r[0])) if pasos[i].startswith("max")), 0)
+            out[str(n)] = [float(r[j][k]) for j in (6, 7, 8, 9, 10, 11)]
+        return out
+
+    def _extraer_reacciones(self, nudos_elem: Dict[str, Dict[str, List[float]]], casos: Dict[str, str],
+                            combos_nombres: List[str]) -> Dict[str, Dict[str, Dict[str, List[float]]]]:
+        """Reacción de los nudos de la base de cada columna o muro, {elemento: {nudo: [x, y]}}, por caso de servicio:
+        varios nombres en CM o CV se suman; en sismo se envuelven por valor absoluto (el signo lo pone luego el modo
+        dominante). Un elemento sin reacción en ninguno de sus nudos no sale."""
+        todos = {n for ns in nudos_elem.values() for n in ns}
+        por_caso: Dict[str, Dict[str, List[float]]] = {}
+        for clave, expresion in casos.items():
+            for nombre in nombres_caso(expresion, combos_nombres):
+                try:
+                    self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
+                    if nombre in combos_nombres:
+                        self.m.Results.Setup.SetComboSelectedForOutput(nombre)
+                    else:
+                        self.m.Results.Setup.SetCaseSelectedForOutput(nombre)
+                except Exception as e:
+                    self.advertencias.append(f"No se pudo seleccionar '{nombre}' para las reacciones de la base: {e}")
+                    continue
+                for n, v in self._reacciones_nudos(todos).items():
+                    previo = por_caso.setdefault(clave, {}).get(n)
+                    if not previo:
+                        por_caso[clave][n] = [round(a, 4) for a in v]
+                    elif clave in ("CM", "CV"):
+                        por_caso[clave][n] = [round(a + p, 4) for a, p in zip(v, previo)]
+                    else:
+                        por_caso[clave][n] = [round(a, 4) if abs(a) > abs(p) else p for a, p in zip(v, previo)]
+        if todos and not por_caso:
+            self.advertencias.append("No se pudieron leer las reacciones de la base (JointReact).")
+        con_reaccion = {n for v in por_caso.values() for n, r in v.items() if any(r)}
+        return {et: {n: {"xy": xy, **{c: por_caso[c][n] for c in por_caso if n in por_caso[c]}} for n, xy in ns.items()}
+                for et, ns in nudos_elem.items() if con_reaccion & set(ns)}
+
     def _firmar_sismo(self, fuerzas: FuerzasModelo, columnas: List[BarraModelo], casos: Dict[str, str],
                       combos_nombres: List[str], cargas: CargasModelo) -> None:
         """SX y SY espectrales de columnas y piers con el signo de su modo dominante (signo_modal.py)."""
-        from .signo_modal import firmar, modos_dominantes
+        from .signo_modal import filas_modales, firmar, modos_dominantes
         espectrales = casos_espectrales(cargas)
         modal = next((c.nombre for c in cargas.casos if c.tipo_etabs == CASO_MODAL), None)
         claves = [k for k in ("SX", "SY") if any(n in espectrales for n in nombres_caso(casos.get(k), combos_nombres))]
-        if not claves or modal is None:
+        if not claves:
+            return
+        if modal is None:
+            self.advertencias.append("El sismo es espectral y el modelo no tiene caso modal: la cimentación queda sin el signo del sismo.")
             return
         try:
             self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
             self.m.Results.Setup.SetCaseSelectedForOutput(modal)
             r = self.m.Results.ModalParticipatingMassRatios(0, [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [])
-            filas = [(int(float(r[3][i])), float(r[5][i]), float(r[6][i])) for i in range(int(r[0]))]
+            filas = filas_modales(r, modal)
         except Exception as e:
             self.advertencias.append(f"Sin masa participativa del caso modal '{modal}': el sismo de la cimentación queda sin signo ({e}).")
             return
@@ -1534,6 +1719,7 @@ class ExtractorEtabsCompleto:
         for k in claves:
             m = modos.get(k)
             if not m:
+                self.advertencias.append(f"{k}: no se halló el modo dominante en '{modal}': la cimentación queda sin el signo del sismo.")
                 continue
             try:
                 self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
@@ -1555,6 +1741,14 @@ class ExtractorEtabsCompleto:
                     fila = next((j for j in range(int(ff[0])) if abs(stas[j] - est) < 1e-4), None)
                     if fila is not None and cc.get(ext):
                         cc[ext] = [round(v, 4) for v in firmar(cc[ext], [float(ff[j][fila]) for j in (8, 9, 10, 11, 12, 13)])]
+            # Nudos de la base (columnas y muros): su reacción en el modo m (el par del muro sale de los signos opuestos)
+            reacciones = [*fuerzas.muros_reacciones.values(), *fuerzas.columnas_reacciones.values()]
+            if reacciones:
+                rm = self._reacciones_nudos({n for ns in reacciones for n in ns})
+                for ns in reacciones:
+                    for n, dat in ns.items():
+                        if dat.get(k) and n in rm:
+                            dat[k] = [round(v, 4) for v in firmar(dat[k], rm[n])]
             # Piers: base de cada piso en el modo m
             try:
                 rp = self.m.Results.PierForce(0, [], [], [], [], [], [], [], [], [], [])
@@ -1572,6 +1766,108 @@ class ExtractorEtabsCompleto:
             self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
         except Exception:
             pass
+
+    @staticmethod
+    def _factor_sismo(nombres: List[str], cargas: CargasModelo) -> Optional[float]:
+        """Factor con que el sismo de diseño escala al sismo reducido: el de la combinación asignada (todos sus términos con
+        el mismo factor) o 1 si se asignó el caso. None si no se puede saber (varios nombres o factores distintos)."""
+        if len(nombres) != 1:
+            return None
+        combo = next((c for c in cargas.combinaciones if c.nombre == nombres[0]), None)
+        if combo is None:
+            return 1.0
+        fs = {round(abs(float(it.factor)), 6) for it in combo.items}
+        return fs.pop() if len(fs) == 1 and 0.0 not in fs else None
+
+    def _desplazamientos_tope_piers(self, areas: List[Any], mapa_nudos: Dict[str, Any], casos: Dict[str, Any],
+                                    combos_nombres: List[str], cargas: CargasModelo
+                                    ) -> Tuple[Dict[str, Dict[str, float]], Dict[str, float]]:
+        """Desplazamiento elástico del tope de cada pier (m) con el sismo reducido: el del sismo de diseño (SX en U1, SY en
+        U2, el mayor de los nudos del borde superior del pier) dividido entre el factor de escala de su combinación
+        (E.030: los desplazamientos se calculan con el sismo reducido, sin el escalamiento al cortante mínimo). El motor
+        de placas lo multiplica por 0.75R (regular) o 0.85R (irregular) para obtener δu."""
+        tope: Dict[str, Tuple[float, Set[str]]] = {}
+        for a in areas:
+            if a.tipo != "muro" or not a.pier or getattr(a, "es_abertura", False):
+                continue
+            nds = [mapa_nudos[str(n)] for n in a.nudos if str(n) in mapa_nudos]
+            if not nds:
+                continue
+            z = max(n.z for n in nds)
+            zt, ids = tope.get(a.pier, (-1e9, set()))
+            if z > zt + 0.05:
+                tope[a.pier] = (z, {n.id for n in nds if abs(n.z - z) < 0.05})
+            elif abs(z - zt) <= 0.05:
+                ids.update(n.id for n in nds if abs(n.z - z) < 0.05)
+        desp: Dict[str, Dict[str, float]] = {p: {"z": round(z, 3)} for p, (z, _) in tope.items()}
+        factores: Dict[str, float] = {}
+        for k, iu in (("SX", 6), ("SY", 7)):
+            nombres = nombres_caso(casos.get(k), combos_nombres)
+            if not nombres or not tope:
+                continue
+            f = self._factor_sismo(nombres, cargas)
+            if f is None:
+                self.advertencias.append(f"{k}: no se pudo saber el factor de escala de «{' + '.join(nombres)}»; el δu de las "
+                                         "placas se toma sin dividir (factor 1).")
+                f = 1.0
+            factores[k] = f
+            u: Dict[str, float] = {}
+            for nombre in nombres:
+                try:
+                    self.m.Results.Setup.DeselectAllCasesAndCombosForOutput()
+                    if nombre in combos_nombres:
+                        self.m.Results.Setup.SetComboSelectedForOutput(nombre)
+                    else:
+                        self.m.Results.Setup.SetCaseSelectedForOutput(nombre)
+                except Exception as e:
+                    self.advertencias.append(f"No se pudieron leer los desplazamientos con '{nombre}': {e}")
+                    continue
+                for nid in {n for _, ids in tope.values() for n in ids}:
+                    try:
+                        # [0] NumberResults, [1] Obj, [2] Elm, [3] LoadCase, [4] StepType, [5] StepNum, [6] U1, [7] U2, [8] U3
+                        r = self.m.Results.JointDispl(str(nid), 0, 0, [], [], [], [], [], [], [], [], [], [], [])
+                    except Exception:
+                        continue
+                    if r and r[0]:
+                        u[nid] = max(u.get(nid, 0.0), max(abs(float(v)) for v in r[iu]))
+            for p, (_, ids) in tope.items():
+                vals = [u[n] for n in ids if n in u]
+                if vals:
+                    desp[p][k] = round(max(vals) / f, 6)
+        return {p: d for p, d in desp.items() if "SX" in d or "SY" in d}, factores
+
+    def _piers_albanileria(self, areas: List[Any]) -> bool:
+        """Hay muros de albañilería con pier: su diseño (E.070) necesita la fuerza de cada pier por caso."""
+        return any(a.tipo == "muro" and a.pier and self.material_seccion_area.get(a.seccion) == "albanileria" for a in areas)
+
+    def _cortantes_piso(self, casos: Dict[str, str], combos_nombres: List[str]) -> Dict[str, Dict[str, float]]:
+        """Cortante de entrepiso del sismo de cada dirección (tabla «Story Forces», base del piso): {nivel: {"X": V, "Y": V}}.
+
+        Es el VE de la E.070 26.4. Si la tabla no se puede leer queda vacío y el diseño lo estima con sus muros y columnas.
+        """
+        out: Dict[str, Dict[str, float]] = {}
+        for clave, campo in (("SX", "VX"), ("SY", "VY")):
+            nombres = nombres_caso(casos[clave], combos_nombres) if casos.get(clave) else []
+            if not nombres:
+                continue
+            try:
+                self.m.DatabaseTables.SetLoadCasesSelectedForDisplay([n for n in nombres if n not in combos_nombres])
+                self.m.DatabaseTables.SetLoadCombinationsSelectedForDisplay([n for n in nombres if n in combos_nombres])
+                filas = self._tabla("Story Forces") or []
+            except Exception as e:
+                self.advertencias.append(f"No se pudo leer el cortante de entrepiso con '{', '.join(nombres)}': {e}")
+                continue
+            for f in filas:
+                dato = {str(k).lower(): v for k, v in f.items()}
+                if not str(dato.get("location", "")).lower().startswith("b") or str(dato.get("outputcase")) not in nombres:
+                    continue
+                try:
+                    v = abs(float(dato.get(campo.lower()) or 0.0))
+                except (TypeError, ValueError):
+                    continue
+                piso = out.setdefault(str(dato.get("story")), {})
+                piso[clave[1]] = round(max(piso.get(clave[1], 0.0), v), 4)
+        return out
 
     def _extraer_casos_piers(self, casos: Dict[str, str], combos_nombres: List[str]) -> Dict[str, Dict[str, List[float]]]:
         """Fuerza [P, V2, V3, T, M2, M3] de cada pier en la base (Bottom) de cada piso, por caso de servicio.

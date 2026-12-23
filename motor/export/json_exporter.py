@@ -20,14 +20,30 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..core.constantes import DX_GANCHO_CONCENTRICO, HOLGURA_PATAS, PHI_CORTE, SEPARACION_CAPAS, TABLA_ACEROS
+from ..core.constantes import (DX_GANCHO_CONCENTRICO, HOLGURA_ANCLAJE_CORTO, HOLGURA_PATAS, PASO_GANCHOS, PHI_CORTE, REC_ANCLAJE_APOYO,
+                               SEPARACION_CAPAS, TABLA_ACEROS)
 from ..core.cortes_teoricos import CalculadorCortesTeoricos
 from ..core.flexion import DisenoFlexion
-from ..core.tramo_continuo import TramoContinuo
+from ..core.tramo_continuo import TramoContinuo, curvas_tramo
 from ..core.viga_continua import VigaContinua
 
 VERSION_PAYLOAD = "1.0.0"
-SEPARACION_NIVEL_DIBUJO = 0.035   # m, desfase visual entre paquetes superpuestos en elevación
+
+
+def limpiar(x: Any) -> Any:
+    """JSON válido para el navegador: D/C infinito (volteo, sección insuficiente) → 99; NaN → None."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else (None if math.isnan(x) else math.copysign(99.0, x))
+    if isinstance(x, dict):
+        return {k: limpiar(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        if x and type(x[0]) is float and all(type(v) is float for v in x):      # listas largas de campos y curvas
+            return list(x) if math.isfinite(sum(map(abs, x))) else [limpiar(v) for v in x]
+        return [limpiar(v) for v in x]
+    if isinstance(x, (np.floating, np.integer)):
+        return limpiar(float(x))
+    return x
+SEPARACION_NIVEL_DIBUJO = 0.045   # m, paso visual entre niveles de bastones en elevación (máximo; baja en vigas chatas)
 CLAVES_PAYLOAD = (
     "version", "viga", "geometria_global", "apoyos_render", "tramos_render", "cotas", "curvas_analiticas",
     "barras_despiece", "estribos_render", "secciones_transversales", "resumen_diseno",
@@ -38,6 +54,32 @@ TIPOS_BARRA_SUPERIOR = ("CORRIDA_SUPERIOR", "BASTON_PASANTE_SUPERIOR", "BASTON_E
 
 def _r(x: float, n: int = 4) -> float:
     return round(float(x), n)
+
+
+TOL_FONDO = 0.07       # m: ganchos en la cara opuesta (hasta tres anidados) llegan al fondo, no se acotan
+TOL_ANIDADOS = 0.03    # m: ganchos anidados a dx_gancho dentro de un apoyo, una sola cota
+
+
+def _anclajes_distintos(puntos: List[Tuple[float, Dict[str, Any]]]) -> List[Tuple[float, Dict[str, Any]]]:
+    """Anclajes dentro de un apoyo (distancias negativas), del más corto al más profundo: los ganchos anidados a dx_gancho
+    son un solo anclaje, con la medida de diseño (la que es múltiplo de 5 cm: la barra que no se movió). Como
+    ``anclajesDistintos`` de engine/bastones.ts."""
+    orden = sorted(puntos, key=lambda q: -q[0])
+    grupos: List[List[Tuple[float, Dict[str, Any]]]] = []
+    for n, q in enumerate(orden):
+        if n and orden[n - 1][0] - q[0] <= TOL_ANIDADOS:
+            grupos[-1].append(q)
+        else:
+            grupos.append([q])
+    desvio = lambda d: abs(d / 0.05 - round(d / 0.05))  # noqa: E731
+    salida = []
+    for g in grupos:
+        m = g[0]
+        for q in g[1:]:
+            if desvio(q[0]) < desvio(m[0]) - 1.0e-6:
+                m = q
+        salida.append(m)
+    return salida
 
 
 class ExportadorJSONVigaContinua:
@@ -54,7 +96,10 @@ class ExportadorJSONVigaContinua:
         self.H = viga.altura_maxima / 100.0
         self.barras: List[Dict[str, Any]] = [dict(b) for b in resultado["barras"]]
         self._niveles = self._niveles_dibujo()
+        self._paso = self._pasos_dibujo()
         self._puntas: Dict[Tuple[str, str], float] = {}
+        # Punta dibujada (y) de cada gancho dentro de un apoyo interior o corto: (id_barra, extremo) → y
+        self._puntas_apoyo: Dict[Tuple[str, str], float] = {}
         self._anidar_ganchos()
 
     # Utilidades geométricas
@@ -111,17 +156,39 @@ class ExportadorJSONVigaContinua:
                 niveles[b["id_barra"]] = nivel
         return niveles
 
+    def y_corrida(self, t: TramoContinuo, cara: str) -> float:
+        """Cota y (m) del eje de la corrida de una cara en un tramo: de ahí salen, a paso uniforme, los bastones."""
+        rec = self.recubrimiento_capa(t, self.res["corridas"][cara]["db"], 1)
+        return self.H - rec if cara == "sup" else self.y_fondo(t) + rec
+
+    def _pasos_dibujo(self) -> Dict[str, float]:
+        """Paso visual (m) entre niveles de bastones de cada cara: uniforme en toda la viga, el máximo que deja a todos
+        los niveles en su mitad de la sección del tramo más bajo (con aire al eje), sin pasar de SEPARACION_NIVEL_DIBUJO."""
+        pasos: Dict[str, float] = {}
+        for cara in ("sup", "inf"):
+            n = max([self._niveles[b["id_barra"]] for b in self.barras if b["cara"] == cara] + [1])
+            libre = min(t.h / 200.0 - self.recubrimiento_capa(t, self.res["corridas"][cara]["db"], 1) - 0.015
+                        for t in self.viga.tramos)
+            # En secciones bajas (vigas chatas) el bastón va pegado a su corrida: a lo más 12 % del peralte por nivel
+            # (en vigas de 40 cm o más manda SEPARACION_NIVEL_DIBUJO, como siempre)
+            h_min = min(t.h for t in self.viga.tramos) / 100.0
+            pasos[cara] = round(max(0.012, min(SEPARACION_NIVEL_DIBUJO, libre / max(1, n), 0.12 * h_min)), 4)
+        return pasos
+
     def _anidar_ganchos(self) -> None:
         """
-        Ganchos concéntricos en los apoyos extremos: la corrida va por fuera y cada bastón hacia el interior
-        (dx_gancho), con la misma longitud de pata y las puntas alineadas. Una sola fuente para plano, 3D e IFC.
+        Ganchos concéntricos en los apoyos extremos: la corrida va por fuera y cada bastón hacia el interior, a la
+        separación que fijó el motor (visible si ninguno pierde su ldh), con la misma longitud de pata y las puntas
+        alineadas. Una sola fuente para plano, 3D e IFC.
         """
         for extremo, clave, sentido in (("inicio", "gancho_inicio", 1.0), ("fin", "gancho_fin", -1.0)):
+            paso = float(self.res.get("paso_ganchos", {}).get(extremo, DX_GANCHO_CONCENTRICO))
             desfase = 0
             for cara in ("sup", "inf"):
                 signo = -1.0 if cara == "sup" else 1.0
                 # Del nivel de dibujo más externo al más interno, para que las barras no se crucen en el apoyo
-                grupo = sorted((b for b in self.barras if b["cara"] == cara and b[clave] > 0.0),
+                grupo = sorted((b for b in self.barras if b["cara"] == cara and b[clave] > 0.0
+                                and b.get("anclaje_" + extremo, "gancho_90") == "gancho_90"),
                                key=lambda b: self._niveles[b["id_barra"]])
                 if not grupo:
                     continue
@@ -130,25 +197,146 @@ class ExportadorJSONVigaContinua:
                 self._puntas[(cara, extremo)] = punta
                 # Si la pata inferior alcanza a la superior, va hacia el interior de todas ellas para no chocar
                 if cara == "inf" and ("sup", extremo) in self._puntas and punta >= self._puntas[("sup", extremo)] - HOLGURA_PATAS:
-                    desfase = sum(1 for b in self.barras if b["cara"] == "sup" and b[clave] > 0.0)
+                    desfase = sum(1 for b in self.barras if b["cara"] == "sup" and b[clave] > 0.0
+                                  and b.get("anclaje_" + extremo, "gancho_90") == "gancho_90")
                 for k, b in enumerate(grupo, start=desfase):
-                    b["x_" + extremo] = _r(b["x_" + extremo] + sentido * k * DX_GANCHO_CONCENTRICO)
+                    b["x_" + extremo] = _r(b["x_" + extremo] + sentido * k * paso)
                     b[clave] = pata
                     b["longitud_total"] = CalculadorCortesTeoricos.redondear_multiplo_05(
                         b["x_fin"] - b["x_inicio"] + b["gancho_inicio"] + b["gancho_fin"])
                     b["rotulo_texto"] = f"{b['cantidad']}Ø{b['diametro']} L={b['longitud_total']:.2f}m"
+        self._anidar_ganchos_apoyos()
+
+    def _anidar_ganchos_apoyos(self) -> None:
+        """
+        Ganchos de bastones anclados dentro de un apoyo (anclaje corto en un apoyo extremo ancho, bastón de un solo lado
+        en una columna interior, apoyo ancho que ancla su acero), por apoyo y por lado, en un orden que se lee y sin que se
+        crucen: en cada cara la barra exterior más adentro, y los superiores por fuera de los inferiores. Cada cara a la
+        separación visible (PASO_GANCHOS) o, si no cabe, a dx_gancho: hacia el fondo, sin llegar a lo que ancla el otro lado
+        ni a los ganchos del fondo de un apoyo extremo, o hacia el tramo, sin bajar del ldh de cada gancho (``min_inicio`` /
+        ``min_fin`` del motor). Si nada de eso cabe, por profundidad como antes.
+        """
+        anclado = ("anclado_ld", "anclado_gancho")
+        for a in self.viga.apoyos:
+            ancho = a.dimension_paralela - REC_ANCLAJE_APOYO
+            for extremo, cara0, entra in (("fin", a.x_inicio, 1.0), ("inicio", a.x_fin, -1.0)):
+                otro = "inicio" if extremo == "fin" else "fin"
+                dentro = lambda b, ext, modos: (b.get("anclaje_" + ext) in modos  # noqa: E731
+                                                and a.x_inicio - 1.0e-6 <= b["x_" + ext] <= a.x_fin + 1.0e-6)
+                grupo = [b for b in self.barras if dentro(b, extremo, ("anclado_gancho",)) and b["gancho_" + extremo] > 0.0]
+                if not grupo:
+                    continue
+                # El tramo del que llegan
+                t = self.tramo_en(cara0 - entra * 0.01)
+                if len(grupo) < 2:
+                    self._puntas_ganchos_apoyo(grupo, extremo, t)
+                    continue
+                prof = {id(b): entra * (b["x_" + extremo] - cara0) for b in grupo}
+                minimo = {id(b): min(prof[id(b)], float(b.get("min_" + extremo) or prof[id(b)])) for b in grupo}
+                # Tope de cada cara: lo que ancla el otro lado en esa cara y los ganchos del otro lado en la otra (sus patas
+                # cruzan la altura), y en un apoyo extremo el gancho del fondo más adentro, con PASO_GANCHOS de aire
+                lejano = lambda b, ext: abs(b["x_" + ext] - (a.x_fin if ext == "inicio" else a.x_inicio))  # noqa: E731
+                fondo = [lejano(b, e) for b in self.barras for e in ("inicio", "fin") if dentro(b, e, ("gancho_90",))]
+                tope = {}
+                for cara in ("sup", "inf"):
+                    ocupa = [lejano(b, otro) for b in self.barras if dentro(b, otro, anclado)
+                             and (b["cara"] == cara or b.get("anclaje_" + otro) == "anclado_gancho")]
+                    ocupa += [ancho - d for d in fondo]
+                    tope[cara] = max([prof[id(b)] for b in grupo if b["cara"] == cara] + [ancho - max([0.0] + [d + PASO_GANCHOS for d in ocupa])])
+
+                def cadena(orden: List[Dict[str, Any]], paso: float, piso: float = 0.0, techo: float = math.inf) -> Optional[List[float]]:
+                    """Profundidades de una cara, del gancho exterior al interior, a `paso` uno de otro, por encima de
+                    `piso` y por debajo de `techo`: hacia el fondo sin pasar su tope o, si no, hacia el tramo sin bajar del
+                    ldh; None si no cabe."""
+                    if not orden:
+                        return []
+                    tp = min(tope[orden[0]["cara"]], techo)
+                    pr: List[float] = []
+                    for b in reversed(orden):
+                        pr.append(max(prof[id(b)], piso) if not pr else max(prof[id(b)], pr[-1] + paso))
+                    pr.reverse()
+                    if pr[0] <= tp + 1.0e-6:
+                        return pr
+                    pr = []
+                    for b in orden:
+                        pr.append(min(prof[id(b)], tp) if not pr else min(prof[id(b)], pr[-1] - paso))
+                    return pr if all(p >= max(minimo[id(b)], piso) - 1.0e-6 for b, p in zip(orden, pr)) else None
+
+                caras = {c: sorted((b for b in grupo if b["cara"] == c), key=lambda b: self._niveles[b["id_barra"]]) for c in ("sup", "inf")}
+                orden: List[Dict[str, Any]] = []
+                nuevas: Optional[List[float]] = None
+                for paso_i, paso_s in ((PASO_GANCHOS, PASO_GANCHOS), (DX_GANCHO_CONCENTRICO, PASO_GANCHOS),
+                                       (PASO_GANCHOS, DX_GANCHO_CONCENTRICO), (DX_GANCHO_CONCENTRICO, DX_GANCHO_CONCENTRICO)):
+                    # Los superiores por fuera de los inferiores: los inferiores en su sitio y los superiores más afuera, o
+                    # los superiores en el suyo y los inferiores más adentro
+                    inf = cadena(caras["inf"], paso_i)
+                    sup = None if inf is None else cadena(caras["sup"], paso_s, piso=(max(inf) + paso_s) if inf else 0.0)
+                    if sup is None:
+                        sup = cadena(caras["sup"], paso_s)
+                        inf = None if sup is None else cadena(caras["inf"], paso_i, techo=(min(sup) - paso_i) if sup else math.inf)
+                    if sup is not None and inf is not None:
+                        orden, nuevas = caras["sup"] + caras["inf"], sup + inf
+                        break
+                if nuevas is None:
+                    orden = sorted(grupo, key=lambda b: (-prof[id(b)], b["cara"] != "sup"))
+                    nuevas = []
+                    for b in orden:
+                        nuevas.append(prof[id(b)] if not nuevas else min(prof[id(b)], nuevas[-1] - DX_GANCHO_CONCENTRICO))
+                for b, pr_b in zip(orden, nuevas):
+                    if abs(pr_b - prof[id(b)]) < 1.0e-6:
+                        continue
+                    # Corrido por el anidado: su profundidad no es la de diseño y no se acota (la del gancho vecino sí)
+                    b["anidado_" + extremo] = True
+                    b["x_" + extremo] = _r(cara0 + entra * pr_b)
+                    b["longitud_total"] = CalculadorCortesTeoricos.redondear_multiplo_05(
+                        b["x_fin"] - b["x_inicio"] + b["gancho_inicio"] + b["gancho_fin"])
+                    b["rotulo_texto"] = f"{b['cantidad']}Ø{b['diametro']} L={b['longitud_total']:.2f}m"
+                self._puntas_ganchos_apoyo(grupo, extremo, t)
+
+    def _y_dibujo(self, barra: Dict[str, Any]) -> float:
+        """Cota y (m) con que se dibuja el tramo recto de una barra: cada paquete a paso uniforme desde la corrida."""
+        signo = -1.0 if barra["cara"] == "sup" else 1.0
+        nivel = self._niveles[barra["id_barra"]]
+        t = self.tramo_en(0.5 * (barra["x_inicio"] + barra["x_fin"]))
+        return (self.y_barra(barra) if nivel == 0 else self.y_corrida(t, barra["cara"])) + signo * self._paso[barra["cara"]] * nivel
+
+    def _puntas_ganchos_apoyo(self, grupo: List[Dict[str, Any]], extremo: str, t: TramoContinuo) -> None:
+        """Puntas de los ganchos de un lado de un apoyo: alineadas por cara, como en los extremos de la viga, dentro del
+        peralte (no pasan la corrida de la otra cara) y sin cruzar las barras de la otra cara que pasan sobre sus patas."""
+        for cara in ("sup", "inf"):
+            bs = [b for b in grupo if b["cara"] == cara]
+            if not bs:
+                continue
+            signo = -1.0 if cara == "sup" else 1.0
+            otra = "inf" if cara == "sup" else "sup"
+            exterior = min(bs, key=lambda b: self._niveles[b["id_barra"]])
+            punta = self._y_dibujo(exterior) + signo * max(b["gancho_" + extremo] for b in bs)
+            xs = [b["x_" + extremo] for b in bs]
+            # Barras de la otra cara dibujadas sobre (o bajo) las patas, y la corrida de la otra cara del tramo
+            cruzan = [self._y_dibujo(q) for q in self.barras if q["cara"] == otra
+                      and any(q["x_inicio"] - 1.0e-6 <= x <= q["x_fin"] + 1.0e-6 for x in xs)] + [self.y_corrida(t, otra)]
+            limite = (max(cruzan) + HOLGURA_PATAS) if cara == "sup" else (min(cruzan) - HOLGURA_PATAS)
+            punta = max(punta, limite) if cara == "sup" else min(punta, limite)
+            for b in bs:
+                self._puntas_apoyo[(b["id_barra"], extremo)] = punta
 
     def geometria_barra(self, barra: Dict[str, Any]) -> List[List[float]]:
         """Polilínea absoluta de dibujo [[x, y], ...] incluyendo los dobleces de ganchos a 90°."""
+        # En elevación cada paquete va a paso uniforme desde la corrida, por nivel (la capa real va en las secciones):
+        # ni pegados ni separados de más, igual en la app y en el plano
         signo = -1.0 if barra["cara"] == "sup" else 1.0
-        y = self.y_barra(barra) + signo * SEPARACION_NIVEL_DIBUJO * self._niveles[barra["id_barra"]]
+        y = self._y_dibujo(barra)
         x0, x1 = barra["x_inicio"], barra["x_fin"]
         puntos: List[List[float]] = []
+        # Gancho del extremo de la viga: punta común (anidados); gancho dentro de un apoyo: la de su grupo (dentro de la viga
+        # y sin cruzar las barras de la otra cara)
+        punta = lambda ext: (self._puntas.get((barra["cara"], ext)) if barra.get("anclaje_" + ext, "gancho_90") == "gancho_90"  # noqa: E731
+                             else self._puntas_apoyo.get((barra["id_barra"], ext))) or y + signo * barra["gancho_" + ext]
         if barra["gancho_inicio"] > 0.0:
-            puntos.append([_r(x0), _r(self._puntas[(barra["cara"], "inicio")])])
+            puntos.append([_r(x0), _r(punta("inicio"))])
         puntos.extend([[_r(x0), _r(y)], [_r(x1), _r(y)]])
         if barra["gancho_fin"] > 0.0:
-            puntos.append([_r(x1), _r(self._puntas[(barra["cara"], "fin")])])
+            puntos.append([_r(x1), _r(punta("fin"))])
         return puntos
 
     def apoyos_cruzados(self, barra: Dict[str, Any]) -> List[int]:
@@ -161,6 +349,8 @@ class ExportadorJSONVigaContinua:
         return {
             "largo_total": _r(v.longitud_total), "cantidad_tramos": v.n_tramos, "cantidad_apoyos": v.n_apoyos,
             "altura_maxima": _r(self.H), "y_cara_superior": _r(self.H), "y_fondo_min": _r(min(self.y_fondo(t) for t in v.tramos)),
+            # Paso visual entre niveles de bastones (m), por cara: la app lo usa para un bastón agregado a mano
+            "paso_nivel": {c: _r(self._paso[c]) for c in ("sup", "inf")},
             "ejes": [{"apoyo_idx": a.indice, "label": a.label, "x": _r(a.x_centro)} for a in v.apoyos],
             "unidades": {"longitud": "m", "seccion": "cm", "momento": "tonf-m", "cortante": "tonf", "area": "cm2"},
         }
@@ -172,8 +362,23 @@ class ExportadorJSONVigaContinua:
             "apoyo_idx": a.indice, "x_inicio": _r(a.x_inicio), "x_fin": _r(a.x_fin), "y_base": _r(y_base),
             "y_tope": _r(y_tope), "tipo": a.tipo, "label": a.label, "ancho": _r(a.dimension_paralela),
             "ancho_b_cm": a.ancho_b, "eje_x": _r(a.x_centro), "es_extremo": a.es_extremo,
+            # Apoyo interior ancho que ancla el acero de cada tramo (la corrida con Ld recto, los bastones con Ld o gancho)
+            "ancla_corrida": a.ancla_corrida, "ancla_bastones": a.ancla_bastones,
             "rect": [_r(a.x_inicio), _r(y_base), _r(a.x_fin), _r(y_tope)],
         } for a in self.viga.apoyos]
+
+    def vigas_de_apoyo(self) -> List[Dict[str, Any]]:
+        """Vigas de otra dirección donde se apoya esta (apoyos «viga») o que llegan a la punta de su voladizo: su corte
+        b × h achurado, igual que una viga que cruza (contorno como [x, profundidad bajo la cara superior])."""
+        salida: List[Dict[str, Any]] = []
+        for a in self.viga.apoyos:
+            # Viga de apoyo, o viga de borde en la punta de un voladizo
+            if a.tipo != "viga" and not (a.tipo == "libre" and a.dimension_paralela > 0.0):
+                continue
+            x0, x1, h = _r(a.x_inicio), _r(a.x_fin), _r(a.peralte_h / 100.0)
+            salida.append({"x_inicio": x0, "x_fin": x1, "contorno": [[x0, 0.0], [x1, 0.0], [x1, h], [x0, h]],
+                           "etiqueta": f"{a.label} ({a.ancho_b:.0f}×{a.peralte_h:.0f})"})
+        return salida
 
     def tramos_render(self) -> List[Dict[str, Any]]:
         salida: List[Dict[str, Any]] = []
@@ -182,7 +387,7 @@ class ExportadorJSONVigaContinua:
             salida.append({
                 "tramo_idx": t.indice, "nombre": t.nombre, "seccion": f"{t.b:.0f}x{t.h:.0f}",
                 "b_cm": t.b, "h_cm": t.h, "x_inicio": _r(t.x_inicio_global), "x_fin": _r(t.x_fin_global),
-                "y_fondo": _r(yb), "y_tope": _r(self.H),
+                "y_fondo": _r(yb), "y_tope": _r(self.H), "gravedad": bool(t.gravedad), "rec_cm": t.seccion.rec_libre,
                 "contorno": [[_r(t.x_inicio_global), _r(yb)], [_r(t.x_fin_global), _r(yb)],
                              [_r(t.x_fin_global), _r(self.H)], [_r(t.x_inicio_global), _r(self.H)]],
                 "cota_luz_libre": {"x1": _r(t.x_inicio_global), "x2": _r(t.x_fin_global), "valor": _r(t.L_n, 3),
@@ -205,22 +410,48 @@ class ExportadorJSONVigaContinua:
         return {"caras": cadena, "ejes": ejes, "bastones": self.cadenas_bastones(),
                 "total": [{"x1": 0.0, "x2": _r(L), "valor": _r(L, 3), "texto": f"{L:.2f}"}]}
 
+    def _anclaje_dentro(self, b: Dict[str, Any], fin: bool) -> Optional[Tuple[int, float]]:
+        """(apoyo, profundidad en m desde la cara por donde entra) del extremo de una barra anclada dentro de un apoyo;
+        None si no se ancla allí, si llega al fondo (gancho en la cara opuesta: es el ancho del apoyo, no se acota) o si el
+        anidado de ganchos lo corrió (se acota el gancho vecino, con la medida de diseño). Como ``anclajeDentro`` de
+        engine/bastones.ts."""
+        ext = "fin" if fin else "inicio"
+        if b.get("anclaje_" + ext) not in ("anclado_ld", "anclado_gancho") or b.get("anidado_" + ext):
+            return None
+        x = b["x_" + ext]
+        a = next((q for q in self.viga.apoyos if q.x_inicio - 1.0e-6 <= x <= q.x_fin + 1.0e-6), None)
+        if a is None:
+            return None
+        prof = x - a.x_inicio if fin else a.x_fin - x
+        return (a.indice, prof) if 0.005 < prof < a.dimension_paralela - REC_ANCLAJE_APOYO - TOL_FONDO else None
+
     def cadenas_bastones(self) -> List[Dict[str, Any]]:
         """
         Por cara y por cara de apoyo, una sola cadena que sale del apoyo y mide cada corte como incremento, con su fila
-        para que las cadenas no se pisen. Debe coincidir con ``cadenasBastones`` de engine/bastones.ts.
+        para que las cadenas no se pisen. Hacia dentro del apoyo, desde la cara, el anclaje de cada barra que se queda en él
+        (bastón o corrida: Ld recto o con gancho). Debe coincidir con ``cadenasBastones`` de engine/bastones.ts.
         """
         salida: List[Dict[str, Any]] = []
         for cara in ("sup", "inf"):
             cortes: Dict[Tuple[int, int], List[Tuple[float, Dict[str, Any]]]] = {}
             for b in self.barras:
-                if b["cara"] != cara or b["tipo"].startswith("CORRIDA"):
+                if b["cara"] != cara:
                     continue
-                if b["apoyo_idx"] is not None:
+                # Anclaje dentro del apoyo: distancia negativa (hacia dentro desde la cara por donde entra la barra)
+                for fin in (False, True):
+                    q = self._anclaje_dentro(b, fin)
+                    if q is not None:
+                        cortes.setdefault((q[0], -1 if fin else 1), []).append((-q[1], b))
+                if b["tipo"].startswith("CORRIDA"):
+                    continue
+                izq, der = b.get("apoyo_izq_idx"), b.get("apoyo_der_idx")
+                if b["apoyo_idx"] is not None or izq is not None or der is not None:
+                    # Cada extremo desde la cara del apoyo de su lado: el del bastón o, en una barra unida o editada que
+                    # pasa otros apoyos, el último que cruza hacia ese lado
                     if b["L_izq"]:
-                        cortes.setdefault((b["apoyo_idx"], -1), []).append((b["L_izq"], b))
+                        cortes.setdefault((b["apoyo_idx"] if izq is None else izq, -1), []).append((b["L_izq"], b))
                     if b["L_der"]:
-                        cortes.setdefault((b["apoyo_idx"], 1), []).append((b["L_der"], b))
+                        cortes.setdefault((b["apoyo_idx"] if der is None else der, 1), []).append((b["L_der"], b))
                     continue
                 xm = 0.5 * (b["x_inicio"] + b["x_fin"])
                 t = next((q for q in self.viga.tramos if q.x_inicio_global <= xm <= q.x_fin_global), None)
@@ -235,27 +466,41 @@ class ExportadorJSONVigaContinua:
                     clave = (t.indice + 1, -1)
                     puntos = ([d1] if d1 > 0.005 else []) + [t.x_fin_global - b["x_inicio"]]
                 cortes.setdefault(clave, []).extend((d, b) for d in puntos)
-            cadenas = []
-            for (i, lado), lista in cortes.items():
+            # Cadena principal: los cortes hacia el tramo, como incrementos desde la cara, y el anclaje más corto dentro del
+            # apoyo; cada anclaje más profundo, medido desde la cara, en su propia fila por fuera (como los planos de detalle)
+            cadenas: List[Tuple[int, float, float, float, int, Tuple[int, int], List[Tuple[float, Dict[str, Any]]]]] = []
+            for clave, lista in cortes.items():
+                i, lado = clave
                 ap = self.viga.apoyos[i]
                 cara0 = ap.x_fin if lado > 0 else ap.x_inicio
-                orden = sorted(lista, key=lambda q: q[0])
-                unicos = [q for n, q in enumerate(orden) if n == 0 or q[0] - orden[n - 1][0] > 0.005]
-                extremo = cara0 + lado * unicos[-1][0]
-                cadenas.append((min(cara0, extremo), max(cara0, extremo), cara0, lado, unicos))
-            filas: List[float] = []
-            for ini, fin, cara0, lado, unicos in sorted(cadenas, key=lambda q: q[0]):
-                fila = next((n for n, f in enumerate(filas) if f <= ini - 0.05), len(filas))
-                if fila == len(filas):
-                    filas.append(fin)
-                else:
-                    filas[fila] = fin
+                fuera = sorted((q for q in lista if q[0] > 0.0), key=lambda q: q[0])
+                fuera = [q for n, q in enumerate(fuera) if n == 0 or q[0] - fuera[n - 1][0] > 0.005]
+                dentro = _anclajes_distintos([q for q in lista if q[0] < 0.0])
+                for minimo, ds in [(0, dentro[:1] + fuera)] + [(n + 1, [q]) for n, q in enumerate(dentro[1:])]:
+                    xs = [cara0] + [cara0 + lado * d for d, _ in ds]
+                    cadenas.append((minimo, min(xs), max(xs), cara0, lado, clave, ds))
+            filas: List[List[Tuple[float, float]]] = []
+            fila_de: Dict[Tuple[int, int], int] = {}
+            for minimo, ini, fin, cara0, lado, clave, ds in sorted(cadenas, key=lambda q: (q[0], q[1])):
+                # Primera fila libre (5 cm entre cadenas); un anclaje profundo va por fuera de la cadena de su apoyo
+                fila = fila_de.get(clave, 0) + minimo if minimo else 0
+                while any(ini < x1 + 0.05 - 1.0e-6 and x0 < fin + 0.05 - 1.0e-6 for x0, x1 in (filas[fila] if fila < len(filas) else [])):
+                    fila += 1
+                while len(filas) <= fila:
+                    filas.append([])
+                filas[fila].append((ini, fin))
+                if not minimo:
+                    fila_de[clave] = fila
                 previo = 0.0
-                for d, b in unicos:
-                    xa, xb, valor = cara0 + lado * previo, cara0 + lado * d, round(d - previo, 2)
+                for d, b in ds:
+                    # Dentro del apoyo desde la cara; hacia el tramo, desde el corte anterior
+                    desde = 0.0 if d < 0.0 else previo
+                    # Al centímetro, medio hacia arriba como Math.round de la app (round() de Python redondea al par)
+                    xa, xb, valor = cara0 + lado * desde, cara0 + lado * d, math.floor(abs(d - desde) * 100.0 + 0.5) / 100.0
                     salida.append({"x1": _r(min(xa, xb)), "x2": _r(max(xa, xb)), "valor": valor, "texto": f"{valor:.2f}",
                                    "cara": cara, "id_barra": b["id_barra"], "fila": fila, "x_ref": _r(xb), "y_ref": _r(self.y_barra(b))})
-                    previo = d
+                    if d > 0.0:
+                        previo = d
         return salida
 
     def _as_en_x(self, x: float, cara: str) -> Tuple[float, int, float]:
@@ -274,9 +519,9 @@ class ExportadorJSONVigaContinua:
         salida: List[Dict[str, Any]] = []
         for t in self.viga.tramos:
             est = self.res["tramos"][t.indice]["estribos"]
-            curvas = t.curvas_diseno(cfg.sistema_estructural, cfg.factor_sismo, n_puntos=self.n_puntos)
+            curvas = t.curvas_diseno(*curvas_tramo(cfg, t), n_puntos=self.n_puntos)
             x_loc = curvas["x"]
-            flex = DisenoFlexion(t.materiales, t.seccion, sistema_estructural=cfg.sistema_flexion,
+            flex = DisenoFlexion(t.materiales, t.seccion, sistema_estructural="no_sismica" if t.gravedad else cfg.sistema_flexion,
                                  considerar_compresion=cfg.considerar_as_compresion)
             db_est = self._db_estribo(t)
             Av = est["n_ramas"] * TABLA_ACEROS[est["nom_est"]]["area"]
@@ -292,14 +537,19 @@ class ExportadorJSONVigaContinua:
                                                      cap_i, cfg.d_practico_1capa, cfg.d_practico_2capas)
                 phi_sup.append(-flex.calcular_phiMn_exacto(As_s, d_s, As_i, t.h - d_i))
                 phi_inf.append(flex.calcular_phiMn_exacto(As_i, d_i, As_s, t.h - d_s))
+                # Toda la zona de estribos cerrados: Lo y hasta el último estribo a So (sin saltos en ϕVn al pasar 2h)
+                fin_conf = max(est["Lo"], 0.05 + est["n_conf"] * est["So"]) if est["Lo"] > 0.0 or est["n_conf"] > 0 else 0.0
                 if est["viga_chata"] or xs_est.size < 2:
                     Vs = 0.0
                 else:
-                    k = int(np.clip(np.searchsorted(xs_est, xl), 1, xs_est.size - 1))
-                    s_cm = max(1.0, (xs_est[k] - xs_est[k - 1]) * 100.0)
+                    # Con la separación de la zona (So, transición o resto), como la app (capacidad.separacionEstribo):
+                    # el hueco que queda al centro no es una resistencia que se diseñó
+                    d_cara = min(xl, t.L_n - xl)
+                    fin_trans = (0.05 + est["n_conf"] * est["So"] if est["n_conf"] > 0 else 0.05) + est.get("n_trans", 0) * est.get("S_trans", 0.0)
+                    s_m = (est["So"] if est["n_conf"] > 0 and d_cara <= fin_conf + 1.0e-4
+                           else est["S_trans"] if est.get("n_trans") and d_cara <= fin_trans + 1.0e-4 else est["Snc"])
+                    s_cm = max(1.0, s_m * 100.0)
                     Vs = min(est["Vs_max"], Av * t.materiales.fy * est["d_corte"] / s_cm / 1000.0)
-                # Toda la zona de estribos cerrados: Lo y hasta el último estribo a So (sin saltos en ϕVn al pasar 2h)
-                fin_conf = max(est["Lo"], 0.05 + est["n_conf"] * est["So"]) if est["Lo"] > 0.0 else 0.0
                 en_conf = est["Lo"] > 0.0 and (xl <= fin_conf or xl >= t.L_n - fin_conf)
                 phi_vn.append(PHI_CORTE * ((est.get("Vc_conf", est["Vc"]) if en_conf else est["Vc"]) + Vs))
             Vmax = t.interpolar(x_loc, "Vmax")
@@ -336,8 +586,10 @@ class ExportadorJSONVigaContinua:
                 "rotulo_cad": b["rotulo_texto"].replace("Ø", "%%C"),
                 "cruce_apoyo_idx": b["apoyo_idx"] if b["apoyo_idx"] in cruzados else (cruzados[0] if len(cruzados) == 1 else None),
                 "apoyos_cruzados": cruzados, "apoyo_idx": b["apoyo_idx"], "tramo_idx": b["tramo_idx"],
-                "L_izq": b["L_izq"], "L_der": b["L_der"], "gancho_inicio": b["gancho_inicio"],
+                "L_izq": b["L_izq"], "L_der": b["L_der"], "apoyo_izq_idx": b.get("apoyo_izq_idx"), "apoyo_der_idx": b.get("apoyo_der_idx"),
+                "gancho_inicio": b["gancho_inicio"],
                 "gancho_fin": b["gancho_fin"], "anclaje_inicio": b["anclaje_inicio"], "anclaje_fin": b["anclaje_fin"],
+                "anidado_inicio": bool(b.get("anidado_inicio")), "anidado_fin": bool(b.get("anidado_fin")),
                 "area": b["area"], "notas": b["notas"],
                 # Barra que el usuario fijó (lápiz mágico): el resto del armado se diseñó alrededor de ella
                 "fija": bool(b.get("fija", False)),
@@ -480,6 +732,9 @@ class ExportadorJSONVigaContinua:
             "secciones_transversales": self.secciones_transversales(),
             "resumen_diseno": self.resumen_diseno(),
         }
+        cortes = self.vigas_de_apoyo()
+        if cortes:
+            payload["vigas_cruzadas"] = cortes
         if incluir_detallado:
             payload["detallado"] = self.res
         return payload

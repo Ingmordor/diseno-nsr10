@@ -1,125 +1,37 @@
-import { Box, Camera, Filter, Layers, Square, Tag } from "lucide-react";
+import { Camera, Filter } from "lucide-react";
+import { IcoAislar, IcoCajaSeccion, IcoNivelMarca, IcoPlanoTrabajo, IcoRealista } from "../ui/Iconos";
 import { CajaSeccion } from "../../lib/cajaSeccion";
 import { ViewCube, type MandoCamara } from "./ViewCube";
+import { diametrosALaVista, LeyendaDiametros } from "./LeyendaDiametros";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { COLOR_DIAMETRO_3D, diametro3D } from "../../lib/coloresSeccion";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { refuerzoCimentacion, refuerzoEdificio, refuerzoPlaca, type Refuerzo3D } from "../../lib/armado3d";
+import { aplicarRealista, crearVisor, DIRECCION_ETABS, encuadrar, fijarLuz, grupoArmado, leerOrtografica, liberar, OPACIDAD_TRANSPARENTE, paletaEfectiva, sueloGrillado, verInterior,
+  type Camara3D, type Paleta } from "../../lib/escena3d";
+import { refuerzoAlbanileria, refuerzoCimentacion, refuerzoEdificio, refuerzoPlaca } from "../../lib/armado3d";
+import { albanileria3D, type Albanileria3D } from "../../lib/albanileria3d";
+import { texturaLadrillo, uvMundo } from "../../lib/texturas3d";
+import { idsConfinamiento, resultadoVigente as albanileriaVigente, useAlbanileriaStore } from "../../store/useAlbanileriaStore";
+import { disenarColumnas } from "../layout/MenuYToolbar";
+import { losasFisicas, refuerzoLosas, type DatosLosas3D } from "../../lib/losas3d";
+import { resultadoVigente as losasVigentes, useLosaStore } from "../../store/useLosaStore";
 import { useMuroStore } from "../../store/useMuroStore";
-import { colorBorde, colores3D, estilo3DEtabs, hexANumero, type NumeroPaleta, type TablaColores } from "../../lib/colores";
-import { columnaFisica, deNivel, extensionPlanta, fichaColumna, fmt2, lineasFuerzas, nudosViga, perfilColumna, placaEnModo, puntoViga, tramosEnPlanta } from "../../lib/geometria";
+import { muroComoAlbanileria } from "../../lib/sistemaProyecto";
+import { columnaFisica, deNivel, extensionPlanta, fichaColumna, fmt2, lineasFuerzas, nudosViga, perfilColumna, placaEnModo, puntoViga, tramosEnPlanta, seccionTxt } from "../../lib/geometria";
 import { modeloFisico } from "../../lib/modeloFisico";
 import { clavesPier } from "../../lib/pierMuro";
-import { baseEdificio, columnasBase, piezasVigaCimentacion, poligonoCaja } from "../../lib/cimentacion";
+import { CONFIG_CIMENTACION_DEFECTO, type ConfiguracionCimentacion } from "../../types/cimentacionDTO";
+import { backend, type CargasBase } from "../../api/backend";
+import { apoyosBase, baseEdificio, columnasBase, cotasCim3D, piezasVigaCimentacion, placasBase, poligonoCaja, type ApoyoBase } from "../../lib/cimentacion";
 import { NOMBRE_TIPO_ZAPATA, resultadoVigente, useCimentacionStore, type ModeloCimentacion } from "../../store/useCimentacionStore";
 import { estadoEfectivo, useColumnStore } from "../../store/useColumnStore";
 import { catalogoFiltro, filtrarEdificio, SIN_OCULTOS, type Aislar, type OcultosVista } from "../../lib/filtroVista3D";
-import { filtroDe, useBeamStore, vigaNoVerifica, type ColorArea, type FiltroElementos } from "../../store/useBeamStore";
+import { filtroDe, useBeamStore, vigaNoVerifica, type FiltroElementos } from "../../store/useBeamStore";
 import { useVistaPanel } from "../../store/vistaPanel";
 import type { Columna, Edificio, ModoDiseno, OffsetApoyo, Placa, VigaEdificio } from "../../types/beamDTO";
 import { BotonHerramienta, Separador } from "../ui/MenuDesplegable";
+import { AvisoArmado } from "../ui/AvisoArmado";
 
-interface Paleta {
-  fondo: number; columna: number; placaAlb: number; placaAlbBorde: number; placaConc: number; placaConcBorde: number;
-  losa: number; viga: number; vigaSec: number; borde: number; corte: number; corteBorde: number;
-  mpos: number; mneg: number; vpos: number; vneg: number; texto: string; eje: number;
-  hover: number; activa: number; activaBorde: number;
-  /** Estilo ETABS: losas opacas con bordes blancos en el modelo de barras y bordes oscuros en el extruido. */
-  etabs: boolean; bordeLosa: number;
-}
-
-// Cámara como «Set 3D View» de ETABS: plano 225°, elevación 35° y apertura 60° (perspectiva)
-const APERTURA_ETABS = 60;
-const PLANO_ETABS = (225 * Math.PI) / 180, ELEVACION_ETABS = (35 * Math.PI) / 180;
-const DIRECCION_ETABS = new THREE.Vector3(
-  Math.cos(ELEVACION_ETABS) * Math.cos(PLANO_ETABS), Math.cos(ELEVACION_ETABS) * Math.sin(PLANO_ETABS), Math.sin(ELEVACION_ETABS));
-
-type Camara3D = THREE.PerspectiveCamera | THREE.OrthographicCamera;
-/** Proyección elegida en la cinta del 3D; por defecto la perspectiva de ETABS. */
-const leerOrtografica = (): boolean => { try { return localStorage.getItem("sb-camara-orto") === "1"; } catch { return false; } };
-const ALCANCE_ORTO = 3000;   // m: profundidad de la cámara ortográfica a cada lado del objetivo
-
-/** Alto visible (m) en el objetivo, para pasar de una proyección a la otra sin cambiar el tamaño del modelo. */
-function altoVisible(cam: Camara3D, dist: number): number {
-  return cam instanceof THREE.PerspectiveCamera
-    ? 2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)
-    : (cam.top - cam.bottom) / cam.zoom;
-}
-
-/** Ortográfica con ese alto visible y la proporción del panel. */
-function fijarAltoOrto(cam: THREE.OrthographicCamera, alto: number, aspecto: number) {
-  Object.assign(cam, { top: alto / 2, bottom: -alto / 2, left: (-alto / 2) * aspecto, right: (alto / 2) * aspecto, zoom: 1 });
-  cam.updateProjectionMatrix();
-}
-
-/**
- * Suelo grillado en la base del modelo (nivel 0.0): líneas tenues cada «paso» y otra algo más marcada cada cinco,
- * en un cuadrado tres veces mayor que la planta, para dar sensación de terreno sin competir con la estructura.
- */
-function sueloGrillado(box: THREE.Box3, tema: "claro" | "oscuro"): THREE.Group {
-  const g = new THREE.Group();
-  const tam = box.getSize(new THREE.Vector3()), centro = box.getCenter(new THREE.Vector3());
-  const lado = Math.max(tam.x, tam.y, 10) * 3;
-  const crudo = lado / 40, pot = 10 ** Math.floor(Math.log10(crudo));
-  const paso = [1, 2, 5, 10].map((m) => m * pot).find((q) => q >= crudo) ?? crudo;
-  const n = Math.ceil(lado / paso / 5) * 5, total = n * paso;
-  const [menor, mayor] = tema === "claro" ? [0xdfe4ec, 0xb9c3d2] : [0x2c333d, 0x3d4757];
-  ([[n, menor, 0.7], [n / 5, mayor, 0.8]] as const).forEach(([div, color, op]) => {
-    const grilla = new THREE.GridHelper(total, div, color, color);
-    const mat = grilla.material as THREE.LineBasicMaterial;
-    Object.assign(mat, { transparent: true, opacity: op, depthWrite: false });
-    grilla.rotation.x = Math.PI / 2;   // GridHelper va en XZ; el modelo tiene Z hacia arriba
-    grilla.position.set(Math.round(centro.x / paso) * paso, Math.round(centro.y / paso) * paso, box.min.z - 0.002);
-    grilla.renderOrder = -1;
-    g.add(grilla);
-  });
-  g.userData.suelo = true;
-  return g;
-}
-
-/** Mira el modelo entero desde `dir` (del objetivo a la cámara), con la distancia o el alto que lo hace caber. */
-function encuadrar(camera: Camara3D, controls: OrbitControls, box: THREE.Box3, dir: THREE.Vector3, aspecto: number) {
-  const centro = box.getCenter(new THREE.Vector3()), radio = Math.max(0.5, box.getSize(new THREE.Vector3()).length() / 2);
-  // Con el panel oculto (0 px) la proporción no vale: la distancia saldría infinita y la vista quedaría en blanco
-  if (!(aspecto > 0.05 && Number.isFinite(aspecto))) aspecto = 1;
-  const medio = THREE.MathUtils.degToRad(APERTURA_ETABS) / 2;
-  const angulo = Math.min(medio, Math.atan(Math.tan(medio) * aspecto));
-  // ACERCAR: el modelo entero cabe con algo de margen; 0.9 ≈ dos pasos de la rueda más cerca
-  const ACERCAR = 0.9;
-  const dist = (radio / Math.sin(angulo)) * ACERCAR;
-  if (camera instanceof THREE.PerspectiveCamera) {
-    camera.near = Math.max(0.01, radio / 500);
-    camera.far = dist + radio * 20;
-  } else {
-    fijarAltoOrto(camera, (2.1 * radio * ACERCAR) / Math.min(1, aspecto), aspecto);
-  }
-  camera.position.copy(centro).addScaledVector(dir.clone().normalize(), dist);
-  controls.target.copy(centro);
-  camera.updateProjectionMatrix();
-}
-
-// mpos/mneg: momentos (azul/rojo, igual que el diagrama de diseño); vpos/vneg: cortantes.
-const PALETAS: Record<"claro" | "oscuro", Paleta> = {
-  claro: {
-    fondo: 0xffffff, columna: 0x9aa4b2,
-    placaAlb: 0xc07c3c, placaAlbBorde: 0x8a5526,
-    placaConc: 0x8e99a6, placaConcBorde: 0x5b6675,
-    losa: 0xd8dce3, viga: 0xc9cdd3, vigaSec: 0xd3d6da, borde: 0x687280,
-    corte: 0x8fd0f5, corteBorde: 0x38bdf8, mpos: 0x2550c0, mneg: 0xb8282e, vpos: 0x2550c0, vneg: 0xb8282e,
-    texto: "#374151", eje: 0x8d97a6, hover: 0x06b6d4, activa: 0x0ea5e9, activaBorde: 0x0369a1,
-    etabs: false, bordeLosa: 0x687280,
-  },
-  oscuro: {
-    fondo: 0x15191e, columna: 0x647082,
-    placaAlb: 0xb06f33, placaAlbBorde: 0xd9a066,
-    placaConc: 0x5f6b7c, placaConcBorde: 0x8a94a3,
-    losa: 0x4b5563, viga: 0x7c8491, vigaSec: 0x6b7280, borde: 0x9aa4b2,
-    corte: 0x2b7bb0, corteBorde: 0x38bdf8, mpos: 0x7c9cf2, mneg: 0xf06a6e, vpos: 0x7c9cf2, vneg: 0xf06a6e,
-    texto: "#d1d5db", eje: 0x6f7a89, hover: 0x22d3ee, activa: 0x38bdf8, activaBorde: 0x7dd3fc,
-    etabs: false, bordeLosa: 0x9aa4b2,
-  },
-};
 
 type Campo = "M" | "V";
 type CampoCol = Campo | "P" | "M2" | "V3";
@@ -304,22 +216,29 @@ function tubo(a: THREE.Vector3, b: THREE.Vector3, radio: number, color: number, 
 }
 
 /** Radios (m) de las barras del modelo analítico. */
-/** Paleta base de la vista con los colores elegidos en Ver > Colores. */
-function paletaEfectiva(tema: "claro" | "oscuro", paleta: NumeroPaleta, personal: Partial<TablaColores>): Paleta {
-  const c = colores3D(paleta, personal, tema);
-  const etabs = estilo3DEtabs(paleta, tema);
-  return {
-    ...PALETAS[tema], columna: hexANumero(c.columnas), viga: hexANumero(c.vigas), vigaSec: hexANumero(c.vigas), losa: hexANumero(c.losas),
-    placaAlb: hexANumero(c.muroAlb), placaAlbBorde: hexANumero(colorBorde(c.muroAlb, tema, etabs ? 0.55 : 0.38)),
-    placaConc: hexANumero(c.muroConc), placaConcBorde: hexANumero(colorBorde(c.muroConc, tema, etabs ? 0.55 : 0.38)),
-    // ETABS: aristas casi negras en el extruido y bordes blancos entre paneles de losa en el modelo de barras
-    ...(etabs ? { etabs, borde: tema === "claro" ? 0x1c2030 : 0xc8cde0, bordeLosa: 0xffffff } : {}),
-  };
-}
 
 const RADIO = { columna: 0.06, viga: 0.052, vigaSec: 0.036, borde: 0.03 };
 /** Espesor gráfico (m) de los elementos área (muros) del modelo analítico. */
 const ESPESOR_AREA = 0.08;
+/** Retiro (m) del ladrillo en el extruido: columnas, soleras y losa asoman 1 cm sobre el muro. */
+const RETIRO_LADRILLO = 0.01;
+
+/** Contorno contraído `d` hacia adentro (esquinas a inglete, limitado en las agudas). */
+function contraerPoligono(pts: [number, number][], d: number): [number, number][] {
+  const n = pts.length;
+  const area = pts.reduce((s, p, i) => s + p[0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * p[1], 0);
+  const s = area > 0 ? 1 : -1;   // normal interior: a la izquierda en antihorario
+  const normal = (a: [number, number], b: [number, number]): [number, number] => {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    return [(-s * (b[1] - a[1])) / L, (s * (b[0] - a[0])) / L];
+  };
+  return pts.map((p, i) => {
+    const n0 = normal(pts[(i - 1 + n) % n], p), n1 = normal(p, pts[(i + 1) % n]);
+    const bx = n0[0] + n1[0], by = n0[1] + n1[1], cos = (1 + n0[0] * n1[0] + n0[1] * n1[1]) / 2;
+    const k = cos < 1e-6 ? 0 : Math.min(d / cos, 3 * d) / 2;
+    return [p[0] + bx * k, p[1] + by * k];
+  });
+}
 
 /**
  * Diagrama de un elemento vertical a lo largo de su altura, dibujado desde (x, y) en la dirección `dir`:
@@ -366,12 +285,11 @@ function fichaViga(v: VigaEdificio): string {
   const ts = v.viga.tramos;
   const mneg = Math.min(...ts.flatMap((t) => t.Mmin)), mpos = Math.max(...ts.flatMap((t) => t.Mmax));
   const vu = Math.max(...ts.flatMap((t) => [...t.Vmax, ...t.Vmin].map(Math.abs)));
-  return `${v.label} (${(v.b / 100).toFixed(2)}x${(v.h / 100).toFixed(2)}) · ${ts.length} tramo${ts.length > 1 ? "s" : ""}\n` +
+  return `${v.label} (${seccionTxt(v.b / 100, v.h / 100)}) · ${ts.length} tramo${ts.length > 1 ? "s" : ""}\n` +
     `Mu−: ${fmt2(mneg)} · Mu+: ${fmt2(mpos)} tonf-m\nVu máx: ${fmt2(vu)} tonf\nClic: diseñar y detallar`;
 }
 
 /** Opacidad de cada tipo de elemento en el modo transparente (en el modo grueso todo es opaco). */
-const OPACIDAD_TRANSPARENTE = { columna: 0.45, muro: 0.38, losa: 0.3, viga: 0.6, vigaSec: 0.5, linea: 1, panel: 0.6, losaBarras: 0.5 };
 /** Bordes de los elementos área con transparencia en el modelo de barras, como en ETABS. */
 const BORDE_AREA = 0xffffff;
 
@@ -391,10 +309,16 @@ function panelArea(pts: THREE.Vector3[], color: number, opacidad: number): THREE
   return m;
 }
 
+
+/** Albañilería en el extruido: el aparejo de sus muros (textura según el espesor) y lo que agrega su diseño vigente. */
+interface OpcionesAlb3D { diseno: Albanileria3D | null; ladrillo: ((t: number) => THREE.Texture) | null }
+const SIN_ALB: OpcionesAlb3D = { diseno: null, ladrillo: null };
+
 function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boolean, mostrarLosas: boolean,
-  colorArea: ColorArea, campo: Campo | null, campoCol: CampoCol | null,
+  esAlb: (p: Placa) => boolean, campo: Campo | null, campoCol: CampoCol | null,
   pal: Paleta, offs: Record<string, OffsetApoyo>, filtro: FiltroElementos, transparente: boolean, modo: ModoDiseno,
-  cim: Pick<ModeloCimentacion, "zapatas" | "vigas"> = { zapatas: [], vigas: [] }, mostrarPlano = true, nivelesEtiqueta: string[] | null = null): THREE.Group {
+  cim: Pick<ModeloCimentacion, "zapatas" | "vigas"> & { config?: ConfiguracionCimentacion; edificioCim?: Edificio | null } = { zapatas: [], vigas: [] }, mostrarPlano = true, nivelesEtiqueta: string[] | null = null,
+  albanileria: OpcionesAlb3D = SIN_ALB): THREE.Group {
   const g = new THREE.Group();
   const hv = 0.6;
   const op = (k: keyof typeof OPACIDAD_TRANSPARENTE) => (transparente ? OPACIDAD_TRANSPARENTE[k] : 1);
@@ -406,19 +330,27 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
     columnas: edOriginal.columnas.map((c) => (ext ? columnaFisica(c, off(c.id)) : { ...c, x: c.x + off(c.id).dx, y: c.y + off(c.id).dy })),
   };
   const secundarias = ed.vigas_secundarias ?? [];
+  const murosAlbVisibles = new Set<string>();   // «nivel|label»: sus piezas de concreto se ven con ellos
+  // Extruido: columnas y placas del primer piso desde la cara de su apoyo (zapata, viga de cimentación o cimiento corrido),
+  // por debajo de la base del modelo (NPT o zapata más delgada) o por encima (columneta sobre su cimiento corrido)
+  const nivelBase = baseEdificio(edOriginal).nivel;
+  const apoyos = ext ? apoyosBase({ config: cim.config ?? CONFIG_CIMENTACION_DEFECTO, zapatas: cim.zapatas, vigas: cim.vigas }, edOriginal, offs) : null;
+  const caraApoyo = (n: string, apoyo: ApoyoBase | undefined) => (n === nivelBase ? apoyo?.cara : undefined);
   ed.niveles.forEach((n) => {
     const z0 = n.z - n.altura, z1 = n.z;
     ed.columnas.filter((c) => filtro.columnas && deNivel(c, n.nombre)).forEach((c) => {
+      const za = caraApoyo(n.nombre, apoyos?.columnas[c.id] ?? albanileria.diseno?.apoyos[c.id]) ?? z0;
       const obj = ext
         ? (c.forma && c.forma !== "R"
-          ? prismaPerfil(perfilColumna(c), c.x, c.y, z0, z1, pal.columna, op("columna"), pal.borde)
-          : caja(c.x, c.y, (z0 + z1) / 2, c.bx, c.by, z1 - z0, pal.columna, op("columna"), pal.borde, 0.5))
+          ? prismaPerfil(perfilColumna(c), c.x, c.y, za, z1, pal.columna, op("columna"), pal.borde)
+          : caja(c.x, c.y, (za + z1) / 2, c.bx, c.by, z1 - za, pal.columna, op("columna"), pal.borde, 0.5))
         : tubo(new THREE.Vector3(c.x, c.y, z0), new THREE.Vector3(c.x, c.y, z1), RADIO.columna, pal.columna, op("linea"));
       if (ext) obj.rotation.z = ((c.angulo ?? 0) * Math.PI) / 180;
       obj.userData.info = `${fichaColumna(c)}\nClic: diseñar la columna`;
       obj.userData.modo = "columnas";
       obj.userData.idElemento = `columna:${c.id}`;
       obj.userData.colorBase = pal.columna;
+      if (ext) obj.userData.mat3d = "concreto";
       g.add(obj);
     });
     const murosNivel = ed.placas.filter((p) => filtro.muros && deNivel(p, n.nombre));
@@ -426,18 +358,39 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
     // Extruido: la geometría física (la misma de la planta y del IFC), con muros y vigas cortados en sus encuentros
     const fisico = ext ? modeloFisico(edOriginal, n.nombre, offs) : null;
     const unidos = fisico ? fisico.muros.contornos : null;
+    const eLosaNivel = Math.max(0, ...ed.losas.filter((l) => l.nivel === n.nombre).map((l) => l.espesor));
     murosNivel.forEach((p) => {
-      const alb = colorArea === "albanileria";
+      const alb = esAlb(p);
       const colPlaca = alb ? pal.placaAlb : pal.placaConc, bordePlaca = alb ? pal.placaAlbBorde : pal.placaConcBorde;
       const contorno = unidos?.get(p.id);
+      // Albañilería diseñada: el ladrillo va del sobrecimiento (primer piso) a la solera; sin diseño, todo el entrepiso
+      const idAlb = `${n.nombre}|${p.label}`;
+      const [za, zb0] = (alb && ext && albanileria.diseno?.ladrillo.get(idAlb)) || [(alb ? undefined : caraApoyo(n.nombre, apoyos?.placas[p.label])) ?? z0, z1];
+      // Artificio: el ladrillo, algo más delgado y bajo la losa, para que columnas, soleras y losa asomen sin caras
+      // coplanares (parpadeo)
+      const zb = alb && ext ? Math.min(zb0, z1 - Math.max(eLosaNivel, RETIRO_LADRILLO)) : zb0;
       const obj = ext
-        ? (contorno ? prismaPerfil(contorno, 0, 0, z0, z1, colPlaca, op("muro"), bordePlaca)
-          : prisma(p.x1, p.y1, p.x2, p.y2, p.espesor, z0, z1, colPlaca, op("muro"), bordePlaca, 0.5))
+        ? (contorno ? prismaPerfil(alb ? contraerPoligono(contorno, RETIRO_LADRILLO) : contorno, 0, 0, za, zb, colPlaca, op("muro"), bordePlaca)
+          : prisma(p.x1, p.y1, p.x2, p.y2, p.espesor - (alb ? 2 * RETIRO_LADRILLO : 0), za, zb, colPlaca, op("muro"), bordePlaca, 0.5))
         : transparente
           ? panelArea([new THREE.Vector3(p.x1, p.y1, z0), new THREE.Vector3(p.x2, p.y2, z0), new THREE.Vector3(p.x2, p.y2, z1), new THREE.Vector3(p.x1, p.y1, z1)], colPlaca, OPACIDAD_TRANSPARENTE.panel)
           : prisma(p.x1, p.y1, p.x2, p.y2, ESPESOR_AREA, z0, z1, colPlaca, 1, bordePlaca, 0.5);
-      // Las caras en sombra oscurecían el naranja de la albañilería: se conserva su tono
-      if (alb && ext) { const mat = obj.material as THREE.MeshLambertMaterial; mat.emissive.setHex(colPlaca); mat.emissiveIntensity = 0.3; }
+      // Las caras en sombra oscurecían el naranja de la albañilería: se conserva su tono, con su aparejo de ladrillo (UV en
+      // metros desde el arranque del muro: las hiladas a escala real)
+      if (alb && ext) {
+        const mat = obj.material as THREE.MeshLambertMaterial;
+        mat.emissive.setHex(colPlaca);
+        mat.emissiveIntensity = 0.3;
+        const tex = albanileria.ladrillo?.(p.espesor);
+        if (tex) {
+          obj.updateMatrix();
+          uvMundo((obj as THREE.Mesh).geometry, obj.matrix, za);
+          mat.map = tex;
+          mat.emissiveMap = tex;
+        }
+        murosAlbVisibles.add(idAlb);
+      }
+      if (ext) obj.userData.mat3d = alb ? "ladrillo" : "concreto";
       const tipoTxt = alb ? "Muro de albañilería" : "Placa de concreto armado";
       obj.userData.info = [`${p.label}${p.seccion ? ` · ${p.seccion}` : ""}`,
         `${tipoTxt} · e = ${p.espesor.toFixed(2)} m · L = ${Math.hypot(p.x2 - p.x1, p.y2 - p.y1).toFixed(2)} m`,
@@ -454,7 +407,9 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
       losas.forEach((l) => {
         if (l.z?.length === l.poligono.length) {
           const pts3 = l.poligono.map((p, k) => new THREE.Vector3(p[0], p[1], l.z![k]));
-          g.add(!ext && transparente ? panelArea(pts3, colorLosaTransparente, OPACIDAD_TRANSPARENTE.losaBarras) : losaEnCotas(pts3, ext ? l.espesor : 0, pal, transparente));
+          const obj = !ext && transparente ? panelArea(pts3, colorLosaTransparente, OPACIDAD_TRANSPARENTE.losaBarras) : losaEnCotas(pts3, ext ? l.espesor : 0, pal, transparente);
+          if (ext) obj.userData.mat3d = "losa";
+          g.add(obj);
           return;
         }
         if (!ext && transparente) {
@@ -474,7 +429,9 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
           const eLosa = new THREE.LineSegments(aristasPrisma(l.poligono, esp), new THREE.LineBasicMaterial({
             color: pal.borde, transparent: true, opacity: 0.45,
           }));
+          eLosa.userData.esBorde = true;
           m.add(eLosa);
+          m.userData.mat3d = "losa";
           g.add(m);
         } else {
           // Elemento área: superficie en el plano del piso (bajo los ejes de vigas) con su contorno
@@ -514,6 +471,7 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
         obj.userData.barra = !ext;
         obj.userData.info = `${s.label} · ${s.seccion}\nNo se diseña: ${s.motivo}`;
         obj.userData.modo = "vigas";
+        if (fisico) obj.userData.mat3d = "concreto";
         g.add(obj);
       });
     });
@@ -523,6 +481,8 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
         obj.userData.modo = "vigas";
         obj.userData.barra = !ext;
         obj.userData.info = fichaViga(v);
+        obj.userData.colorBase = pal.viga;
+        if (fisico) obj.userData.mat3d = "concreto";
         g.add(obj);
       };
       // Extruido: las piezas físicas (de cara a cara de lo que recibe la viga), igual que en la planta y el IFC.
@@ -585,20 +545,37 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
   // Cimentación dibujada en la planta de la base (modelo real): zapatas y vigas de cimentación desde su cara superior,
   // en la base del edificio, hacia abajo
   if (ext && (cim.zapatas.length || cim.vigas.length)) {
-    const zb = baseEdificio(edOriginal).z;
-    const cols = columnasBase(edOriginal, offs);
+    const cotas = cotasCim3D({ config: cim.config ?? CONFIG_CIMENTACION_DEFECTO, zapatas: cim.zapatas }, edOriginal);
+    // Las vigas de cimentación van entre los nudos del modelo de la cimentación (el importado para ella, si hay)
+    const edC = cim.edificioCim ?? edOriginal;
+    const cols = columnasBase(edC, cim.edificioCim ? {} : offs);
     cim.zapatas.forEach((z) => {
-      const obj = prismaPerfil(poligonoCaja(z), 0, 0, zb - z.espesor, zb, pal.columna, op("columna"), pal.borde, 1);
+      const [z0, z1] = cotas.zapata(z);
+      const obj = prismaPerfil(poligonoCaja(z), 0, 0, z0, z1, pal.columna, op("columna"), pal.borde, 1);
       obj.userData.info = `${z.id} · zapata ${NOMBRE_TIPO_ZAPATA[z.tipo].toLowerCase()} ${fmt2(z.x1 - z.x0)} × ${fmt2(z.y1 - z.y0)} × ${fmt2(z.espesor)} m`;
       obj.userData.colorBase = pal.columna;
+      obj.userData.mat3d = "cimiento";
       g.add(obj);
     });
-    cim.vigas.forEach((v) => piezasVigaCimentacion(v, cols, cim.zapatas).forEach((q) => {
-      const obj = prismaPerfil(q.poligono, 0, 0, zb - v.h, zb, pal.viga, op("viga"), pal.borde, 1);
-      obj.userData.info = `${v.id} · viga de cimentación ${Math.round(v.b * 100)} × ${Math.round(v.h * 100)} cm`;
+    const placasCim = placasBase(edC);
+    cim.vigas.forEach((v) => piezasVigaCimentacion(v, cols, cim.zapatas, placasCim).forEach((q) => {
+      const [v0, v1] = cotas.viga(v);
+      const obj = prismaPerfil(q.poligono, 0, 0, v0, v1, pal.viga, op("viga"), pal.borde, 1);
+      obj.userData.info = `${v.id} · viga de cimentación ${seccionTxt(v.b, v.h)}`;
       obj.userData.colorBase = pal.viga;
+      obj.userData.mat3d = "cimiento";
       g.add(obj);
     }));
+  }
+  // Albañilería diseñada: cimiento corrido y sobrecimiento bajo los muros del primer piso, columnas que el modelo no trae
+  // y soleras sin viga encima; con sus muros a la vista. Lo enterrado va detrás de lo que asoma (polygonOffset)
+  if (ext && albanileria.diseno) {
+    albanileria.diseno.piezas.filter((q) => q.muros.some((id) => murosAlbVisibles.has(id))).forEach((q) => {
+      const enterrada = q.tipo === "cimiento" || q.tipo === "sobrecimiento", color = q.tipo === "solera" ? pal.viga : pal.columna;
+      const obj = prismaPerfil(q.pz, 0, 0, q.z0, q.z1, color, op(q.tipo === "solera" ? "viga" : "columna"), pal.borde, enterrada ? 1.5 : 1);
+      Object.assign(obj.userData, { info: q.texto, modo: "albanileria", colorBase: color, mat3d: enterrada ? "cimiento" : "concreto" });
+      g.add(obj);
+    });
   }
 
   // Ejes de grilla con burbujas sobre el terreno
@@ -653,61 +630,59 @@ function construir(edOriginal: Edificio, nivel: string, todos: boolean, ext: boo
   return g;
 }
 
-/** Refuerzo como tubos instanciados (un cilindro unitario escalado y orientado por segmento). */
-interface EstadoArmado { total: number; disenadas: number; fallan: number; ocupado: boolean; boton: string; disenar: () => void }
-
-/** Qué parte del armado se ve: diseñados, no verificados (ocultos o en naranja) y el botón para diseñar lo que falta. */
-function AvisoArmado({ vigas, columnas, placas = null, verFallas }: { vigas: EstadoArmado | null; columnas: EstadoArmado | null; placas?: EstadoArmado | null; verFallas: boolean }) {
-  const fila = (nombre: string, e: EstadoArmado) => (
-    <div className="flex items-center gap-1.5">
-      <span>{nombre}: {e.disenadas} de {e.total} diseñadas
-        {e.fallan > 0 && <span className="text-[var(--sb-label-orange)]"> · {e.fallan} no verifican{verFallas ? " (en naranja)" : " (ocultas)"}</span>}
-      </span>
-      {e.disenadas < e.total && (
-        <button type="button" className="sb-btn h-[17px] px-1.5 text-[10px] disabled:opacity-40" disabled={e.ocupado} onClick={e.disenar}>
-          {e.ocupado ? "Diseñando…" : e.boton}
-        </button>
-      )}
-    </div>
-  );
-  return (
-    <div className="absolute left-1.5 top-1.5 z-10 flex flex-col gap-[2px] rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-1 text-[10px] text-[var(--sb-text)] shadow-sm">
-      {vigas && fila("Vigas", vigas)}
-      {columnas && fila("Columnas", columnas)}
-      {placas && fila("Placas", placas)}
-    </div>
-  );
-}
-
 /** Refuerzo como tubos instanciados (un cilindro unitario escalado y orientado por segmento), cada barra del color de su
- *  diámetro (COLOR_DIAMETRO_3D); con `color`, todo en ese color (lo que no verifica, en naranja). */
-function grupoArmado(refs: Refuerzo3D[], color?: number): THREE.Group {
-  const g = new THREE.Group();
-  const segs: [THREE.Vector3, THREE.Vector3, number, number][] = [];
-  refs.forEach((r) => {
-    const pts = r.puntos.map((p) => new THREE.Vector3(...p));
-    const n = r.cerrada ? pts.length : pts.length - 1;
-    const c = color ?? diametro3D(r.diametro, r.db).color;
-    for (let k = 0; k < n; k++) segs.push([pts[k], pts[(k + 1) % pts.length], Math.max(0.006, r.db * 0.8), c]);
+ *  diámetro (COLOR_DIAMETRO_3D); con `color`, todo en ese color (lo que no verifica, en naranja); `metalico`: acero gris
+ *  metálico de la vista realista. */
+// ---------------------------------------------------------------------------------------------------------------------
+// Fuerzas en la base: lo que cada columna y placa aplica sobre la cimentación en un caso, como entra al FEM
+
+export type CasoBase = "CM" | "CV" | "SX" | "SY";
+/** P en compresión azul y en tracción roja, cortante verde, momento naranja (vector de doble flecha, mano derecha). */
+const COLOR_BASE = { compresion: 0x2f5fd0, traccion: 0xd23b3b, cortante: 0x2e9d4a, momento: 0xe08a1e };
+const css = (n: number) => `#${n.toString(16).padStart(6, "0")}`;
+
+function flechaBase(desde: THREE.Vector3, hasta: THREE.Vector3, color: number, doble = false): THREE.Object3D {
+  const g = new THREE.Group(), d = hasta.clone().sub(desde), L = d.length();
+  if (L < 1e-3) return g;
+  d.normalize();
+  const cab = Math.min(0.22, 0.35 * L);
+  g.add(new THREE.ArrowHelper(d, desde, L, color, cab, cab * 0.55));
+  if (doble) g.add(new THREE.ArrowHelper(d, desde, Math.max(0.01, L - cab * 0.8), color, cab, cab * 0.55));
+  g.traverse((q) => {
+    const m = (q as THREE.Mesh).material as THREE.Material | undefined;
+    if (m) { m.depthTest = false; m.transparent = true; }
+    q.renderOrder = 11;
   });
-  if (!segs.length) return g;
-  const malla = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 7, 1), new THREE.MeshLambertMaterial({ color: 0xffffff }), segs.length);
-  const col = new THREE.Color();
-  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), eje = new THREE.Vector3(0, 1, 0), d = new THREE.Vector3(), centro = new THREE.Vector3();
-  segs.forEach(([a, b, r, c], i) => {
-    malla.setColorAt(i, col.setHex(c));
-    d.subVectors(b, a);
-    const L = d.length() || 1e-6;
-    q.setFromUnitVectors(eje, d.divideScalar(L));
-    centro.addVectors(a, b).multiplyScalar(0.5);
-    m.compose(centro, q, new THREE.Vector3(r, L, r));
-    malla.setMatrixAt(i, m);
-  });
-  malla.instanceMatrix.needsUpdate = true;
-  if (malla.instanceColor) malla.instanceColor.needsUpdate = true;
-  g.add(malla);
   return g;
 }
+
+/** Flechas en el nudo de cada columna y el centroide de cada placa, a la cota de la base: P (vertical, bajo la base, con su valor), V y M en
+ *  planta. Cada una a escala de la mayor del caso. */
+function grupoFuerzasBase(datos: CargasBase, caso: CasoBase, z0: number): THREE.Group {
+  const g = new THREE.Group();
+  const els = datos.elementos.filter((e) => e.casos[caso]);
+  const mayor = (f: (v: number[]) => number) => Math.max(1e-6, ...els.map((e) => f(e.casos[caso])));
+  const mP = mayor((v) => Math.abs(v[2])), mV = mayor((v) => Math.hypot(v[0], v[1])), mM = mayor((v) => Math.hypot(v[3], v[4]));
+  els.forEach((e) => {
+    const [fx, fy, fz, mx, my] = e.casos[caso];
+    const o = new THREE.Vector3(e.cx, e.cy, z0);
+    const lp = (3.5 * Math.abs(fz)) / mP, color = fz < 0 ? COLOR_BASE.compresion : COLOR_BASE.traccion;
+    if (lp > 0.03) {
+      // Bajo la base, donde actúa sobre la cimentación: la compresión empuja hacia abajo y la tracción tira hacia arriba
+      const abajo = o.clone().add(new THREE.Vector3(0, 0, -lp));
+      g.add(fz < 0 ? flechaBase(o, abajo, color) : flechaBase(abajo, o, color));
+      const t = sprite(`${e.etiqueta} ${fz.toFixed(1)}`, css(color), 0.38);
+      t.position.set(e.cx, e.cy, z0 - lp - 0.3);
+      g.add(t);
+    }
+    const v = Math.hypot(fx, fy), lv = (2.2 * v) / mV;
+    if (lv > 0.03) g.add(flechaBase(o.clone().add(new THREE.Vector3((-fx / v) * lv, (-fy / v) * lv, 0)), o, COLOR_BASE.cortante));
+    const m = Math.hypot(mx, my), lm = (2.2 * m) / mM;
+    if (lm > 0.03) g.add(flechaBase(o, o.clone().add(new THREE.Vector3((mx / m) * lm, (my / m) * lm, 0)), COLOR_BASE.momento, true));
+  });
+  return g;
+}
+
 
 /**
  * Descanso o tramo de escalera en sus cotas reales: polígono 3D, con espesor hacia abajo (normal al plano) en el modelo
@@ -739,36 +714,20 @@ function losaEnCotas(pts: THREE.Vector3[], espesor: number, pal: Paleta, transpa
     color: pal.losa, side: THREE.DoubleSide, transparent: transparente || espesor === 0, opacity: transparente ? 0.3 : espesor === 0 ? 0.6 : 1,
     depthWrite: !transparente && espesor > 0, polygonOffset: true, polygonOffsetFactor: 2.5, polygonOffsetUnits: 2.5,
   })));
-  if (espesor > 0) g.add(new THREE.LineSegments(new THREE.EdgesGeometry(plano, 25), new THREE.LineBasicMaterial({ color: pal.borde, transparent: true, opacity: 0.6 })));
+  if (espesor > 0) {
+    const aristas = new THREE.LineSegments(new THREE.EdgesGeometry(plano, 25), new THREE.LineBasicMaterial({ color: pal.borde, transparent: true, opacity: 0.6 }));
+    aristas.userData.esBorde = true;
+    g.add(aristas);
+  }
   else pts.forEach((a, k) => g.add(tubo(a, pts[(k + 1) % n], RADIO.borde, pal.borde, transparente ? 0.4 : 0.85)));
   return g;
 }
 
-/** Con la caja de sección, los elementos cortados muestran su cara interior en vez de quedar huecos. */
-function verInterior(obj: THREE.Object3D | null, activo: boolean) {
-  obj?.traverse((o) => {
-    const m = (o as THREE.Mesh).material as THREE.Material | undefined;
-    if ((o as THREE.Mesh).isMesh && m && !(o as THREE.Mesh).userData.dobleCara) {
-      // Sin caja vuelve a la cara con que se creó: las losas y paneles de doble cara se ven llenos desde abajo
-      if (m.userData.ladoBase === undefined) m.userData.ladoBase = m.side;
-      const lado = activo ? THREE.DoubleSide : (m.userData.ladoBase as THREE.Side);
-      if (m.side !== lado) { m.side = lado; m.needsUpdate = true; }
-    }
-  });
-}
-
-function liberar(obj: THREE.Object3D) {
-  obj.traverse((o) => {
-    const m = o as THREE.Mesh;
-    m.geometry?.dispose();
-    const mats = Array.isArray(m.material) ? m.material : m.material ? [m.material] : [];
-    mats.forEach((mt) => { (mt as THREE.SpriteMaterial).map?.dispose(); mt.dispose(); });
-  });
-}
 
 export function Vista3D() {
   const host = useRef<HTMLDivElement>(null);
-  const ctx = useRef<{ renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: Camara3D; controls: OrbitControls; grupo: THREE.Group | null; armado: THREE.Group | null; ajustado: string; pendiente: string; caja: CajaSeccion; suelo: THREE.Group | null; invalidar: () => void } | null>(null);
+  const ctx = useRef<{ renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: Camara3D; controls: OrbitControls; grupo: THREE.Group | null; armado: THREE.Group | null; ajustado: string; pendiente: string; caja: CajaSeccion; suelo: THREE.Group | null; invalidar: () => void;
+    luces: { cielo: THREE.HemisphereLight; sol: THREE.DirectionalLight; relleno: THREE.DirectionalLight } } | null>(null);
   // Cualquier cambio de estado que pase por React (modelo, colores, filtros, armado, selección) se vuelve a dibujar
   useEffect(() => { ctx.current?.invalidar(); });
   const mando = useRef<MandoCamara | null>(null);
@@ -796,6 +755,7 @@ export function Vista3D() {
   }, [menuFiltro]);
   const filtro = useBeamStore((s) => s.filtroNiveles);
   const colorArea = useBeamStore((s) => s.colorArea);
+  const sistemas = useBeamStore((s) => `${s.config.sistema_x}|${s.config.sistema_y}`);
   const tema = useBeamStore((s) => s.tema);
   const hover = useBeamStore((s) => s.vigaHover);
   const activa = useBeamStore((s) => s.vigaActiva);
@@ -803,7 +763,25 @@ export function Vista3D() {
   const zapatasCim = useCimentacionStore((s) => s.zapatas);
   const vigasCim = useCimentacionStore((s) => s.vigas);
   const filtro3D = useMemo(() => filtroDe(vis), [vis]);
-  const edVista = useMemo(() => (ed ? filtrarEdificio(ed, nivel, aislar, ocultos) : ed), [ed, nivel, aislar, ocultos]);
+  // Vista realista: siempre el modelo extruido (físico) y sin transparencia
+  const realista = !!vis.realista, ext = vis.ext || realista;
+  // Albañilería: su aparejo (hilada de la configuración) y, con diseño vigente, su cimiento, soleras, columnas y acero
+  const hilada = useAlbanileriaStore((s) => s.config.hilada);
+  const albVigente = useAlbanileriaStore((s) => albanileriaVigente(s));
+  const linderos = useAlbanileriaStore((s) => s.linderos);
+  const albDiseno = useMemo(() => (ed && albVigente ? albanileria3D(albVigente, ed, linderos) : null), [ed, albVigente, linderos]);
+  // Losas trabajadas en el modo «Losas»: en el modelo extruido van con su forma real (viguetas, peralte, vigas chatas)
+  const losasNiveles = useLosaStore((s) => s.niveles), losasSecciones = useLosaStore((s) => s.secciones);
+  const losasConfig = useLosaStore((s) => s.config), losasResultados = useLosaStore((s) => s.resultados);
+  const datosLosas = useMemo((): DatosLosas3D => ({
+    niveles: losasNiveles, secciones: losasSecciones, config: losasConfig,
+    resultados: Object.fromEntries(Object.keys(losasNiveles).map((n) => [n, losasVigentes(n, { niveles: losasNiveles, secciones: losasSecciones, config: losasConfig, resultados: losasResultados })])),
+  }), [losasNiveles, losasSecciones, losasConfig, losasResultados, sistemas]);   // el sistema entra en la firma del resultado
+  const edVista = useMemo(() => {
+    if (!ed) return ed;
+    const e = filtrarEdificio(ed, nivel, aislar, ocultos);
+    return ext ? { ...e, losas: losasFisicas(e, datosLosas) } : e;
+  }, [ed, nivel, aislar, ocultos, ext, datosLosas]);
   const catalogo = useMemo(() => (ed ? catalogoFiltro(ed) : { materiales: [], secciones: [] }), [ed]);
   const nivelesEtiqueta = useMemo(() => {
     if (!ed || vis.etNiveles === false) return null;
@@ -840,146 +818,33 @@ export function Vista3D() {
   const disenosVigas = useBeamStore((s) => s.disenos);
   const edicionesVigas = useBeamStore((s) => s.ediciones);
   const edicionesEstribos = useBeamStore((s) => s.edicionesEstribos);
-  // Con el armado visible el concreto se vuelve translúcido para ver el acero
-  const translucido = transparente || verArmado;
+  // Con el armado visible el concreto se vuelve translúcido para ver el acero (salvo en la vista realista: con la caja de
+  // sección)
+  const translucido = !realista && (transparente || verArmado);
   const [ficha, setFicha] = useState<{ x: number; y: number; texto: string } | null>(null);
 
   useEffect(() => {
     const el = host.current;
     if (!el) return;
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setPixelRatio(window.devicePixelRatio);
-    el.appendChild(renderer.domElement);
-    const scene = new THREE.Scene();
-    scene.add(new THREE.HemisphereLight(0xffffff, 0xb0bac8, 1.35));
-    const sol = new THREE.DirectionalLight(0xffffff, 1.15);
-    sol.position.set(-24, -34, 46);
-    scene.add(sol);
-    const relleno = new THREE.DirectionalLight(0xffffff, 0.55);
-    relleno.position.set(28, 26, 20);
-    scene.add(relleno);
-    // Dos cámaras: perspectiva como ETABS u ortográfica; `camera` es la que está en uso
-    const persp = new THREE.PerspectiveCamera(APERTURA_ETABS, 1, 0.05, 2000);
-    const orto = new THREE.OrthographicCamera(-10, 10, 10, -10, -ALCANCE_ORTO, ALCANCE_ORTO);
-    persp.up.set(0, 0, 1);
-    orto.up.set(0, 0, 1);
-    let camera: Camara3D = leerOrtografica() ? orto : persp;
-    const aspectoPanel = () => el.clientWidth / Math.max(1, el.clientHeight);
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
-    controls.zoomToCursor = true;
-    const cajaSec = new CajaSeccion();
-    // Render bajo demanda: solo se dibuja cuando algo cambió (cámara, escena, ventana, cursor), no 60-120 veces por
-    // segundo con el modelo quieto. Unos cuadros extra cubren el amortiguado de la cámara y los cambios en cadena.
-    let pendientes = 3;
-    const invalidar = () => { pendientes = Math.max(pendientes, 3); };
-    ctx.current = { renderer, scene, camera, controls, grupo: null, armado: null, ajustado: "", pendiente: "", caja: cajaSec, suelo: null, invalidar };
-
-    // Viaje de la cámara: interpola la dirección y conserva el objetivo, la distancia y el zoom
-    let viaje: { de: THREE.Vector3; a: THREE.Vector3; t0: number; ms: number } | null = null;
-    const hasta = (d: THREE.Vector3) => {
-      const dist = camera.position.distanceTo(controls.target);
-      camera.position.copy(controls.target).addScaledVector(d, dist);
-      camera.lookAt(controls.target);
-    };
-    const ir = (dir: THREE.Vector3, ms = 0) => {
-      const a = dir.clone().normalize();
-      if (!ms) { viaje = null; hasta(a); return; }
-      viaje = { de: camera.position.clone().sub(controls.target).normalize(), a, t0: performance.now(), ms };
-    };
-    const casa = () => {
-      const g = ctx.current?.grupo;
-      if (!g) return;
-      const dir = camera.position.clone().sub(controls.target).normalize();
-      encuadrar(camera, controls, new THREE.Box3().setFromObject(g), dir, aspectoPanel());
-      ir(DIRECCION_ETABS.clone(), 350);
-    };
-    mando.current = { camera, ir, casa };
-    /** Cambia de proyección conservando la vista: misma dirección, objetivo y tamaño aparente del modelo. */
-    proyeccion.current = (ortografica: boolean) => {
-      const nueva: Camara3D = ortografica ? orto : persp;
-      if (nueva === camera) return;
-      const dir = camera.position.clone().sub(controls.target);
-      let dist = dir.length();
-      const alto = altoVisible(camera, dist);
-      if (nueva instanceof THREE.PerspectiveCamera) {
-        dist = alto / (2 * Math.tan(THREE.MathUtils.degToRad(nueva.fov) / 2));
-        nueva.near = Math.max(0.01, dist / 1000);
-        nueva.far = dist * 40 + 500;
-      } else {
-        fijarAltoOrto(nueva, alto, aspectoPanel());
-      }
-      nueva.position.copy(controls.target).addScaledVector(dir.normalize(), dist);
-      nueva.quaternion.copy(camera.quaternion);
-      nueva.updateProjectionMatrix();
-      camera = nueva;
-      controls.object = nueva;
-      if (ctx.current) ctx.current.camera = nueva;
-      if (mando.current) mando.current.camera = nueva;
-      redimensionar();
-      controls.update();
-    };
-
-    const redimensionar = () => {
-      const w = el.clientWidth, h = el.clientHeight;
-      if (w < 2 || h < 2) return;
-      renderer.setSize(w, h);
-      if (camera instanceof THREE.PerspectiveCamera) camera.aspect = w / h;
-      else { const a = (camera.top - camera.bottom) / 2 || 10; camera.left = -a * (w / h); camera.right = a * (w / h); }
-      camera.updateProjectionMatrix();
-      invalidar();
+    const v = crearVisor(el, {
+      modelo: () => ctx.current?.grupo ?? null,
       // El modelo se cargó con la ventana oculta: se encuadra ahora que se ve
-      const c = ctx.current;
-      if (c?.pendiente && c.grupo) {
-        encuadrar(camera, controls, new THREE.Box3().setFromObject(c.grupo), DIRECCION_ETABS, w / h);
-        c.ajustado = c.pendiente;
-        c.pendiente = "";
-      }
-    };
-    const ro = new ResizeObserver(redimensionar);
-    ro.observe(el);
-    redimensionar();
-
-    let id = 0;
-    const ultimaVista = new THREE.Matrix4(), ultimaProy = new THREE.Matrix4();
-    controls.addEventListener("change", invalidar);
-    ["pointerdown", "pointermove", "pointerup", "wheel", "keydown"].forEach((t) => el.addEventListener(t, invalidar, { passive: true }));
-    const loop = () => {
-      if (viaje) {
-        invalidar();
-        const t = Math.min(1, (performance.now() - viaje.t0) / viaje.ms), s = t * t * (3 - 2 * t);
-        const ang = viaje.de.angleTo(viaje.a);
-        // Entre direcciones opuestas no hay un camino único: se rodea por el lado del horizonte
-        const paso = ang > 3.13 ? new THREE.Vector3().copy(viaje.de).applyAxisAngle(new THREE.Vector3(0, 0, 1), s * Math.PI)
-          : viaje.de.clone().multiplyScalar(Math.sin((1 - s) * ang)).addScaledVector(viaje.a, Math.sin(s * ang)).divideScalar(Math.sin(ang) || 1);
-        hasta(ang < 1e-4 ? viaje.a : paso.normalize());
-        if (t >= 1) viaje = null;
-      }
-      if (controls.update()) invalidar();
-      // La cámara pudo cambiar por fuera (encuadre, perspectiva u ortográfica, cubo de vistas)
-      const cam = ctx.current?.camera ?? camera;
-      if (!cam.matrixWorld.equals(ultimaVista) || !cam.projectionMatrix.equals(ultimaProy)) invalidar();
-      if (pendientes <= 0) { id = requestAnimationFrame(loop); return; }
-      pendientes -= 1;
-      ultimaVista.copy(cam.matrixWorld);
-      ultimaProy.copy(cam.projectionMatrix);
-      const conCaja = renderer.clippingPlanes.length > 0;
-      renderer.render(scene, camera);
-      if (conCaja) {
-        // El marco y las flechas no se recortan y van por delante del modelo
-        const planos = renderer.clippingPlanes;
-        cajaSec.escalar(camera);
-        renderer.clippingPlanes = [];
-        renderer.autoClear = false;
-        renderer.clearDepth();
-        renderer.render(cajaSec.escena, camera);
-        renderer.autoClear = true;
-        renderer.clippingPlanes = planos;
-      }
-      id = requestAnimationFrame(loop);
-    };
-    loop();
+      alRedimensionar: (w, h) => {
+        const c = ctx.current;
+        if (c?.pendiente && c.grupo) {
+          encuadrar(c.camera, c.controls, new THREE.Box3().setFromObject(c.grupo), DIRECCION_ETABS, w / h);
+          c.ajustado = c.pendiente;
+          c.pendiente = "";
+        }
+      },
+      alCambiarCamara: (cam) => { if (ctx.current) ctx.current.camera = cam; },
+      alSoltarCaja: () => guardarCaja.current(),
+    });
+    const { renderer, controls, caja: cajaSec, ndc } = v;
+    ctx.current = { renderer, scene: v.scene, camera: v.camara, controls, grupo: null, armado: null, ajustado: "", pendiente: "", caja: cajaSec, suelo: null, invalidar: v.invalidar, luces: v.luces };
+    mando.current = v.mando;
+    proyeccion.current = v.proyeccion;
+    v.redimensionar();
 
     // Selección por clic (sin arrastre), resaltado y ficha del elemento al pasar el mouse
     const ray = new THREE.Raycaster();
@@ -987,7 +852,7 @@ export function Vista3D() {
     const pick = (ev: MouseEvent): THREE.Object3D | null => {
       const r = renderer.domElement.getBoundingClientRect();
       const p = new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
-      ray.setFromCamera(p, camera);
+      ray.setFromCamera(p, v.camara);
       const g = ctx.current?.grupo;
       if (!g) return null;
       // Solo responde lo que se está diseñando; el resto del modelo es referencia. Lo recortado no se puede elegir
@@ -996,30 +861,6 @@ export function Vista3D() {
       return ray.intersectObjects(g.children.filter((o) => o.userData.info && o.userData.modo === modoActual), false)
         .find((h) => !conCaja || cajaSec.contiene(h.point))?.object ?? null;
     };
-    const ndc = (ev: MouseEvent) => {
-      const r = renderer.domElement.getBoundingClientRect();
-      return new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
-    };
-    // Las flechas de la caja se atienden antes que el giro de la cámara
-    const cajaAbajo = (e: PointerEvent) => {
-      if (e.button !== 0 || !renderer.clippingPlanes.length || !cajaSec.empezar(ndc(e), camera)) return;
-      controls.enabled = false;
-      renderer.domElement.setPointerCapture(e.pointerId);
-    };
-    const cajaMueve = (e: PointerEvent) => {
-      if (!renderer.clippingPlanes.length) return;
-      if (cajaSec.arrastrando()) { cajaSec.arrastrar(ndc(e), camera); return; }
-      if (!e.buttons) renderer.domElement.style.cursor = cajaSec.sobre(ndc(e), camera) ? "pointer" : "";
-    };
-    const cajaArriba = () => {
-      if (!cajaSec.arrastrando()) return;
-      cajaSec.terminar();
-      controls.enabled = true;
-      guardarCaja.current();
-    };
-    renderer.domElement.addEventListener("pointerdown", cajaAbajo, { capture: true });
-    renderer.domElement.addEventListener("pointermove", cajaMueve);
-    renderer.domElement.addEventListener("pointerup", cajaArriba);
     let down: [number, number] | null = null;
     const onDown = (e: MouseEvent) => { if (e.button === 0) down = [e.clientX, e.clientY]; };
     const onUp = (e: MouseEvent) => {
@@ -1034,7 +875,7 @@ export function Vista3D() {
     let ultimo = 0;
     const onMove = (e: MouseEvent) => {
       if (e.buttons || performance.now() - ultimo < 60) return;
-      if (renderer.clippingPlanes.length && cajaSec.sobre(ndc(e), camera)) return;
+      if (renderer.clippingPlanes.length && cajaSec.sobre(ndc(e), v.camara)) return;
       ultimo = performance.now();
       const obj = pick(e);
       const idViga = (obj?.userData.idViga as string | undefined) ?? null;
@@ -1047,17 +888,10 @@ export function Vista3D() {
     renderer.domElement.addEventListener("mouseup", onUp);
     renderer.domElement.addEventListener("mousemove", onMove);
     renderer.domElement.addEventListener("mouseleave", onLeave);
-    renderer.domElement.addEventListener("contextmenu", (e) => e.preventDefault());
     return () => {
-      cancelAnimationFrame(id);
-      ro.disconnect();
-      ["pointerdown", "pointermove", "pointerup", "wheel", "keydown"].forEach((t) => el.removeEventListener(t, invalidar));
-      controls.dispose();
       mando.current = null;
-      cajaSec.liberar();
       if (ctx.current?.grupo) liberar(ctx.current.grupo);
-      renderer.dispose();
-      el.removeChild(renderer.domElement);
+      v.liberar();
       ctx.current = null;
     };
   }, []);
@@ -1079,6 +913,7 @@ export function Vista3D() {
       c.renderer.domElement.style.cursor = "";
     }
     verInterior(c.grupo, !!caja);
+    c.invalidar();
   }, [caja]);
   /** Ajusta la caja a todo el modelo y, si estaba apagada, la enciende. */
   const ajustarCaja = () => {
@@ -1094,10 +929,15 @@ export function Vista3D() {
     const pal = paletaEfectiva(tema, paletaColores, coloresPersonal);
     c.scene.background = new THREE.Color(pal.fondo);
     if (c.grupo) { c.scene.remove(c.grupo); liberar(c.grupo); }
+    // Aparejo de ladrillo según el espesor: soga bajo 20 cm, cabeza desde ahí (unidad de 24 × 13 × 9 con su junta)
+    const aniso = Math.min(8, c.renderer.capabilities.getMaxAnisotropy());
+    const ladrillo = (t: number) => texturaLadrillo(realista ? "realista" : "app", t < 0.20 - 1e-9 ? 0.25 : 0.14, hilada, aniso);
     // Las fuerzas se muestran solo en los elementos que se están diseñando
-    c.grupo = construir(edVista, nivel, filtro === "todos" || aislar !== "no", vis.ext, vis.losas, colorArea, modo === "vigas" ? (vis.m33 ? "M" : vis.v22 ? "V" : null) : null,
+    c.grupo = construir(edVista, nivel, filtro === "todos" || aislar !== "no", ext, vis.losas, (p: Placa) => muroComoAlbanileria(p, useBeamStore.getState().config, colorArea), modo === "vigas" ? (vis.m33 ? "M" : vis.v22 ? "V" : null) : null,
       modo === "vigas" ? null : vis.p ? "P" : vis.m33 ? "M" : vis.v22 ? "V" : vis.m22 ? "M2" : vis.v33 ? "V3" : null, pal, offsets, filtro3D, translucido, modo,
-      { zapatas: zapatasCim, vigas: vigasCim }, vis.plano !== false, nivelesEtiqueta);
+      { zapatas: zapatasCim, vigas: vigasCim, config: configCim, edificioCim: useCimentacionStore.getState().edificioCim }, vis.plano !== false, nivelesEtiqueta, { diseno: albDiseno, ladrillo });
+    if (realista) aplicarRealista(c.grupo, aniso);
+    fijarLuz(c.luces, realista);
     c.scene.add(c.grupo);
     // Suelo grillado en el nivel 0.0, aparte del modelo (no entra en el encuadre ni en la selección)
     if (c.suelo) { c.scene.remove(c.suelo); liberar(c.suelo); }
@@ -1115,7 +955,8 @@ export function Vista3D() {
       } else c.pendiente = ed.nombre;
     }
     recolorear();
-  }, [ed, edVista, nivelesEtiqueta, aislar, nivel, filtro, vis.ext, vis.losas, vis.m33, vis.v22, vis.m22, vis.v33, vis.p, vis.plano, colorArea, tema, offsets, filtro3D, translucido, paletaColores, coloresPersonal, modo, zapatasCim, vigasCim]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ed, edVista, nivelesEtiqueta, aislar, nivel, filtro, ext, realista, vis.losas, vis.m33, vis.v22, vis.m22, vis.v33, vis.p, vis.plano, colorArea, sistemas, tema, offsets, filtro3D, translucido, paletaColores, coloresPersonal, modo, zapatasCim, vigasCim, configCim,
+      hilada, albDiseno]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Qué elementos diseñados no verifican, con el mismo criterio de la planta y del panel de cada elemento
   const fallan = useMemo(() => {
@@ -1138,29 +979,68 @@ export function Vista3D() {
     const ver = { vigas: armado3D.vigas && filtro3D.vigas, columnas: armado3D.columnas && filtro3D.columnas };
     const verCim = !!vis.armadoCimentacion && cimVigente && !!resultadoCim;
     const verPlacas = !!vis.armadoPlacas && filtro3D.muros;
-    if (!ver.vigas && !ver.columnas && !verCim && !verPlacas) { setDiametros([]); return; }
+    const losas = vis.armadoLosas && vis.losas !== false ? refuerzoLosas(ed, datosLosas) : [];
+    if (!ver.vigas && !ver.columnas && !verCim && !verPlacas && !losas.length) { setDiametros([]); return; }
     const separar = <T,>(r: Record<string, T>, malos: Set<string>, malo: boolean): Record<string, T> =>
       Object.fromEntries(Object.entries(r).filter(([k]) => malos.has(k) === malo));
+    // Las barras de las columnas y placas del primer piso bajan a su zapata (o cimiento corrido) con gancho, y llevan
+    // estribos bajo la base del modelo y dentro del apoyo (armado3d: estribosApoyo)
+    const apoyos = apoyosBase({ config: configCim, zapatas: zapatasCim, vigas: vigasCim }, ed, offsets);
+    const apoyosCol = { ...albDiseno?.apoyos, ...apoyos.columnas }, nivelBase = baseEdificio(ed).nivel;
     const refs = (malo: boolean) => refuerzoEdificio(ed, ver, separar(disenosVigas, fallan.vigas, malo), edicionesVigas, edicionesEstribos,
-      separar(armadoColumnas, fallan.columnas, malo), offsets);
+      separar(armadoColumnas, fallan.columnas, malo), offsets, apoyosCol);
     const g = new THREE.Group();
     const placas = verPlacas ? Object.entries(seccionesMuro).flatMap(([id, sec]) => {
       const [nivel, label] = id.split("|");
       const nv = ed.niveles.find((n) => n.nombre === nivel);
-      return nv && label && !id.startsWith("DIB|") ? refuerzoPlaca(id, label, nivel, sec, nv.z - nv.altura, nv.z, materialesMuro.fc, materialesMuro.fy) : [];
+      return nv && label && !id.startsWith("DIB|")
+        ? refuerzoPlaca(id, label, nivel, sec, nv.z - nv.altura, nv.z, materialesMuro.fc, materialesMuro.fy, nivel === nivelBase ? apoyos.placas[label] : undefined) : [];
     }) : [];
-    const buenos = [...refs(false), ...placas];
-    g.add(grupoArmado(buenos));
-    const cim = verCim ? refuerzoCimentacion(zapatasCim, vigasCim, resultadoCim!, configCim, baseEdificio(ed).z, columnasBase(ed, offsets), baseEdificio(ed).nivel ?? "") : [];
-    if (cim.length) g.add(grupoArmado(cim));
-    // Diámetros a la vista, de menor a mayor, para la leyenda
-    const usados = new Set([...buenos, ...cim].map((r) => diametro3D(r.diametro, r.db).nombre));
-    setDiametros(COLOR_DIAMETRO_3D.filter(([d]) => usados.has(d)).map(([d, , c]) => [d, c]));
+    // Albañilería, con el armado de columnas: sus columnas de confinamiento (salvo las del modelo cuyo armado de columna ya
+    // se ve), soleras y refuerzo horizontal
+    const conArmadoColumna = new Set(Object.keys(armadoColumnas).filter((id) => verFallas || !fallan.columnas.has(id)));
+    const albanileria = ver.columnas && albVigente ? refuerzoAlbanileria(albVigente, ed, offsets, conArmadoColumna, apoyos.columnas) : [];
+    const buenos = [...refs(false), ...placas, ...albanileria];
+    g.add(grupoArmado(buenos, undefined, realista));
+    const edC = useCimentacionStore.getState().edificioCim ?? ed;
+    const cim = verCim ? refuerzoCimentacion(zapatasCim, vigasCim, resultadoCim!, configCim, cotasCim3D({ config: configCim, zapatas: zapatasCim }, ed), columnasBase(edC, edC === ed ? offsets : {}), placasBase(edC), baseEdificio(ed).nivel ?? "") : [];
+    if (cim.length) g.add(grupoArmado(cim, undefined, realista));
+    if (losas.length) g.add(grupoArmado(losas, undefined, realista));
+    // Diámetros a la vista, de menor a mayor, para la leyenda (la vista realista no colorea por diámetro)
+    setDiametros(realista ? [] : diametrosALaVista([...buenos, ...cim, ...losas]));
     if (verFallas) g.add(grupoArmado(refs(true), tema === "oscuro" ? 0xfbbf24 : 0xf59e0b));
     c.armado = g;
     c.scene.add(c.armado);
   }, [ed, armado3D, filtro3D.vigas, filtro3D.columnas, disenosVigas, edicionesVigas, edicionesEstribos, armadoColumnas, offsets, tema, fallan, verFallas,
-      vis.armadoCimentacion, cimVigente, resultadoCim, configCim, zapatasCim, vigasCim, vis.armadoPlacas, filtro3D.muros, seccionesMuro, materialesMuro]); // eslint-disable-line react-hooks/exhaustive-deps
+      vis.armadoCimentacion, cimVigente, resultadoCim, configCim, zapatasCim, vigasCim, vis.armadoPlacas, filtro3D.muros, seccionesMuro, materialesMuro,
+      vis.armadoLosas, vis.losas, datosLosas, albVigente, albDiseno, realista]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Fuerzas en la base de un caso (CM, CV, SX, SY): las del motor, tal como entran al FEM de la cimentación
+  const [casoElegido, setCasoBase] = useState<CasoBase | "">("");
+  const casoBase = modo === "cimentacion" ? casoElegido : "";
+  const [cargasBase, setCargasBase] = useState<{ ed: unknown; datos: CargasBase } | null>(null);
+  const grupoBase = useRef<THREE.Group | null>(null);
+  useEffect(() => {
+    if (!casoBase || !ed || cargasBase?.ed === ed) return;
+    const edC = useCimentacionStore.getState().edificioCim;
+    const huellas = Object.fromEntries(columnasBase(edC ?? ed, edC ? {} : offsets).map((q) => [q.c.id, q.huella])) as Record<string, [number, number][]>;
+    backend.cimentacionCargasBase(huellas).then((datos) => setCargasBase({ ed, datos }))
+      .catch((e) => { useBeamStore.getState().setMensaje(`No se pudieron leer las fuerzas de la base: ${e instanceof Error ? e.message : String(e)}`); setCasoBase(""); });
+  }, [casoBase, ed]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const c = ctx.current;
+    if (!c) return;
+    if (grupoBase.current) { c.scene.remove(grupoBase.current); liberar(grupoBase.current); grupoBase.current = null; }
+    if (casoBase && ed && cargasBase?.ed === ed) {
+      grupoBase.current = grupoFuerzasBase(cargasBase.datos, casoBase, baseEdificio(ed).z);
+      c.scene.add(grupoBase.current);
+    }
+    c.invalidar();
+  }, [casoBase, cargasBase, ed]);
+  const sumaBase = casoBase && cargasBase?.ed === ed
+    ? cargasBase.datos.elementos.reduce((t, e) => { const v = e.casos[casoBase] ?? []; return [t[0] + (v[0] ?? 0), t[1] + (v[1] ?? 0), t[2] + (v[2] ?? 0)]; }, [0, 0, 0]) : null;
+  const sinFuerzas = !!sumaBase && !!casoBase && !cargasBase!.datos.elementos.some((e) => (e.casos[casoBase] ?? []).some((x) => Math.abs(x) > 1e-6));
+  const sinSigno = !sinFuerzas && (casoBase === "SX" || casoBase === "SY") && cargasBase?.ed === ed && !cargasBase.datos.sismo_con_signo[casoBase];
 
   /** Resalta la viga bajo el cursor y la viga activa manteniendo la geometría sólida 3D. */
   function recolorear() {
@@ -1176,7 +1056,7 @@ export function Vista3D() {
       const esActiva = modo === "vigas" && id === activa;
       const resaltada = esHover || esActiva;
       const mat = (o as THREE.Mesh).material as THREE.MeshLambertMaterial | THREE.LineBasicMaterial;
-      mat.color.setHex(esHover ? pal.hover : esActiva ? pal.activa : pal.viga);
+      mat.color.setHex(esHover ? pal.hover : esActiva ? pal.activa : (o.userData.colorBase as number | undefined) ?? pal.viga);
       // Modo transparente: la viga resaltada se ve opaca para destacarla
       // con el armado visible la viga resaltada sigue translúcida para no ocultar su acero
       const opac = (resaltada && !verArmado) || !translucido || o.userData.barra ? 1 : OPACIDAD_TRANSPARENTE.viga;
@@ -1199,30 +1079,35 @@ export function Vista3D() {
       });
     });
   }
-  useEffect(recolorear, [hover, activa, tema, vis.ext, translucido, verArmado, paletaColores, coloresPersonal, modo, elementoActivo]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(recolorear, [hover, activa, tema, ext, translucido, verArmado, paletaColores, coloresPersonal, modo, elementoActivo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="absolute inset-0 flex flex-col">
     <div ref={host} className="relative min-h-0 flex-1 overflow-hidden">
       <ViewCube mando={mando} />
-      {diametros.length > 0 && (
-        <div className="absolute bottom-1.5 left-1.5 z-10 flex flex-wrap items-center gap-x-2 gap-y-[2px] rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-[3px] text-[10px] text-[var(--sb-text)] shadow-sm">
-          {diametros.map(([d, c]) => (
-            <span key={d} className="flex items-center gap-1">
-              <span className="inline-block h-[3px] w-[14px] rounded-full" style={{ background: `#${c.toString(16).padStart(6, "0")}` }} />Ø{d}
-            </span>
-          ))}
+      {sumaBase && (
+        <div className="absolute left-1.5 top-1.5 z-10 rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-1 text-[10px] leading-[14px] text-[var(--sb-text)] shadow-sm">
+          <div className="font-semibold">Fuerzas sobre la cimentación · {casoBase}</div>
+          <div>ΣFx = {sumaBase[0].toFixed(1)} · ΣFy = {sumaBase[1].toFixed(1)} · ΣFz = {sumaBase[2].toFixed(1)} tonf</div>
+          <div className="flex gap-2">
+            {([["compresión", COLOR_BASE.compresion], ["tracción", COLOR_BASE.traccion], ["V", COLOR_BASE.cortante], ["M ⇉", COLOR_BASE.momento]] as const).map(([t, c]) => (
+              <span key={t} className="flex items-center gap-1"><span className="inline-block h-[3px] w-[12px] rounded-full" style={{ background: css(c) }} />{t}</span>
+            ))}
+          </div>
+          {sinFuerzas && <div className="text-[var(--sb-fail)]">{casoBase} sin fuerzas: el caso asignado está vacío en ETABS; reimporte</div>}
+          {sinSigno && <div className="text-[var(--sb-fail)]">{casoBase} sin signo (espectral en valor absoluto): reimporte de ETABS</div>}
         </div>
       )}
+      <LeyendaDiametros diametros={diametros} />
       {ed && (armado3D.vigas || armado3D.columnas || vis.armadoPlacas) && (
         <AvisoArmado vigas={armado3D.vigas ? {
           total: ed.vigas.length, disenadas: ed.vigas.filter((v) => disenosVigas[v.id_viga]).length, fallan: fallan.vigas.size,
           ocupado: ocupadoVigas, disenar: () => void useBeamStore.getState().disenarFaltantes(), boton: "Diseñar faltantes",
         } : null} columnas={armado3D.columnas ? {
-          total: ed.columnas.length, disenadas: ed.columnas.filter((c) => armadoColumnas[c.id]).length, fallan: fallan.columnas.size,
-          ocupado: ocupadoColumnas, boton: "Diseñar todas",
-          disenar: () => void useColumnStore.getState().disenarTodas().then((m) => useBeamStore.setState({ mensaje: m }))
-            .catch((e: unknown) => useBeamStore.setState({ mensaje: e instanceof Error ? e.message : String(e) })),
+          // Las de confinamiento de albañilería las diseña E.070: no cuentan aquí
+          ...(() => { const conf = idsConfinamiento(), cols = ed.columnas.filter((c) => !conf.has(c.id));
+            return { total: cols.length, disenadas: cols.filter((c) => armadoColumnas[c.id]).length }; })(),
+          fallan: fallan.columnas.size, ocupado: ocupadoColumnas, boton: "Diseñar todas", disenar: () => void disenarColumnas(),
         } : null} placas={vis.armadoPlacas ? (() => {
           // Piers del modelo (nivel|etiqueta) de concreto; armadas: las que tienen sección en el diseño de muros
           const piers = new Set(ed.placas.filter((p) => p.material !== "albanileria" && p.nivel).map((p) => `${p.nivel}|${p.label}`));
@@ -1252,18 +1137,29 @@ export function Vista3D() {
         </select>
       </label>
       <Separador />
-      <BotonHerramienta titulo={`Plano de trabajo: el nivel de la planta (${nivel}). Cambia con ▲ ▼ de la barra superior`} activo={vis.plano !== false}
+      <BotonHerramienta titulo={`Plano de trabajo (${nivel})`} activo={vis.plano !== false}
                         onClick={() => idVista && toggleVisibleVista(idVista, "plano")}>
-        <span className="flex items-center gap-1 px-0.5"><Square size={12} strokeWidth={1.6} />Plano</span>
+        <span className="flex items-center gap-1 px-0.5"><IcoPlanoTrabajo size={13} />Plano</span>
       </BotonHerramienta>
       <BotonHerramienta titulo="Etiquetas «NIVEL» con el nombre de cada piso del modelo" activo={vis.etNiveles !== false}
                         onClick={() => idVista && toggleVisibleVista(idVista, "etNiveles")}>
-        <span className="flex items-center gap-1 px-0.5"><Tag size={12} strokeWidth={1.6} />Niveles</span>
+        <span className="flex items-center gap-1 px-0.5"><IcoNivelMarca size={13} />Niveles</span>
       </BotonHerramienta>
+      <BotonHerramienta titulo="Vista realista" activo={realista}
+                        onClick={() => idVista && toggleVisibleVista(idVista, "realista")}>
+        <span className="flex items-center gap-1 px-0.5"><IcoRealista size={13} />Realista</span>
+      </BotonHerramienta>
+      {modo === "cimentacion" && <label className="flex items-center gap-1 px-0.5" title="Fuerzas de cada columna y placa sobre la cimentación en un caso, como entran al FEM: P, V y M">
+        Base
+        <select className="sb-input h-[19px] text-[10.5px]" value={casoBase} onChange={(e) => setCasoBase(e.target.value as CasoBase | "")}>
+          <option value="">—</option>
+          {(["CM", "CV", "SX", "SY"] as const).map((k) => <option key={k} value={k}>{k}</option>)}
+        </select>
+      </label>}
       <Separador />
       <BotonHerramienta titulo={aislar === "no" ? `Aislar el piso ${nivel} y sus columnas (el nivel de la planta)` : "Quitar el aislamiento: ver todo el modelo"}
                         activo={aislar !== "no"} onClick={() => setAislar(aislar === "no" ? "piso_columnas" : "no")}>
-        <span className="flex items-center gap-1 px-0.5"><Layers size={12} strokeWidth={1.6} />Aislar</span>
+        <span className="flex items-center gap-1 px-0.5"><IcoAislar size={13} />Aislar</span>
       </BotonHerramienta>
       <div ref={cintaFiltro} className="relative">
         <BotonHerramienta titulo="Filtro de materiales y de secciones" activo={menuFiltro || ocultos.materiales.length + ocultos.secciones.length > 0}
@@ -1300,9 +1196,9 @@ export function Vista3D() {
         )}
       </div>
       <div className="flex-1" />
-      <BotonHerramienta titulo="Caja de sección: recorta el modelo; arrastre las flechas azules de cada cara" activo={!!caja}
+      <BotonHerramienta titulo="Caja de sección" activo={!!caja}
                         onClick={() => (caja ? idVista && setCajaVista(idVista, null) : ajustarCaja())}>
-        <span className="flex items-center gap-1 px-0.5"><Box size={12} strokeWidth={1.6} />Caja de sección</span>
+        <span className="flex items-center gap-1 px-0.5"><IcoCajaSeccion size={13} />Caja de sección</span>
       </BotonHerramienta>
       <BotonHerramienta titulo="Ajustar la caja a todo el modelo" deshabilitado={!caja} onClick={ajustarCaja}>Ajustar</BotonHerramienta>
     </div>

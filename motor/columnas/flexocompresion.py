@@ -81,6 +81,10 @@ def demandas_unicas(combos: list[Combinacion]) -> list[Combinacion]:
     return out
 
 
+# Mx lo genera el sismo en Y y My el sismo en X (cargas.py): P-Mx con las combinaciones Y-Y y P-My con las X-X
+DIRECCION_DE_EJE = {"x": "Y", "y": "X"}
+
+
 def uniaxial(motor: MotorInteraccion, eje: str, combos: list[Combinacion],
              magnificado: Demanda, op: OpcionesDiseno,
              momentos: dict[str, tuple[float, float]] | None = None) -> ResultadoUniaxial:
@@ -88,7 +92,7 @@ def uniaxial(motor: MotorInteraccion, eje: str, combos: list[Combinacion],
     dg = diagramas(motor, eje, op.diagrama_pm)
     red = dg["reducido"]
     if op.uniaxial_por_direccion:
-        lista = [c for c in combos if c.direccion == eje.upper()]
+        lista = [c for c in combos if c.direccion == DIRECCION_DE_EJE[eje]]
     else:
         lista = demandas_unicas(combos)
     puntos = []
@@ -163,6 +167,8 @@ def biaxial(motor: MotorInteraccion, combos: list[Combinacion], magnificado: Dem
         filas.append(Demanda(c.etiqueta, c.Pu, mx, my))
     if magnificado is not None:
         filas.append(magnificado)
+    if op.criterio_dc not in (CriterioDC.BRESLER, CriterioDC.P_CONSTANTE):     # todas las combinaciones a la vez
+        motor.dc_superficies(np.array([f.P for f in filas]), np.array([f.Mx for f in filas]), np.array([f.My for f in filas]))
     for f in filas:
         if op.criterio_dc == CriterioDC.BRESLER:
             f.dc = _dc_bresler(motor, f, dx, dy, op.bresler_po_reducido)

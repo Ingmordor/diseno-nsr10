@@ -7,10 +7,13 @@ Respuesta:  {"id": 1, "result": {...}}  |  {"id": 1, "error": {"mensaje": "...",
 
 Métodos: ping, config_default, cargar_modelo, disenar_viga, disenar_grupo, disenar_todo, enviar_autocad,
 etabs_detectar, etabs_casos, autocad_estilos, config_columnas_default, disenar_columna, disenar_columnas,
-enviar_autocad_columnas, exportar_dxf, exportar_dxf_columnas, muros_lista, muro_seccion, disenar_muro, muro_curva_mc,
+enviar_autocad_columnas, exportar_dxf, exportar_dxf_columnas, columnas_sin_diseno, muros_lista, muro_seccion, disenar_muro, muro_curva_mc,
 muro_enviar_sap, muro_cargas_etabs, enviar_autocad_muros, exportar_dxf_muros,
 muro_seccion_libre, muro_proponer, muro_geometria, proponer_transversal_columna, cimentacion_config_default, cimentacion_proponer,
-cimentacion_verificar, cimentacion_optimizar.
+cimentacion_verificar, cimentacion_optimizar, cimentacion_cargas_base, cimentacion_importar_etabs,
+restaurar_modelo_cimentacion, losas_config_default, losas_iniciales, losas_verificar,
+enviar_autocad_losas, exportar_dxf_losas, albanileria_config_default, albanileria_disenar, enviar_autocad_albanileria,
+exportar_dxf_albanileria, escaleras_config_default, escaleras_disenar, enviar_autocad_escaleras, exportar_dxf_escaleras.
 
 Uso:
     python -m motor.ipc_server                     # modo servidor (lo lanza Electron)
@@ -35,7 +38,7 @@ from .etabs.fuentes import RUTA_ULTIMO_MODELO, FuenteEtabs, obtener_fuente
 from .columnas_engine import armado_3d, disenar_columna, disenar_columnas, resumen_columna, seccion_columna
 from .etabs.schemas import (ConfiguracionArmado, ConfiguracionColumnas, EdificioDTO, TramoContinuoDTO,
                             VigaContinuaInputDTO, VigaEdificioDTO)
-from .viga_engine import disenar_viga_continua, generar_dxf_viga, generar_plano_autocad, leer_estilos_autocad
+from .viga_engine import agregar_losas, agregar_suspension, disenar_viga_continua, generar_dxf_viga, generar_plano_autocad, leer_estilos_autocad, resumen_portico, resumen_porticos
 
 VERSION_IPC = "1.0.0"
 
@@ -45,6 +48,7 @@ class ServidorIPC:
 
     def __init__(self) -> None:
         self.edificio: Optional[EdificioDTO] = None
+        self.edificio_cim: Optional[EdificioDTO] = None   # modelo de ETABS solo para la cimentación (muros discretizados)
         self.cache: Dict[str, Dict[str, Any]] = {}
         self.cache_col: Dict[str, Dict[str, Any]] = {}
         # Avance de los diseños largos: (hechos, total, texto); el bucle del servidor lo manda como evento
@@ -53,13 +57,14 @@ class ServidorIPC:
             "ping": self.ping, "config_default": self.config_default, "cargar_modelo": self.cargar_modelo,
             "restaurar_modelo": self.restaurar_modelo,
             "disenar_viga": self.disenar_viga, "disenar_grupo": self.disenar_grupo,
+            "validar_modelo_auxiliar": self.validar_modelo_auxiliar,
             "disenar_todo": self.disenar_todo, "enviar_autocad": self.enviar_autocad,
             "etabs_detectar": self.etabs_detectar, "etabs_casos": self.etabs_casos,
             "autocad_estilos": self.autocad_estilos, "config_columnas_default": self.config_columnas_default,
             "disenar_columna": self.disenar_columna, "disenar_columnas": self.disenar_columnas,
             "seccion_columna": self.seccion_columna,
             "enviar_autocad_columnas": self.enviar_autocad_columnas, "exportar_dxf": self.exportar_dxf,
-            "exportar_dxf_columnas": self.exportar_dxf_columnas,
+            "exportar_dxf_columnas": self.exportar_dxf_columnas, "columnas_sin_diseno": self.columnas_sin_diseno,
             "enviar_autocad_vigas": self.enviar_autocad_vigas, "exportar_dxf_vigas": self.exportar_dxf_vigas,
             # Muros (placas): solo se usan en «Diseño: Placas»
             "muros_lista": self.muros_lista, "muro_seccion": self.muro_seccion, "disenar_muro": self.disenar_muro,
@@ -72,10 +77,30 @@ class ServidorIPC:
             "cimentacion_proponer": self.cimentacion_proponer, "cimentacion_verificar": self.cimentacion_verificar,
             "cimentacion_optimizar": self.cimentacion_optimizar,
             "cimentacion_exportar_safe": self.cimentacion_exportar_safe,
+            "cimentacion_cargas_base": self.cimentacion_cargas_base,
+            "cimentacion_importar_etabs": self.cimentacion_importar_etabs,
+            "cimentacion_discretizar_muros": self.cimentacion_discretizar_muros,
+            "restaurar_modelo_cimentacion": self.restaurar_modelo_cimentacion,
             "enviar_autocad_cimentacion": self.enviar_autocad_cimentacion, "exportar_dxf_cimentacion": self.exportar_dxf_cimentacion,
+            # Losas (planta del nivel)
+            "losas_config_default": self.losas_config_default, "losas_iniciales": self.losas_iniciales,
+            "losas_verificar": self.losas_verificar,
+            "enviar_autocad_losas": self.enviar_autocad_losas, "exportar_dxf_losas": self.exportar_dxf_losas,
+            "cad_importar": self.cad_importar,
+            # Albañilería confinada (E.070): solo con una dirección declarada de albañilería
+            "albanileria_config_default": self.albanileria_config_default, "albanileria_disenar": self.albanileria_disenar,
+            "enviar_autocad_albanileria": self.enviar_autocad_albanileria, "exportar_dxf_albanileria": self.exportar_dxf_albanileria,
+            # Escaleras (E.060): tramos definidos a mano, sin el modelo
+            "escaleras_config_default": self.escaleras_config_default, "escaleras_disenar": self.escaleras_disenar,
+            "enviar_autocad_escaleras": self.enviar_autocad_escaleras, "exportar_dxf_escaleras": self.exportar_dxf_escaleras,
         }
 
     # Utilidades
+    def _modelo_cim(self) -> EdificioDTO:
+        """Modelo de la cimentación: el de ETABS con los muros discretizados si se importó (solo para la cimentación);
+        si no, el principal."""
+        return getattr(self, "edificio_cim", None) or self._modelo()
+
     def _modelo(self) -> EdificioDTO:
         if self.edificio is None:
             self.cargar_modelo({"fuente": "demo"})
@@ -99,6 +124,13 @@ class ServidorIPC:
             or params.get("sistema_x" if viga.direccion == "X" else "sistema_y")
         if sistema:
             base["sistema_estructural"] = sistema
+        # Tramos de este pórtico marcados a mano para diseñarse solo por gravedad
+        base["tramos_gravedad"] = [int(k) for k in (params.get("tramos_gravedad") or {}).get(viga.id_viga, [])]
+        # Tramos con torsión de equilibrio (los demás, de compatibilidad: la de defecto)
+        base["tramos_torsion_equilibrio"] = [int(k) for k in (params.get("tramos_torsion_equilibrio") or {}).get(viga.id_viga, [])]
+        # Apoyos anchos donde el usuario decidió que el acero pase o se ancle (los demás siguen a «Placas interiores»)
+        base["continuidad_apoyos"] = {str(k): {c: bool(v) for c, v in (d or {}).items() if c in ("corrida", "bastones")}
+                                      for k, d in ((params.get("continuidad_apoyos") or {}).get(viga.id_viga) or {}).items()}
         return ConfiguracionArmado.from_dict({**ConfiguracionArmado().to_dict(), **base})
 
     # Métodos
@@ -118,11 +150,28 @@ class ServidorIPC:
                                 usar_corregido_axiales=bool(p.get("usar_corregido_axiales", False)),
                                 metodo_gravedad=p.get("metodo_gravedad") or "modificadores_ea",
                                 factor_axial_columnas=float(p.get("factor_axial_columnas") or 100.0),
-                                factor_axial_muros=float(p.get("factor_axial_muros") or 100.0))
+                                factor_axial_muros=float(p.get("factor_axial_muros") or 100.0),
+                                ruta_articulado_usuario=p.get("ruta_articulado_usuario") or None,
+                                ruta_axial_usuario=p.get("ruta_axial_usuario") or None)
         self.edificio = fuente.cargar()
+        self.edificio_cim = None
+        # Los casos de esta importación (CM, CV, SX, SY): la del modelo para la cimentación usa los mismos
+        self.edificio.info = {**(self.edificio.info or {}), "opciones_importacion": {
+            k: p.get(k) for k in ("casos_asignados", "casos_columnas", "combo_envolvente", "combo_servicio") if p.get(k)}}
         self.cache.clear()
         self.cache_col.clear()
         return self.edificio.to_dict()
+
+    @staticmethod
+    def validar_modelo_auxiliar(p: Dict[str, Any]) -> Dict[str, Any]:
+        """Un modelo auxiliar elegido por el usuario: que exista, sea .EDB y no sea el modelo original (`base`). La
+        apertura en ETABS y la comprobación de que sea copia del modelo se hacen al importar."""
+        from .etabs.oapi.modelos_auxiliares import validar_ruta_modelo_usuario
+        try:
+            ruta = validar_ruta_modelo_usuario(p.get("ruta") or "", p.get("base") or "", p.get("nombre") or "modelo auxiliar")
+            return {"ok": True, "ruta": ruta, "mensaje": ""}
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "ruta": p.get("ruta") or "", "mensaje": str(exc)}
 
     def restaurar_modelo(self, p: Dict[str, Any]) -> Dict[str, Any]:
         """Modelo guardado en un proyecto: no hace falta ETABS."""
@@ -153,6 +202,8 @@ class ServidorIPC:
                                         incluir_detallado=bool(p.get("incluir_detallado", True)),
                                         armado_fijo=p.get("armado_fijo") or None)
         payload["id_viga"] = viga.id_viga
+        agregar_losas(payload, self._modelo(), viga)
+        agregar_suspension(payload, self._modelo(), [viga])
         self.cache[viga.id_viga] = payload
         return payload
 
@@ -164,34 +215,83 @@ class ServidorIPC:
         payload = disenar_viga_continua(dto, config=self._config_para(base, p), armado_fijo=p.get("armado_fijo") or None)
         payload["id_viga"] = base.id_viga
         payload["grupo"] = [v.id_viga for v in vigas]
+        agregar_losas(payload, self._modelo(), base)
+        agregar_suspension(payload, self._modelo(), vigas)
         for v in vigas:
             self.cache[v.id_viga] = payload
         return payload
 
     def disenar_todo(self, p: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Diseña todos los pórticos; los de un grupo típico (`grupos`: listas de ids) comparten un diseño con su envolvente."""
+        """Diseña todos los pórticos (o solo `ids`, p. ej. los de un nivel); los de un grupo típico (`grupos`: listas de
+        ids) comparten un diseño con su envolvente, así que un pórtico pedido trae a su grupo completo."""
         modelo = self._modelo()
         grupo_de = {i: g for g in (p.get("grupos") or []) if len(g) > 1 for i in g}
-        resumen: Dict[str, Dict[str, Any]] = {}
-        for v in modelo.vigas:
-            if self.avisar:
-                self.avisar(len(resumen), len(modelo.vigas), f"Pórtico {v.label} ({v.nivel})")
-            if v.id_viga in resumen:
+        pedidos = set(p.get("ids") or [])
+        vigas = [v for v in modelo.vigas
+                 if not pedidos or any(i in pedidos for i in grupo_de.get(v.id_viga, [v.id_viga]))]
+        # Una tarea por pórtico o grupo típico (con su envolvente)
+        tareas: List[tuple] = []
+        vistos: set = set()
+        for v in vigas:
+            if v.id_viga in vistos:
                 continue
             ids = grupo_de.get(v.id_viga, [v.id_viga])
+            vistos.update(ids)
             try:
                 dto = envolvente_grupo([modelo.viga(i).viga for i in ids]) if len(ids) > 1 else v.viga
-                pl = disenar_viga_continua(dto, config=self._config_para(v, p), incluir_detallado=False)
-                rv = pl["resumen_diseno"]["resumen_verificaciones"]
-                fila = {"aprobado": pl["resumen_diseno"]["aprobado"], "fallan": rv["fallan"], "total": rv["total"],
-                        "advertencias": len(pl["resumen_diseno"]["advertencias"]),
-                        "corridas": {c: pl["resumen_diseno"]["corridas"][c]["texto"] for c in ("sup", "inf")}}
-            except Exception as exc:
-                fila = {"aprobado": False, "error": str(exc)}
-            resumen.update({i: {"id_viga": i, **fila} for i in ids})
+                tareas.append((ids, v, dto, self._config_para(v, p)))
+            except Exception as exc:   # noqa: BLE001
+                tareas.append((ids, v, None, str(exc)))
+        filas = self._porticos_en_paralelo(tareas, len(vigas))
+        if filas is None:
+            filas = []
+            for k, (ids, v, dto, cfg) in enumerate(tareas):
+                if self.avisar:
+                    self.avisar(sum(len(t[0]) for t in tareas[:k]), len(vigas), f"Pórtico {v.label} ({v.nivel})")
+                filas.append(resumen_portico(dto, cfg) if dto is not None else {"aprobado": False, "error": cfg})
+        resumen = {i: {"id_viga": i, **fila} for (ids, _, _, _), fila in zip(tareas, filas) for i in ids}
         if self.avisar:
-            self.avisar(len(modelo.vigas), len(modelo.vigas), "")
-        return [resumen[v.id_viga] for v in modelo.vigas]
+            self.avisar(len(vigas), len(vigas), "")
+        return [resumen[v.id_viga] for v in vigas]
+
+    # Desde este número de pórticos conviene repartir «Diseñar todo» entre procesos (~35 ms por pórtico en serie; abrir
+    # los procesos cuesta ~1.5 s, y ya abiertos, por columnas o un diseño anterior, rinde desde pocos pórticos)
+    MIN_PORTICOS_PARALELO = 40
+    MIN_PORTICOS_PROCESOS_ABIERTOS = 8
+
+    def _porticos_en_paralelo(self, tareas: List[tuple], total: int) -> Optional[List[Dict[str, Any]]]:
+        """Filas de «Diseñar todo» repartidas en lotes entre los procesos de trabajo (los mismos de columnas). None si no
+        conviene o si los procesos fallan: se diseña en serie, con el mismo resultado."""
+        from . import paralelo
+        n = paralelo.procesos_disponibles()
+        validas = [k for k, t in enumerate(tareas) if t[2] is not None]
+        minimo = self.MIN_PORTICOS_PROCESOS_ABIERTOS if paralelo.abierto(n) else self.MIN_PORTICOS_PARALELO
+        if n < 2 or len(validas) < minimo:
+            return None
+        n_lotes = min(len(validas), 4 * n)            # lotes chicos: el avance se ve y la carga se equilibra
+        lotes = [validas[i::n_lotes] for i in range(n_lotes)]
+        filas: List[Optional[Dict[str, Any]]] = [None] * len(tareas)
+        for k, t in enumerate(tareas):
+            if t[2] is None:
+                filas[k] = {"aprobado": False, "error": t[3]}
+        try:
+            from concurrent.futures import as_completed
+            with paralelo.en_uso(n) as pool:
+                futuros = {pool.submit(resumen_porticos, [(tareas[k][2], tareas[k][3]) for k in lote]): lote for lote in lotes}
+                hecho = 0
+                if self.avisar:
+                    self.avisar(0, total, f"Diseñando {total} pórticos en {n} procesos")
+                for f in as_completed(futuros):
+                    lote = futuros[f]
+                    for k, fila in zip(lote, f.result()):
+                        filas[k] = fila
+                        hecho += len(tareas[k][0])
+                    if self.avisar:
+                        self.avisar(hecho, total, f"Pórticos diseñados: {hecho} de {total}")
+        except Exception:   # noqa: BLE001 — sin procesos (entorno restringido, proceso caído): en serie
+            paralelo.cerrar()
+            return None
+        return [f for f in filas if f is not None] if all(f is not None for f in filas) else None
 
     # Columnas
     def config_columnas_default(self, _p: Dict[str, Any]) -> Dict[str, Any]:
@@ -226,14 +326,25 @@ class ServidorIPC:
         """Todas las columnas (o las de un nivel): resumen y armado 3D; el detalle queda en caché."""
         cfg = ConfiguracionColumnas.from_dict(p.get("config_columnas"))
         out = disenar_columnas(self._modelo(), cfg, p.get("nivel") or None, p.get("armados"), p.get("adicionales"), p.get("grupo") or None, p.get("estribos"), self.avisar,
-                                malla=bool(p.get("malla", False)))   # la app solo recibe resumen y armado 3D: sin puntos de dibujo
+                                malla=bool(p.get("malla", False)), excluir=p.get("excluir"))   # la app solo recibe resumen y armado 3D: sin puntos de dibujo
         self.cache_col.update(out["resultados"])
         return {"resumen": out["resumen"], "errores": out["errores"],
                 "armado3d": {k: armado_3d(r) for k, r in out["resultados"].items()}}
 
+    def columnas_sin_diseno(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Ids pedidos sin diseño en esta sesión del motor (p. ej. tras abrir un proyecto): la app los diseña antes de dibujar."""
+        return {"faltan": [i for i in (p.get("ids") or []) if i not in self.cache_col]}
+
+    def _resultados_columnas(self, ids: List[str]) -> List[Dict[str, Any]]:
+        """Resultados en caché de las columnas pedidas; si falta alguna, error con sus nombres (nunca un cuadro incompleto)."""
+        faltan = [i for i in ids if i not in self.cache_col]
+        if faltan:
+            raise ValueError(f"Columnas sin diseño en esta sesión: {', '.join(faltan[:8])}{'…' if len(faltan) > 8 else ''}. Diséñelas antes de dibujar.")
+        return [self.cache_col[i] for i in ids]
+
     def enviar_autocad_columnas(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .cad.autocad_columna_engine import generar_plano_columnas
-        resultados = [self.cache_col[i] for i in (p.get("ids") or []) if i in self.cache_col]
+        resultados = self._resultados_columnas(list(p.get("ids") or [])) if not p.get("resultados") else []
         if p.get("resultados"):
             resultados = list(p["resultados"])
         if not resultados:
@@ -243,7 +354,7 @@ class ServidorIPC:
     def exportar_dxf_columnas(self, p: Dict[str, Any]) -> Dict[str, Any]:
         """Cuadro de columnas como texto .dxf, sin AutoCAD."""
         from .cad.autocad_columna_engine import generar_dxf_columnas
-        resultados = list(p["resultados"]) if p.get("resultados") else [self.cache_col[i] for i in (p.get("ids") or []) if i in self.cache_col]
+        resultados = list(p["resultados"]) if p.get("resultados") else self._resultados_columnas(list(p.get("ids") or []))
         if not resultados:
             raise ValueError("No hay columnas diseñadas para exportar; diseñe las columnas primero.")
         return generar_dxf_columnas(resultados, p.get("estilos_cad"), niveles=self._niveles())
@@ -266,21 +377,23 @@ class ServidorIPC:
 
     def cimentacion_exportar_safe(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .cimentacion_engine import cimentacion_exportar_safe
-        return cimentacion_exportar_safe(self._modelo(), p)
+        return cimentacion_exportar_safe(self._modelo_cim(), p)
 
     def enviar_autocad_cimentacion(self, p: Dict[str, Any]) -> Dict[str, Any]:
-        """Plano de cimentación en el AutoCAD abierto: el mismo que la app muestra con «Mostrar: Plano»."""
+        """Hoja de cimentación (planta y vigas) o de un pórtico en el AutoCAD abierto: la misma que muestra la app."""
         from .cad.autocad_cimentacion_engine import generar_plano_cimentacion
-        if not p.get("plano"):
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
             raise ValueError("Verifique la cimentación antes de dibujar su plano.")
-        return generar_plano_cimentacion(p["plano"], p.get("estilos_cad"))
+        return generar_plano_cimentacion(planos, p.get("estilos_cad"), tipo=str(p.get("tipo") or "cimentacion"))
 
     def exportar_dxf_cimentacion(self, p: Dict[str, Any]) -> Dict[str, Any]:
-        """Plano de cimentación como texto .dxf, sin AutoCAD."""
+        """Hoja de cimentación o de un pórtico como texto .dxf, sin AutoCAD."""
         from .cad.autocad_cimentacion_engine import generar_dxf_cimentacion
-        if not p.get("plano"):
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
             raise ValueError("Verifique la cimentación antes de exportar su plano.")
-        return generar_dxf_cimentacion(p["plano"], p.get("estilos_cad"))
+        return generar_dxf_cimentacion(planos, p.get("estilos_cad"), tipo=str(p.get("tipo") or "cimentacion"))
 
     # Muros
     def muros_lista(self, _p: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -288,12 +401,18 @@ class ServidorIPC:
         return muros_del_edificio(self._modelo())
 
     def muro_seccion(self, p: Dict[str, Any]) -> Dict[str, Any]:
-        """Sección del pier con armado automático (y cargas de ejemplo si no hay ETABS)."""
-        from .muros_engine import _altura_sobre, _json, cargas_demo, seccion_muro
+        """Sección del pier con armado automático y sus cargas: las del modelo importado (fuerzas por caso del pier) o,
+        si no las trae, de ejemplo."""
+        from .muros_engine import (_altura_muro, _altura_piso, _json, alturas_en_muro, cargas_demo, cargas_modelo,
+                                   desplazamiento_modelo, ec_muro, fc_muro, seccion_muro, vigas_perpendiculares)
         ed = self._modelo()
         sec = seccion_muro(ed, p["id"], p.get("armado"), p.get("angulo"), p.get("materiales"))
         nivel = p["id"].split("|", 1)[0]
-        return _json({"seccion": sec.to_dict(), "cargas_demo": cargas_demo(ed, p["id"], sec), "hm": _altura_sobre(ed, nivel)})
+        return _json({"seccion": sec.to_dict(), "cargas_modelo": cargas_modelo(ed, p["id"]),
+                      "cargas_demo": cargas_demo(ed, p["id"], sec), "hm": _altura_muro(ed, p["id"].split("|", 1)[1]),
+                      "hu": _altura_piso(ed, nivel), "desplazamiento": desplazamiento_modelo(ed, p["id"].split("|", 1)[1]),
+                      "fc": fc_muro(ed, p["id"]), "Ec": ec_muro(ed, p["id"]), "vigas_perpendiculares": vigas_perpendiculares(ed, p["id"], sec),
+                      **alturas_en_muro(ed, p["id"].split("|", 1)[1], nivel)})
 
     def muro_seccion_libre(self, p: Dict[str, Any]) -> Dict[str, Any]:
         """Sección dibujada en la app: sus paños con armado automático (sin ETABS)."""
@@ -318,7 +437,8 @@ class ServidorIPC:
 
     def muro_curva_mc(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .muros_engine import curva_mc
-        return curva_mc(p["seccion"], p.get("materiales") or {}, float(p.get("P", 0.0)), float(p.get("theta", 0.0)))
+        return curva_mc(p["seccion"], p.get("materiales") or {}, float(p.get("P", 0.0)), float(p.get("theta", 0.0)),
+                        p.get("n"), p.get("phi_max"))
 
     def muro_enviar_sap(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .muros_engine import enviar_sap
@@ -326,7 +446,8 @@ class ServidorIPC:
 
     def muro_cargas_etabs(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .muros_engine import cargas_etabs
-        return cargas_etabs(p["id"], p.get("combos"))
+        op = (self.edificio.info or {}).get("opciones_importacion") or {} if self.edificio else {}
+        return cargas_etabs(p["id"], op.get("casos_columnas") or op.get("casos_asignados"))
 
     # Cimentación: params = {modelo, config, huellas, diametros_llegada}
     def cimentacion_config_default(self, _p: Dict[str, Any]) -> Dict[str, Any]:
@@ -335,15 +456,147 @@ class ServidorIPC:
 
     def cimentacion_proponer(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .cimentacion_engine import cimentacion_proponer
-        return cimentacion_proponer(self._modelo(), p)
+        return cimentacion_proponer(self._modelo_cim(), p)
+
+    def cimentacion_importar_etabs(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Modelo de ETABS solo para la cimentación (el abierto o el .EDB indicado): una copia del principal con los muros
+        discretizados, responsabilidad del usuario. Trae la base: columnas (con su nudo y su punto de inserción), placas y
+        las reacciones de cada nudo de la base de los muros, con el sismo firmado por el modo dominante. No toca el modelo
+        principal ni su caché."""
+        from .etabs.fuentes import FuenteEtabs
+        op = dict((self._modelo().info or {}).get("opciones_importacion") or {})
+        fuente = FuenteEtabs(ruta_modelo=p.get("ruta") or None, ruta_cache=None, casos_asignados=op.get("casos_asignados"),
+                             casos_columnas=op.get("casos_columnas"))
+        fuente.reacciones_muros = True
+        self.edificio_cim = fuente.cargar()
+        return self.edificio_cim.to_dict()
+
+    def cimentacion_discretizar_muros(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Modelo para la cimentación con los muros divididos físicamente en paños de ``tam`` (m, 0.50 por defecto): una
+        copia del modelo abierto en ETABS (o del importado, si ETABS no está abierto) junto al original, analizada en una
+        instancia aparte; trae la reacción de cada nudo de la base de los muros, con el sismo firmado por el modo
+        dominante. El modelo original no se toca; reemplaza el modelo de la cimentación."""
+        from .etabs.fuentes import FuenteEtabs
+        from .etabs.oapi.muros_discretizados import TAM_DEFECTO, generar_modelo_muros_discretizados
+        info = dict(self._modelo().info or {})
+        op = dict(info.get("opciones_importacion") or {})
+        fuente = FuenteEtabs()
+        abierto = fuente.modelo_abierto() if fuente.disponible() else None
+        importado = str(info.get("archivo") or "") or None
+        igual = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))  # noqa: E731
+        if abierto and importado and not igual(abierto, importado):
+            raise RuntimeError(f"ETABS tiene abierto «{os.path.basename(abierto)}», pero la app importó «{os.path.basename(importado)}»: "
+                               "abra en ETABS el modelo importado.")
+        ruta = abierto or (importado if importado and os.path.isfile(importado) else None)
+        if not ruta:
+            raise RuntimeError("Abra en ETABS el modelo importado para discretizar sus muros.")
+        edificio, resumen = generar_modelo_muros_discretizados(ruta, float(p.get("tam") or TAM_DEFECTO),
+                                                               op.get("casos_columnas"), op.get("casos_asignados"))
+        self.edificio_cim = edificio
+        return {"edificio": edificio.to_dict(), "resumen": resumen}
+
+    def restaurar_modelo_cimentacion(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """El modelo de la cimentación guardado en el proyecto (o ninguno: vuelve a usar el principal)."""
+        self.edificio_cim = EdificioDTO.from_dict(p["edificio"]) if p.get("edificio") else None
+        return {"cargado": self.edificio_cim is not None}
+
+    def cimentacion_cargas_base(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Fuerzas de la base por caso, como entran al FEM de la cimentación (para el 3D)."""
+        from .cimentacion_engine import cimentacion_cargas_base
+        return cimentacion_cargas_base(self._modelo_cim(), p)
 
     def cimentacion_verificar(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .cimentacion_engine import cimentacion_verificar
-        return cimentacion_verificar(self._modelo(), p)
+        return cimentacion_verificar(self._modelo_cim(), p)
 
     def cimentacion_optimizar(self, p: Dict[str, Any]) -> Dict[str, Any]:
         from .cimentacion_engine import cimentacion_optimizar
-        return cimentacion_optimizar(self._modelo(), p)
+        return cimentacion_optimizar(self._modelo_cim(), p)
+
+    # Losas: params = {modelo: {nivel, panos, secciones, cargas…}, config}
+    def losas_config_default(self, _p: Dict[str, Any]) -> Dict[str, Any]:
+        from .etabs.schemas import ConfiguracionLosas
+        return ConfiguracionLosas().to_dict()
+
+    def losas_iniciales(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Paños de un nivel a partir de las losas del modelo (sección, dirección y cargas de ETABS)."""
+        from .losas_engine import losas_iniciales
+        return losas_iniciales(self._modelo(), p)
+
+    def losas_verificar(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Análisis por elementos finitos del nivel y diseño de sus franjas."""
+        from .losas_engine import losas_verificar
+        return losas_verificar(self._modelo(), p)
+
+    def cad_importar(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Plano de arquitectura (.dxf o .dwg) por capas, en metros, para calcarlo bajo la planta de losas."""
+        from .cad.importar_plano import leer_plano_cad
+        return leer_plano_cad(str(p.get("ruta") or ""), str(p.get("unidades") or "auto"))
+
+    def enviar_autocad_losas(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Plano de losas del nivel en el AutoCAD abierto: el mismo que muestra «Plano» en la app."""
+        from .cad.autocad_cimentacion_engine import generar_plano_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Diseñe las losas del nivel antes de dibujar su plano.")
+        return generar_plano_cimentacion(planos, p.get("estilos_cad"), tipo="losas")
+
+    def exportar_dxf_losas(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        from .cad.autocad_cimentacion_engine import generar_dxf_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Diseñe las losas del nivel antes de exportar su plano.")
+        return generar_dxf_cimentacion(planos, p.get("estilos_cad"), tipo="losas")
+
+    # Albañilería: params = {config, direcciones, cimentacion: {qadm, hr}, areas, ajustes}
+    def albanileria_config_default(self, _p: Dict[str, Any]) -> Dict[str, Any]:
+        from .albanileria_engine import albanileria_config_default
+        return albanileria_config_default()
+
+    def albanileria_disenar(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Muros de albañilería del edificio con sus columnas de confinamiento, soleras y cimientos corridos."""
+        from .albanileria_engine import albanileria_disenar
+        return albanileria_disenar(self._modelo(), p)
+
+    def enviar_autocad_albanileria(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Planos de albañilería en el AutoCAD abierto: los mismos que muestra «Plano» en la app."""
+        from .cad.autocad_cimentacion_engine import generar_plano_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Diseñe los muros de albañilería antes de dibujar su plano.")
+        return generar_plano_cimentacion(planos, p.get("estilos_cad"), tipo="albanileria")
+
+    def exportar_dxf_albanileria(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        from .cad.autocad_cimentacion_engine import generar_dxf_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Diseñe los muros de albañilería antes de exportar su plano.")
+        return generar_dxf_cimentacion(planos, p.get("estilos_cad"), tipo="albanileria")
+
+    # Escaleras: params = {config, escaleras: [...]}; no usan el modelo
+    def escaleras_config_default(self, _p: Dict[str, Any]) -> Dict[str, Any]:
+        from .escaleras_engine import escaleras_config_default
+        return escaleras_config_default()
+
+    def escaleras_disenar(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Tramos de escalera: metrado, análisis, acero, corte, anclajes y cimiento del arranque."""
+        from .escaleras_engine import escaleras_disenar
+        return escaleras_disenar(p)
+
+    def enviar_autocad_escaleras(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        """Detalle de escaleras en el AutoCAD abierto: el mismo que muestra «Plano» en la app."""
+        from .cad.autocad_cimentacion_engine import generar_plano_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Defina una escalera antes de dibujar su plano.")
+        return generar_plano_cimentacion(planos, p.get("estilos_cad"), tipo="escaleras")
+
+    def exportar_dxf_escaleras(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        from .cad.autocad_cimentacion_engine import generar_dxf_cimentacion
+        planos = p.get("planos") or p.get("plano")
+        if not planos:
+            raise ValueError("Defina una escalera antes de exportar su plano.")
+        return generar_dxf_cimentacion(planos, p.get("estilos_cad"), tipo="escaleras")
 
     def enviar_autocad(self, p: Dict[str, Any]) -> Dict[str, Any]:
         payload = p.get("payload") or self.cache.get(p.get("id_viga", ""))

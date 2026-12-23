@@ -175,6 +175,10 @@ class SeccionAreaModelo(_Serializable):
     espesor_render: float = 0.0       # m, espesor usado para extruir
     espesor_estimado: bool = False    # True si el espesor de render se dedujo del nombre
     modificadores: List[float] = field(default_factory=list)
+    tipo_losa: int = 0                # eSlabType: 0 losa, 1 ábaco, 2 rígida, 3 nervada, 4 reticular, 5 platea, 6 zapata
+    # Losa nervada: {h, hf, bw_sup, bw_inf, s, direccion} en m; direccion = eje local (1 o 2) paralelo a los nervios
+    nervios: Dict[str, float] = field(default_factory=dict)
+    una_direccion: bool = False       # losa que reparte su carga en una dirección (la del eje local 1 del área)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +247,12 @@ class BarraModelo(_Serializable):
     pier: Optional[str] = None
     spandrel: Optional[str] = None
     extruido: Optional[ExtruidoFrame] = None
+    # Cargas de gravedad asignadas, por patrón: uniforme equivalente (total / longitud), tonf/m hacia abajo
+    cargas: Dict[str, float] = field(default_factory=dict)
+    # Las mismas con su posición, para el modelo analítico: [patrón, desde, hasta, w desde, w hasta] (m desde el nudo I,
+    # tonf/m hacia abajo) y las puntuales [patrón, distancia, P] (tonf)
+    cargas_tramos: List[List[Any]] = field(default_factory=list)
+    cargas_puntuales: List[List[Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -277,6 +287,11 @@ class AreaModelo(_Serializable):
     y2: Optional[float] = None
     longitud: float = 0.0             # Longitud del muro en planta
     extruido: Optional[ExtruidoArea] = None
+    # Losas: ángulo del eje local 1 con +X (grados), carga uniforme de gravedad por patrón (tonf/m² hacia abajo) y
+    # bordes con el momento liberado (edge release; borde k va del vértice k al k + 1, desde 0)
+    angulo_local: float = 0.0
+    cargas: Dict[str, float] = field(default_factory=dict)
+    bordes_liberados: List[int] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +303,7 @@ class PatronCarga(_Serializable):
     nombre: str
     tipo: str
     tipo_etabs: int = 0
+    peso_propio: float = 0.0          # multiplicador de peso propio del patrón
 
 
 @dataclass
@@ -430,8 +446,23 @@ class FuerzasModelo(_Serializable):
     casos_columnas: Dict[str, str] = field(default_factory=dict)   # {"CM": "Dead+SCM", "CV": "Live", ...}
     # Piers: fuerza por caso de servicio en la base (Bottom) de cada piso, {"nivel|pier": {"CM": [P,V2,V3,T,M2,M3]}}
     piers_casos: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
+    # Cortante de entrepiso del sismo de cada dirección en la base del piso (tonf): {"nivel": {"X": V, "Y": V}}
+    cortantes_piso: Dict[str, Dict[str, float]] = field(default_factory=dict)
     # Sismo espectral con el signo del modo dominante: {"SX": modo, "SY": modo} (vacío: magnitudes sin signo)
     sismo_con_signo: Dict[str, int] = field(default_factory=dict)
+    # Muros que arrancan en la base: reacción de cada nudo de su borde inferior por caso de servicio (globales, la del
+    # apoyo sobre el muro), {"etiqueta": {"nudo": {"xy": [x, y], "CM": [F1, F2, F3, M1, M2, M3], ...}}}. La etiqueta
+    # es el pier o, sin pier, la del muro. Sirve a la cimentación con muros sin discretizar y sin pier.
+    muros_reacciones: Dict[str, Dict[str, Dict[str, List[float]]]] = field(default_factory=dict)
+    # Columnas que arrancan en un apoyo: la reacción de su nudo, con la misma forma, {barra: {nudo: {"xy": ..., "CM": ...}}}
+    columnas_reacciones: Dict[str, Dict[str, Dict[str, List[float]]]] = field(default_factory=dict)
+    # Con el modelo auxiliar de axiales: las fuerzas del pie de esas columnas en el modelo base, el de las reacciones
+    columnas_casos_base: Dict[str, Dict[str, Dict[str, List[float]]]] = field(default_factory=dict)
+    # Placas: desplazamiento elástico del tope de cada pier (m) con el sismo reducido, = el del sismo de diseño dividido
+    # entre su factor de escala; SX en U1 y SY en U2: {"pier": {"SX": dx, "SY": dy, "z": z_tope}}
+    desplazamiento_tope_piers: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    # Factor de escala del sismo de diseño (combinación asignada a SX y SY) sobre el sismo reducido: {"SX": 1.12, ...}
+    factores_sismo: Dict[str, float] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

@@ -10,7 +10,8 @@ ticks a 45° y primitivas COM) para dibujar la viga continua multi-tramo complet
   - Elevación corrida de todos los vanos con muñones de columnas y placas intermedias.
   - Acero corrido continuo, bastones pasantes sobre apoyos interiores, bastones extremos con gancho,
     balancines y bastones inferiores, con sus rótulos.
-  - Estribos en elevación (HIDDEN) con rótulo de distribución por tramo.
+  - Estribos en elevación (HIDDEN) con rótulo de distribución por tramo «1□%%C3/8":1@.05,…» (rotulo_armado), bajo las
+    cotas de bastones inferiores; si se montaría sobre el del tramo vecino, una fila más abajo.
   - Cotas horizontales encadenadas: caras de apoyos / luces libres, ejes, total y longitudes de bastones.
   - Cortes transversales típicos a la derecha. Sin marcas de corte, nombres de apoyos, guías de rótulos ni traslapes:
     eso es de la app, no del plano.
@@ -25,22 +26,40 @@ import re
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .autocad_engine import (H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_EJE, LAY_TEXTO_GEN, LAY_TITULOS,
+from .autocad_engine import (H_TXT_ACERO, H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_EJE, LAY_TEXTO_GEN, LAY_TITULOS,
                              GeneradorPlanoAutoCAD, formatear_cota, safe_com)
-from .cuadro import aci_diametro
+from .fuente import ancho_romans
 from .dxf_documento import DocumentoDXF
+from .rotulo_armado import ESTRIBO, ancho_rotulo, dibujar_rotulo
 from .rotulos import Caja, LineaBarra, RotuloBarra, ubicar_rotulos_barras
 
 Punto = Tuple[float, float, float]
-ALA_SECCION, LOSA_SECCION = 0.25, 0.20   # m, alas y losa representativas en los cortes (las mismas de la vista)
+ALA_SECCION, LOSA_SECCION = 0.25, 0.20   # m, alas y losa representativa en los cortes (las mismas de la vista)
+
+
+def losas_seccion(s: Dict[str, Any]) -> Tuple[float, float]:
+    """Espesor de la losa a cada lado de una sección (m; 0 sin ala): el del modelo (agregar_losas) o, si no se conoce, la
+    representativa en vigas de piso (h > .20). Donde la losa no es más delgada que la viga (chata) no hay ala. Como
+    ``losasSeccion`` de lib/planoVigaElevacion.ts."""
+    h = float(s["h"])
+    rep = LOSA_SECCION if h > LOSA_SECCION else 0.0
+    ti, td = (rep if s.get(k) is None else float(s[k]) for k in ("losa_izq", "losa_der"))
+    return (ti if 0.0 < ti < h - 0.005 else 0.0), (td if 0.0 < td < h - 0.005 else 0.0)
+
+
+def contorno_con_losa(b: float, h: float, ti: float, td: float, ala: float = ALA_SECCION) -> List[Tuple[float, float]]:
+    """Contorno de la sección con su losa a cada lado (en T, en L o rectangular), desde la esquina inferior izquierda del
+    alma. Como ``contornoConLosa`` de lib/planoVigaElevacion.ts."""
+    der = [(b, h - td), (b + ala, h - td), (b + ala, h)] if td else [(b, h)]
+    izq = [(-ala, h), (-ala, h - ti), (0.0, h - ti)] if ti else [(0.0, h)]
+    return [(0.0, 0.0), (b, 0.0)] + der + izq
 # Solo en el plano: los elementos verticales (columnas/placas) se acortan para que sus límites queden cerca de las
 # cotas de bastones (la vista de la app no cambia). Las cotas horizontales y las secciones se corren igual.
 RECORTE_APOYO_SUP, RECORTE_APOYO_INF = 0.14, 0.16   # m
 
 
-LARGO_APOYO_CORTAR = 1.0     # m: una placa de apoyo más larga se dibuja acortada, con línea de corte
-ANCHO_APOYO_CORTADO = 0.80   # m dibujados de un apoyo acortado
 SEP_SECCIONES_DERECHA = 0.45 # m de la elevación a la primera sección y entre secciones
+FILA_ESTRIBOS, AIRE_ESTRIBOS = 0.09, 0.10   # m entre filas de rótulos de estribos y entre los de dos tramos (app igual)
 
 
 def titulo_viga(nombre: str, niveles: Sequence[str] = ()) -> str:
@@ -82,18 +101,10 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
         self.separacion_secciones = float(separacion_secciones)
         self.ox = 0.0
         self.oy = 0.0
-        self.acortes: List[Tuple[float, float]] = []        # apoyos largos (a, b) que se dibujan con ANCHO_APOYO_CORTADO
 
-    # Transformación payload → modelo: los apoyos de más de LARGO_APOYO_CORTAR se dibujan acortados (su cota no cambia)
+    # Transformación payload → modelo: a escala real, también las placas de apoyo largas (se dibujan completas)
     def X(self, x: float) -> float:
-        x = float(x)
-        d = 0.0
-        for a, b in self.acortes:
-            if x >= b:
-                d += (b - a) - ANCHO_APOYO_CORTADO
-            elif x > a:
-                d += (x - a) * (1.0 - ANCHO_APOYO_CORTADO / (b - a))
-        return self.ox + x - d
+        return self.ox + float(x)
 
     def Y(self, y: float) -> float:
         return self.oy + float(y)
@@ -112,13 +123,23 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
             x0, x1 = ap["x_inicio"], ap["x_fin"]
             vecinos = [t for t in tramos if abs(t["x_fin"] - x0) < 1e-6 or abs(t["x_inicio"] - x1) < 1e-6]
             y_fondo = min(t["y_fondo"] for t in vecinos) if vecinos else 0.0
+            if ap.get("tipo") == "libre":
+                # Punta de un voladizo: la viga se cierra en su extremo (con viga de borde, en la cara exterior de esta)
+                xe = x0 if ap["apoyo_idx"] == 0 else x1
+                self.linea(self.X(xe), self.Y(y_fondo), self.X(xe), self.Y(H), LAY_CONCRETO)
+                continue
+            if ap.get("tipo") == "viga":
+                continue   # viga de apoyo: va cortada con las vigas que cruzan (dibujar_vigas_cruzadas)
             sigue = ap.get("continua_arriba", True)
             y_sup = ap["y_tope"] if sigue else H
-            for x, es_cara_ext in ((x0, ap["apoyo_idx"] == 0), (x1, ap["apoyo_idx"] == len(payload["apoyos_render"]) - 1)):
+            # Fondo junto a cada cara: el del tramo que llega por ese lado (tramos de distinto peralte)
+            f_izq = next((t["y_fondo"] for t in tramos if abs(t["x_fin"] - x0) < 1e-6), y_fondo)
+            f_der = next((t["y_fondo"] for t in tramos if abs(t["x_inicio"] - x1) < 1e-6), y_fondo)
+            for x, es_cara_ext, y_f in ((x0, ap["apoyo_idx"] == 0, f_izq), (x1, ap["apoyo_idx"] == len(payload["apoyos_render"]) - 1, f_der)):
                 if es_cara_ext:
                     self.linea(self.X(x), self.Y(ap["y_base"]), self.X(x), self.Y(y_sup), LAY_CONCRETO)
                 else:
-                    self.linea(self.X(x), self.Y(ap["y_base"]), self.X(x), self.Y(y_fondo), LAY_CONCRETO)
+                    self.linea(self.X(x), self.Y(ap["y_base"]), self.X(x), self.Y(y_f), LAY_CONCRETO)
                     if sigue:
                         self.linea(self.X(x), self.Y(H), self.X(x), self.Y(y_sup), LAY_CONCRETO)
             w = self.X(x1) - self.X(x0)                  # dibujado (apoyo largo acortado)
@@ -128,8 +149,14 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
 
     def dibujar_concreto_viga(self, payload: Dict[str, Any]) -> None:
         H = payload["geometria_global"]["altura_maxima"]
-        L = payload["geometria_global"]["largo_total"]
-        self.linea(self.X(0.0), self.Y(H), self.X(L), self.Y(H), LAY_CONCRETO)
+        # Cara superior: no cruza una columna o placa que sigue arriba (ahí el concreto es del elemento vertical); sí la
+        # viga de apoyo, la punta del voladizo y el apoyo del último piso
+        tramos = [(t["x_inicio"], t["x_fin"]) for t in payload["tramos_render"]]
+        tramos += [(a["x_inicio"], a["x_fin"]) for a in payload["apoyos_render"]
+                   if a.get("tipo") in ("viga", "libre") or a.get("continua_arriba") is False]
+        for x0, x1 in tramos:
+            if x1 > x0 + 1e-6:
+                self.linea(self.X(x0), self.Y(H), self.X(x1), self.Y(H), LAY_CONCRETO)
         for t in payload["tramos_render"]:
             self.linea(self.X(t["x_inicio"]), self.Y(t["y_fondo"]), self.X(t["x_fin"]), self.Y(t["y_fondo"]), LAY_CONCRETO)
 
@@ -167,20 +194,20 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
         ocupadas: List[Caja] = []
         lineas: List[LineaBarra] = []
         bastones: List[Tuple[RotuloBarra, str]] = []
-        h = H_TXT_GEN
+        h = H_TXT_ACERO                                                   # rótulos de acero: 3/4 del texto
         for b in payload["barras_despiece"]:
             self.polilinea(b["geometria_svg"], LAY_ACERO)
             es_sup = b["cara"] == "sup"
             y_barra = float(b["geometria_svg"][1 if b.get("gancho_inicio", 0) > 0 else 0][1])
             lineas.append(LineaBarra(b["id_barra"], b["x_inicio"], b["x_fin"], y_barra))
             etiqueta = f"{b['cantidad']}%%C{b['diametro']}"
-            ancho = (len(etiqueta) - 2) * h * 0.62 + 0.02                 # "%%C" ocupa un carácter (Ø)
+            ancho = ancho_romans(etiqueta, h) + 0.02                     # el ancho real de ROMANS («%%C» es Ø)
             if b["tipo"].startswith("CORRIDA"):
                 for t in payload["tramos_render"]:
                     if b["x_inicio"] <= t["x_inicio"] and b["x_fin"] >= t["x_fin"]:
                         xc = 0.5 * (t["x_inicio"] + t["x_fin"])
                         y_t = H + 0.08 if es_sup else y_fondo - 0.08 - h
-                        self.draw_text_compact(etiqueta, self.X(xc), self.Y(y_t))
+                        self.draw_text_compact(etiqueta, self.X(xc), self.Y(y_t), h_text=h)
                         ocupadas.append((xc - ancho / 2, y_t - h / 2, xc + ancho / 2, y_t + h / 2))
                 continue
             ap = payload["apoyos_render"][b["apoyo_idx"]] if b.get("apoyo_idx") is not None else None
@@ -189,26 +216,130 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
             else:
                 rangos = [(b["x_inicio"], b["x_fin"])]
             bastones.append((RotuloBarra(b["id_barra"], tuple(rangos or [(b["x_inicio"], b["x_fin"])]), y_barra, es_sup, ancho, h), etiqueta))
+        # Acero de piel: sus líneas son obstáculos y su rótulo se acomoda con los de bastones (ninguno se encima)
+        for k, q in enumerate(payload.get("piel_render") or []):
+            t = payload["tramos_render"][q["tramo_idx"]]
+            for y in q["ys"]:
+                lineas.append(LineaBarra(f"PIEL_{k}_{y}", q["x_inicio"], q["x_fin"], y))
+            etiqueta = q["texto"].replace("ø", "%%C").replace("Ø", "%%C")
+            bastones.append((RotuloBarra(f"PIEL_{k}", ((t["x_inicio"], t["x_fin"]),), q["ys"][-1], False,
+                                         ancho_romans(etiqueta, h) + 0.02, h), etiqueta))
+        # Estribos de suspensión: rectángulo entrecortado y fino en la capa de ejes (cian) y su rótulo pegado, antes que los
+        # de bastones
+        for s in payload.get("suspensiones") or []:
+            texto = s["texto"].replace("Ø", "%%C")
+            refs = [c["x_ref"] for c in payload["cotas"]["bastones"] if c["cara"] == "inf" and c.get("x_ref") is not None]
+            (x0, y0, x1, y1), q = self.geometria_suspension(s, H, y_fondo, ancho_romans(texto, h) + 0.02, h, ocupadas, refs)
+            for (xa, ya), (xb, yb) in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+                self.linea(self.X(xa), self.Y(ya), self.X(xb), self.Y(yb), LAY_EJE, lt_scale=0.15)
+            self.draw_text_compact(texto, self.X(0.5 * (q[0] + q[2])), self.Y(0.5 * (q[1] + q[3])), h_text=h)
+            ocupadas.append(q)
         ubicados = ubicar_rotulos_barras([r for r, _ in bastones], lineas, ocupadas)
         for r, etiqueta in bastones:
             u = ubicados.get(r.id)
             if u is None:
                 continue
-            self.draw_text_compact(etiqueta, self.X(u.x), self.Y(u.y))
+            self.draw_text_compact(etiqueta, self.X(u.x), self.Y(u.y), h_text=h)
+
+    @staticmethod
+    def y_rotulo_estribos(payload: Dict[str, Any]) -> float:
+        """Línea base de la primera fila de rótulos de estribos (payload): bajo el texto de la última fila de cotas de
+        bastones inferiores (fila f: línea en y_fondo − .30 − .12·f, texto debajo), con aire; sin esas cotas, a .32 del
+        fondo. App: planoVigaElevacion.yRotuloEstribos."""
+        y_fondo = payload["geometria_global"]["y_fondo_min"]
+        filas = [c["fila"] for c in payload["cotas"]["bastones"] if c["cara"] == "inf"]
+        return y_fondo - 0.32 - (0.13 + 0.12 * max(filas) if filas else 0.0)
+
+    def _texto_estribos(self, e: Dict[str, Any]) -> str:
+        """Rótulo de estribos de un tramo; editados: «desde izq.» (solo desde la cara izquierda) y el resto de cantidad
+        fija. App: planoVigaElevacion.textoEstribosPlano."""
+        s_conf = e["So"] if e["n_confinados"] > 0 else e["Snc"]
+        return self.texto_rotulo_estribos(e["diametro"], e["n_confinados"], s_conf, e["Snc"], s1=e["s1"],
+                                          suffix="desde izq." if e.get("solo_izquierda") else "c/ext.",
+                                          n_trans=e.get("n_transicion", 0) or 0, s_trans=e.get("S_transicion", 0.0) or 0.0,
+                                          n_resto=int(e.get("n_resto") or 0))
+
+    def filas_rotulos_estribos(self, payload: Dict[str, Any]) -> List[int]:
+        """Fila de cada rótulo de estribos (orden de estribos_render; −1 sin rótulo): centrado en su tramo, baja una fila
+        si se montaría sobre el de otro tramo (tramos cortos). App: planoVigaElevacion.filasRotulosEstribos."""
+        h, f = self.alturas.get(H_TXT_ACERO, H_TXT_ACERO), self.factor_ancho
+        tramos = payload["tramos_render"]
+        usadas: List[Tuple[int, float, float]] = []
+        filas: List[int] = []
+        for e in payload["estribos_render"]:
+            if not 0 <= e["tramo_idx"] < len(tramos) or not e["x_estribos"]:
+                filas.append(-1)
+                continue
+            t = tramos[e["tramo_idx"]]
+            xc = self.X(0.5 * (t["x_inicio"] + t["x_fin"]))
+            w = ancho_rotulo(["1", ESTRIBO, self._texto_estribos(e)], h, f) / 2 + AIRE_ESTRIBOS / 2
+            k = 0
+            while any(g == k and x0 < xc + w and xc - w < x1 for g, x0, x1 in usadas):
+                k += 1
+            usadas.append((k, xc - w, xc + w))
+            filas.append(k)
+        return filas
+
+    @staticmethod
+    def geometria_suspension(s: Dict[str, Any], H: float, y_fondo: float, ancho: float, h: float,
+                             ocupadas: List[Caja], refs: Sequence[float] = ()) -> Tuple[Tuple[float, float, float, float], Caja]:
+        """Estribos de suspensión (E.060 11.5.8): rectángulo que los envuelve (5 cm a los lados; arriba y abajo sobresale
+        .06 de la viga, o .01 si cruzaría el rótulo de una corrida) y la caja de su rótulo, pegado debajo o, si chocaría,
+        a un lado (payload, m). App: planoVigaElevacion.geometriaSuspension."""
+        x0, x1 = min(s["x_estribos"]) - 0.05, max(s["x_estribos"]) + 0.05
+        cruza = lambda y: any(a < x1 and x0 < c and b <= y <= d for a, b, c, d in ocupadas)  # noqa: E731
+        y1 = H + 0.01 if cruza(H + 0.06) else H + 0.06
+        y0 = y_fondo - 0.01 if cruza(y_fondo - 0.06) else y_fondo - 0.06
+        caja = lambda xc, yt: (xc - ancho / 2, yt - h / 2, xc + ancho / 2, yt + h / 2)  # noqa: E731
+        # Sin encimarse a otro rótulo ni cruzar las líneas de referencia de las cotas de bastones inferiores (refs)
+        libre = lambda q: (not any(a < q[2] and q[0] < c and b < q[3] and q[1] < d for a, b, c, d in ocupadas)  # noqa: E731
+                           and not any(q[0] - 0.02 < x < q[2] + 0.02 for x in refs))
+        xm = 0.5 * (x0 + x1)
+        xs = [xm, x1 + 0.03 + ancho / 2, x0 - 0.03 - ancho / 2] + [v for x in refs for v in (x + 0.03 + ancho / 2, x - 0.03 - ancho / 2)]
+        pares = sorted(((xc, dy) for dy in (0.0, FILA_ESTRIBOS) for xc in xs), key=lambda q: (abs(q[0] - xm), q[1]))
+        opciones = [caja(xc, y0 - 0.03 - h / 2 - dy) for xc, dy in pares]
+        q = next((o for o in opciones if libre(o)), opciones[0])
+        return (x0, y0, x1, y1), q
 
     def dibujar_estribos(self, payload: Dict[str, Any]) -> None:
-        y_fondo = payload["geometria_global"]["y_fondo_min"]
-        # El rótulo queda debajo de todas las filas de cotas inferiores
-        filas_inf = max((c["fila"] for c in payload["cotas"]["bastones"] if c["cara"] == "inf"), default=0)
-        for e in payload["estribos_render"]:
+        """Estribos en elevación y el rótulo de cada tramo bajo las cotas de bastones inferiores (una fila más abajo si
+        se montaría sobre el del tramo vecino)."""
+        y_est = self.y_rotulo_estribos(payload)
+        for e, fila in zip(payload["estribos_render"], self.filas_rotulos_estribos(payload)):
             for x in e["x_estribos"]:
                 self.linea_estribo(self.X(x), self.Y(e["y_inferior"]), self.Y(e["y_superior"]))
+            if fila < 0:
+                continue
             t = payload["tramos_render"][e["tramo_idx"]]
             xc = 0.5 * (t["x_inicio"] + t["x_fin"])
-            s_conf = e["So"] if e["n_confinados"] > 0 else e["Snc"]
-            self.dibujar_rotulo_estribos(self.X(xc), self.Y(y_fondo - 0.32 - 0.12 * filas_inf), e["diametro"], e["n_confinados"],
-                                         s_conf, e["Snc"], s1=e["s1"], n_estribos=1,
-                                         n_trans=e.get("n_transicion", 0), s_trans=e.get("S_transicion", 0.0))
+            dibujar_rotulo(self, ["1", ESTRIBO, self._texto_estribos(e)], self.X(xc), self.Y(y_est - FILA_ESTRIBOS * fila),
+                           LAY_TEXTO_GEN, H_TXT_ACERO, "centro")
+        self.dibujar_estribos_apoyos(payload)
+        self.dibujar_piel(payload)
+        for s in payload.get("suspensiones") or []:     # estribos de suspensión (su rectángulo va con los rótulos)
+            for x in s["x_estribos"]:
+                self.linea_estribo(self.X(x), self.Y(s["y_inferior"]), self.Y(s["y_superior"]))
+
+    def dibujar_piel(self, payload: Dict[str, Any]) -> None:
+        """Acero de piel de cada tramo (app: lib/pielViga.ts): sus líneas en la capa del acero. Su rótulo lo acomoda
+        dibujar_barras junto con los de bastones."""
+        for q in payload.get("piel_render") or []:
+            for y in q["ys"]:
+                self.polilinea([[q["x_inicio"], y], [q["x_fin"], y]], LAY_ACERO)
+
+    def dibujar_estribos_apoyos(self, payload: Dict[str, Any]) -> None:
+        """Estribos de la viga dentro de las placas de apoyo largas (app: lib/estribosApoyo.ts), con su rótulo en dos
+        líneas «1□Ø3/8":1@.05,» / «rto@.25 c/ext.» bajo la viga, centrado en la placa."""
+        y_fondo = payload["geometria_global"]["y_fondo_min"]
+        for ea in payload.get("estribos_apoyos") or []:
+            for x in ea["x_estribos"]:
+                self.linea_estribo(self.X(x), self.Y(ea["y_inferior"]), self.Y(ea["y_superior"]))
+            ap = payload["apoyos_render"][ea["apoyo_idx"]]
+            xc = self.X(0.5 * (float(ap["x_inicio"]) + float(ap["x_fin"])))
+            l1, l2 = ea["lineas"]
+            y1 = y_fondo - 0.10 - H_TXT_ACERO
+            dibujar_rotulo(self, ["1", ESTRIBO, l1.replace("Ø", "%%C")], xc, self.Y(y1), LAY_TEXTO_GEN, H_TXT_ACERO, "centro")
+            dibujar_rotulo(self, [l2], xc, self.Y(y1 - FILA_ESTRIBOS), LAY_TEXTO_GEN, H_TXT_ACERO, "centro")
 
     def dibujar_cotas(self, payload: Dict[str, Any]) -> None:
         """Cadenas de cotas nativas con ticks a 45°."""
@@ -249,20 +380,21 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
             if letra in vistas or (x_rango and not x_rango[0] <= float(s["x_global"]) <= x_rango[1]):
                 continue                                  # sección repetida (o de otro tramo): solo su marca de corte
             vistas.add(letra)
-            x_org_m = x_izq + (ALA_SECCION + 0.10) * e    # modelo: el alma, con el ala izquierda y la cota de h a su izquierda
+            ti, td = losas_seccion(s)
+            # Espesor de la losa del modelo acotado por fuera de su ala (la izquierda; en una L hacia la derecha, la derecha)
+            cota_losa = -1 if ti and s.get("losa_izq") is not None else 1 if td and s.get("losa_der") is not None else 0
+            x_org_m = x_izq + (ALA_SECCION + (0.22 if cota_losa < 0 else 0.10)) * e    # modelo: el alma, con el ala izquierda
             y_org_m = self.Y(H) - s["h"] * e
 
             def P(px: float, py: float, x0: float = x_org_m, y0: float = y_org_m) -> Tuple[float, float]:
                 return x0 + px * e, y0 + py * e
 
             b_s, h_s = s["b"], s["h"]
-            losa = LOSA_SECCION if h_s > LOSA_SECCION else 0.0
-            contorno = ([(0.0, 0.0), (b_s, 0.0), (b_s, h_s - losa), (b_s + ALA_SECCION, h_s - losa), (b_s + ALA_SECCION, h_s),
-                         (-ALA_SECCION, h_s), (-ALA_SECCION, h_s - losa), (0.0, h_s - losa)] if losa else s["contorno"])
+            contorno = contorno_con_losa(b_s, h_s, ti, td) if (ti or td) else s["contorno"]
             self.polilinea_cerrada([P(x, y) for x, y in contorno], LAY_CONCRETO)
-            if losa:                                       # el alma continúa dentro de la losa
-                for x in (0.0, b_s):
-                    (a, b), (c, d) = P(x, h_s), P(x, h_s - losa)
+            for x, t in ((0.0, ti), (b_s, td)):            # el alma continúa dentro de la losa
+                if t:
+                    (a, b), (c, d) = P(x, h_s), P(x, h_s - t)
                     self.linea(a, b, c, d, LAY_CONCRETO, lt="HIDDEN", lt_scale=0.15)
             # Estribo redondeado, con sus esquinas concéntricas a las barras de esquina
             xs_e, ys_e = [q[0] for q in s["estribo"]], [q[1] for q in s["estribo"]]
@@ -275,18 +407,23 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
             for seg in s["gancho_estribo"]:
                 (a, b), (c, d) = P(*seg[0]), P(*seg[1])
                 self.linea(a, b, c, d, LAY_ACERO)
-            for v in s["varillas"]:                        # del color de su diámetro, como los planos de detalle
+            for v in s["varillas"]:
                 cx, cy = P(v["x"], v["y"])
-                self.color_forzado = aci_diametro(str(v.get("diametro") or ""))
                 self.circulo_cad(cx, cy, max(0.006, v["r"] * e), LAY_ACERO)
-            self.color_forzado = None
             xa, ya = P(0.0, 0.0)
             xb, yb = P(b_s, h_s)
             # Cotas medidas sobre la geometría real (sin escala), con el mismo estilo que las secciones de columnas
-            self.cotas_seccion(xa, ya, xb - xa, yb - ya, P(b_s + ALA_SECCION, 0.0)[0] + 0.12)
+            x_cota = P(b_s + (ALA_SECCION if td else 0.0), 0.0)[0] + 0.12
+            self.cotas_seccion(xa, ya, xb - xa, yb - ya, x_cota)
+            if cota_losa < 0:
+                self.cota_vertical_cad(P(0.0, h_s - ti)[1], yb, P(-ALA_SECCION, 0.0)[0] - 0.12, x_obj=P(-ALA_SECCION, 0.0)[0],
+                                       texto_override=formatear_cota(ti))
+            elif cota_losa > 0:
+                self.cota_vertical_cad(P(0.0, h_s - td)[1], yb, x_cota + 0.12, x_obj=P(b_s + ALA_SECCION, 0.0)[0],
+                                       texto_override=formatear_cota(td), text_right=True)
             xc = 0.5 * (xa + xb)
             self.draw_text_compact(f"%%USECCIÓN-{letra}", xc, ya - 0.25, lay=LAY_TITULOS, h_text=H_TXT_GEN * 1.4)
-            x_izq = P(b_s + ALA_SECCION, 0.0)[0] + 0.30 + SEP_SECCIONES_DERECHA
+            x_izq = P(b_s + ALA_SECCION, 0.0)[0] + (0.42 if cota_losa > 0 else 0.30) + SEP_SECCIONES_DERECHA
         return x_izq - SEP_SECCIONES_DERECHA
 
     def linea_rotura_vertical(self, x: float, y0: float, y1: float) -> None:
@@ -331,7 +468,6 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
         """(ancho, alto sobre el origen, alto bajo el origen) del dibujo de una viga, en m del modelo."""
         pl = self._recortar_apoyos(pl)
         aps = pl["apoyos_render"]
-        self.acortes = self.acortes_de(pl)
         ox, self.ox = self.ox, 0.0
         largo = self.X(pl["geometria_global"]["largo_total"])
         self.ox = ox
@@ -395,7 +531,6 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
         """Dibuja todo el plano en el documento actual con el origen del payload en (ox, oy)."""
         payload = self._recortar_apoyos(payload)
         self.ox, self.oy = ox, oy
-        self.acortes = self.acortes_de(payload)
         n0 = int(safe_com(lambda: self.ms.Count, 0) or 0)
         n_msp = len(self.doc.msp) if hasattr(self.doc, "msp") else 0
         tramo = payload.get("tramo_plano")             # solo ese tramo: entre los centros de sus apoyos
@@ -411,9 +546,6 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
         self.dibujar_barras(payload)
         self.dibujar_estribos(payload)
         self.dibujar_cotas(payload)
-        for a, b in self.acortes:                          # apoyo largo acortado: línea de corte a su centro
-            ap = next(q for q in payload["apoyos_render"] if abs(float(q["x_inicio"]) - a) < 1e-9)
-            self.linea_rotura_vertical(self.X((a + b) / 2), self.Y(ap["y_base"]), self.Y(ap["y_tope"]))
         if corte and hasattr(self.doc, "recortar_x"):
             self.doc.recortar_x(self.X(corte[0]), self.X(corte[1]), n_msp)   # el título y las secciones van después
             for xc in corte:                                # línea de corte en cada borde
@@ -433,19 +565,11 @@ class GeneradorPlanoContinuoAutoCAD(GeneradorPlanoAutoCAD):
                 "largo_total": gg["largo_total"], "n_secciones": len(payload["secciones_transversales"]),
                 "ancho_dibujo": round(borde - self.ox, 3)}
 
-    @staticmethod
-    def acortes_de(payload: Dict[str, Any]) -> List[Tuple[float, float]]:
-        """Apoyos (placas) de más de LARGO_APOYO_CORTAR: se dibujan acortados, con línea de corte."""
-        return [(float(a["x_inicio"]), float(a["x_fin"])) for a in payload["apoyos_render"]
-                if float(a["x_fin"]) - float(a["x_inicio"]) > LARGO_APOYO_CORTAR]
-
-    @staticmethod
-    def y_titulo(payload: Dict[str, Any]) -> float:
-        """Línea base del título (payload): bajo los rótulos de estribos y bajo la base de los apoyos."""
-        y_fondo = payload["geometria_global"]["y_fondo_min"]
-        filas_inf = max((c["fila"] for c in payload["cotas"]["bastones"] if c["cara"] == "inf"), default=0)
+    def y_titulo(self, payload: Dict[str, Any]) -> float:
+        """Línea base del título (payload): bajo la fila más baja de rótulos de estribos y bajo la base de los apoyos."""
+        y_est = self.y_rotulo_estribos(payload) - FILA_ESTRIBOS * max([0, *self.filas_rotulos_estribos(payload)])
         y_base = min(float(a["y_base"]) for a in payload["apoyos_render"])
-        return min(y_fondo - 0.32 - 0.12 * filas_inf, y_base) - 0.30
+        return min(y_est, y_base) - 0.30
 
 
 def dibujar_plano_continuo(payload: Dict[str, Any], punto: Optional[Punto] = None,

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.factores import phi_flexocompresion_e060
 from .config import FACTORES_PHI, Norma, ParametrosMotor, Transversal
 from .materiales import Materiales
 from .secciones import Seccion
@@ -65,6 +66,41 @@ def _raiz_acotada(f, a: float, b: float, fa: float, fb: float, tol: float, max_i
     return a, b
 
 
+def _raiz_acotada_lote(f, a: np.ndarray, b: np.ndarray, fa: np.ndarray, fb: np.ndarray, tol: np.ndarray,
+                       max_iter: int = 200) -> tuple[np.ndarray, np.ndarray]:
+    """_raiz_acotada para muchos intervalos a la vez, paso a paso igual; ``f(x, idx)`` evalúa los intervalos idx."""
+    a, b, fa, fb = (np.array(v, dtype=float) for v in (a, b, fa, fb))
+    n = len(a)
+    lado, lentos = np.zeros(n, dtype=int), np.zeros(n, dtype=int)
+    ancho_previo = b - a
+    for _ in range(max_iter):
+        ancho = b - a
+        k = np.nonzero(ancho > tol)[0]
+        if not len(k):
+            break
+        ak, bk, fak, fbk, tk = a[k], b[k], fa[k], fb[k], tol[k]
+        d = 0.5 * tk
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x = np.where(fak != fbk, (ak * fbk - bk * fak) / (fbk - fak), 0.5 * (ak + bk))
+        x = np.where(ancho[k] > 2 * d, np.minimum(np.maximum(x, ak + d), bk - d), 0.5 * (ak + bk))
+        bis = lentos[k] >= 2
+        x = np.where(bis, 0.5 * (ak + bk), x)
+        lentos[k[bis]] = 0
+        fx = f(x, k)
+        pos = fx > 0
+        kp, kn = k[pos], k[~pos]
+        a[kp], fa[kp] = x[pos], fx[pos]
+        fb[kp[lado[kp] == 1]] *= 0.5
+        lado[kp] = 1
+        b[kn], fb[kn] = x[~pos], fx[~pos]
+        fa[kn[lado[kn] == -1]] *= 0.5
+        lado[kn] = -1
+        lentos[k] = np.where(b[k] - a[k] > 0.5 * ancho_previo[k], lentos[k] + 1, 0)
+        ap = k[lentos[k] == 0]
+        ancho_previo[ap] = b[ap] - a[ap]
+    return a, b
+
+
 def _area_recortada(vert: list[tuple[float, float]], ux: float, uy: float,
                     limite: float) -> tuple[float, float, float]:
     """Área y centroide de la parte del polígono con u·p >= limite (Python puro: polígonos pequeños)."""
@@ -95,8 +131,10 @@ def _area_recortada(vert: list[tuple[float, float]], ux: float, uy: float,
     return abs(a2) / 2.0, sx / (3.0 * a2), sy / (3.0 * a2)
 
 
-def _areas_recortadas(vert: np.ndarray, ux: float, uy: float, limites: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """_area_recortada para muchos límites a la vez, con la fórmula del área por el contorno.
+def _areas_recortadas(vert: np.ndarray, ux: float | np.ndarray, uy: float | np.ndarray,
+                      limites: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """_area_recortada para muchos límites a la vez (y una dirección u por límite, si ux y uy son arreglos), con la
+    fórmula del área por el contorno.
 
     Cada arista aporta su parte dentro de la zona. Los tramos sobre la línea de corte unen una salida con una entrada;
     al estar todos en esa recta, su aporte solo depende de la abscisa s de cada cruce, sin importar cómo se emparejen.
@@ -104,7 +142,8 @@ def _areas_recortadas(vert: np.ndarray, ux: float, uy: float, limites: np.ndarra
     x1, y1 = vert[:, 0], vert[:, 1]
     x2, y2 = np.concatenate((x1[1:], x1[:1])), np.concatenate((y1[1:], y1[:1]))   # = np.roll(·, -1)
     L = limites[:, None]
-    v1, v2 = x1 * ux + y1 * uy - L, x2 * ux + y2 * uy - L
+    UX, UY = np.asarray(ux, dtype=float)[..., None], np.asarray(uy, dtype=float)[..., None]
+    v1, v2 = x1 * UX + y1 * UY - L, x2 * UX + y2 * UY - L
     d1, d2 = v1 >= 0, v2 >= 0
     cruza = d1 != d2
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -114,7 +153,7 @@ def _areas_recortadas(vert: np.ndarray, ux: float, uy: float, limites: np.ndarra
     bx, by = np.where(d2, x2, ix), np.where(d2, y2, iy)
     dentro = d1 | d2
     cr = np.where(dentro, ax * by - bx * ay, 0.0)
-    s = ix * -uy + iy * ux
+    s = ix * -UY + iy * UX
     entra, sale = cruza & d2, cruza & d1
     ds = (s * entra).sum(axis=1) - (s * sale).sum(axis=1)
     ds2 = (s * s * entra).sum(axis=1) - (s * s * sale).sum(axis=1)
@@ -157,7 +196,7 @@ class Curva:
 
 class MotorInteraccion:
     def __init__(self, seccion: Seccion, mat: Materiales,
-                 norma: Norma = Norma.ACI318,
+                 norma: Norma = Norma.E060,
                  transversal: Transversal = Transversal.ESTRIBOS,
                  params: ParametrosMotor | None = None):
         self.sec, self.mat, self.norma = seccion, mat, norma
@@ -264,7 +303,18 @@ class MotorInteraccion:
         F = self.As * (np.clip(Es * eps, -fy, fy) - desc)
         return Cc + F.sum(axis=2), Cc * cy + F @ self.by, Cc * cx + F @ self.bx, (-eps).max(axis=1)
 
-    def _profundidades_c(self, u: np.ndarray) -> np.ndarray:
+    def _esquinas_tope(self, thetas: np.ndarray) -> np.ndarray:
+        """c de la esquina del tope axial (nominal y probable) para cada ángulo: (n, 2), NaN si no la hay."""
+        if not self.params.recortar_nominal:
+            return np.full((len(thetas), 2), np.nan)
+        U = np.column_stack([np.cos(thetas), np.sin(thetas)])
+        d = np.array([float((self._extremos(u)[0] - (self.bx * u[0] + self.by * u[1])).max()) for u in U])
+        U2, d2 = np.repeat(U, 2, axis=0), np.repeat(d, 2)
+        obj = np.tile([self.Pn_max, self.alfa * self.P0_pr], len(thetas))
+        fy = np.tile([self.mat.fy, self.fy_pr], len(thetas))
+        return self._c_para_P_lote(U2, obj, fy, d2).reshape(-1, 2)
+
+    def _profundidades_c(self, u: np.ndarray, esquinas: np.ndarray | None = None) -> np.ndarray:
         ext, h = self._extremos(u)
         dt = float((ext - (self.bx * u[0] + self.by * u[1])).max())
         ey, ecu = self.mat.eps_y, self.params.eps_cu
@@ -277,41 +327,42 @@ class MotorInteraccion:
         c = ecu * dt / (ecu + et)
         extra = [h / self.mat.beta1, 1e-3 * dt]
         # esquina exacta donde la curva alcanza el tope axial (nominal y probable)
-        if self.params.recortar_nominal:
-            extra.append(self._c_para_P(u, self.Pn_max, self.mat.fy, dt))
-            extra.append(self._c_para_P(u, self.alfa * self.P0_pr, self.fy_pr, dt))
+        if esquinas is None:
+            esquinas = self._esquinas_tope(np.array([math.atan2(u[1], u[0])]))[0]
+        extra += [float(x) for x in esquinas if np.isfinite(x)]
         c = np.concatenate([c, [x for x in extra if x]])
         return np.unique(c)[::-1]
 
-    def _c_para_P(self, u: np.ndarray, objetivo: float, fy: float, dt: float) -> float | None:
-        """Profundidad c con Pn(c) = objetivo (bisección en log c).
+    def _c_para_P_lote(self, U: np.ndarray, objetivo: np.ndarray, fy: np.ndarray, dt: np.ndarray) -> np.ndarray:
+        """Profundidad c con Pn(c) = objetivo para muchos (u, objetivo, fy) a la vez (bisección en log c); NaN si no hay.
 
         Se queda en bisección a propósito: cerca de Pn,máx la curva Pn(c) tiene mesetas casi planas (variación de
         1e-9) con varias raíces, y otro método elegiría otra esquina válida, lo que movería ligeramente diagramas y D/C.
         """
-        lo, hi = math.log(1e-3 * dt), math.log(100 * dt)
-        # Pn(c) con las mismas operaciones de estados(), sin Mx ni My y con lo que no depende de c calculado una vez
         fc, Es, ecu, b1 = self.mat.fc, self.mat.Es, self.params.eps_cu, self.mat.beta1
-        ext, h = self._extremos(u)
-        d = ext - (self.bx * u[0] + self.by * u[1])
-        lim = np.asarray((fy,))[:, None]
+        ext_h = np.array([self._extremos(u) for u in U])
+        ext, h = ext_h[:, 0], ext_h[:, 1]
+        d = ext[:, None] - (np.outer(U[:, 0], self.bx) + np.outer(U[:, 1], self.by))
+        lim = fy[:, None]
 
-        def Pn(c: float) -> float:
-            a = min(b1 * c, h)
-            Cc = 0.85 * fc * self._compresion(u, a, ext)[0]
-            eps = ecu * (c - d) / c
-            F = self.As * (np.clip(Es * eps, -lim, lim) - np.where(d < a, 0.85 * fc, 0.0))
-            return (Cc + F.sum(axis=1))[0]
+        def Pn(c: np.ndarray) -> np.ndarray:
+            a = np.minimum(b1 * c, h)
+            if self.circular:
+                Ac = self._compresiones(U[0], a, 0.0)[0]          # el área del círculo no depende de u
+            else:
+                Ac = _areas_recortadas(self.poly, U[:, 0], U[:, 1], ext - a)[0]
+            Cc = 0.85 * fc * np.where(a > 0, Ac, 0.0)
+            eps = ecu * (c[:, None] - d) / c[:, None]
+            F = self.As * (np.clip(Es * eps, -lim, lim) - np.where(d < a[:, None], 0.85 * fc, 0.0))
+            return Cc + F.sum(axis=1)
 
-        if Pn(math.exp(hi)) < objetivo:
-            return None
+        lo, hi = np.log(1e-3 * dt), np.log(100 * dt)
+        hay = Pn(np.exp(hi)) >= objetivo
         for _ in range(32):                 # |Δ ln c| < 3e-9: sobra para la esquina del tope axial
             mid = 0.5 * (lo + hi)
-            if Pn(math.exp(mid)) < objetivo:
-                lo = mid
-            else:
-                hi = mid
-        return math.exp(hi)
+            bajo = Pn(np.exp(mid)) < objetivo
+            lo, hi = np.where(bajo, mid, lo), np.where(bajo, hi, mid)
+        return np.where(hay, np.exp(hi), np.nan)
 
     def _phi(self, Pn: np.ndarray, et: np.ndarray, Pnb: float) -> np.ndarray:
         pc, pb = self.phi_c, self.phi_b
@@ -324,16 +375,14 @@ class MotorInteraccion:
                 lim = pb + (pc - pb) * (Pn - p10) / (Pnb - p10)
                 phi = np.where(tramo, np.minimum(phi, lim), phi)
             return phi
-        pt = min(0.1 * self.mat.fc * self.Ag / pc, Pnb)
-        if pt <= 0:
-            return np.where(Pn > 0, pc, pb)
-        return np.clip(pb - (pb - pc) * Pn / pt, pc, pb)
+        # 9.3.2.2 con la recta en ØPn (C-07), la misma función de las placas
+        return phi_flexocompresion_e060(Pn, Pnb, self.mat.fc, self.Ag, pc, pb)
 
     # ---------------------------------------------------------------- curvas
-    def curva(self, theta: float) -> Curva:
+    def curva(self, theta: float, esquinas: np.ndarray | None = None) -> Curva:
         """Diagrama completo (nominal, reducido y probable) para un ángulo del eje neutro."""
         u = np.array([math.cos(theta), math.sin(theta)])
-        cs = self._profundidades_c(u)
+        cs = self._profundidades_c(u, self._esquinas_tope(np.array([theta]))[0] if esquinas is None else esquinas)
         n = len(cs)
         Pn, Mx, My, et = (np.empty(n + 2) for _ in range(4))
         Pp, Mpx, Mpy = (np.empty(n + 2) for _ in range(3))
@@ -364,6 +413,9 @@ class MotorInteraccion:
             Pp_r = np.minimum(Pp, self.alfa * self.P0_pr)
         else:
             Pn_r, Pp_r = Pn, Pp
+        if not self.params.mpr_por_fy:      # E.060 21.6.5.1: Mpr = 1.25·Mn a la misma carga axial
+            k = self.params.factor_sobrerresistencia
+            Pp_r, Mpx, Mpy = Pn_r, k * Mx, k * My
         return Curva(theta, c_all, et,
                      Pn_r * KG_T, Mx * KGCM_TM, My * KGCM_TM, phi,
                      Pu * KG_T, phi * Mx * KGCM_TM, phi * My * KGCM_TM,
@@ -374,7 +426,9 @@ class MotorInteraccion:
         """Curvas de la superficie (n_angulos orientaciones del eje neutro)."""
         if self._curvas is None:
             n = self.params.n_angulos
-            self._curvas = [self.curva(2 * math.pi * k / n) for k in range(n)]
+            th = 2 * math.pi * np.arange(n) / n
+            esq = self._esquinas_tope(th)                    # todas las esquinas del tope en una sola bisección
+            self._curvas = [self.curva(2 * math.pi * k / n, esq[k]) for k in range(n)]
         return self._curvas
 
     # ------------------------------------------------------- valores límite
@@ -405,7 +459,8 @@ class MotorInteraccion:
             pos, neg, k = math.pi / 2, -math.pi / 2, 1
         else:
             pos, neg, k = 0.0, math.pi, 2
-        cp, cn = self.curva(pos), self.curva(neg)
+        esq = self._esquinas_tope(np.array([pos, neg]))
+        cp, cn = self.curva(pos, esq[0]), self.curva(neg, esq[1])
         sp, sn = cp.serie(tipo), cn.serie(tipo)
         M = np.concatenate([sp[k], sn[k][::-1]])
         P = np.concatenate([sp[0], sn[0][::-1]])
@@ -654,6 +709,54 @@ class MotorInteraccion:
             cache[clave] = self._dc_superficie(P, Mx, My, tipo)
         return cache[clave]
 
+    def dc_superficies(self, Ps: np.ndarray, Mxs: np.ndarray, Mys: np.ndarray, tipo: str = "reducido") -> np.ndarray:
+        """dc_superficie para muchas demandas a la vez (las combinaciones de una columna), que quedan en la caché.
+
+        Es el mismo cálculo (falsa posición de Illinois, _raiz_acotada) con todas las demandas en cada llamada a
+        momentos_capacidad, en vez de una por demanda. Las demandas sin momento, sin tope axial o sin capacidad en P = 0
+        siguen el cálculo por demanda.
+        """
+        Ps, Mxs, Mys = (np.asarray(v, dtype=float) for v in (Ps, Mxs, Mys))
+        cache = self.__dict__.setdefault("_cache_dc", {})
+        claves = [(float(p), float(x), float(y), tipo) for p, x, y in zip(Ps, Mxs, Mys)]
+        unicas = list(dict.fromkeys(claves))
+        nuevas = [i for i, k in enumerate(unicas) if k not in cache]
+        Pmin, Pmax = self._limites_P(tipo)
+        lote = []
+        for i in nuevas:
+            P, Mx, My, _ = unicas[i]
+            m = math.hypot(Mx, My)
+            if m >= 1e-9 and abs(P) > 1e-12:
+                lote.append(i)
+            else:
+                cache[unicas[i]] = self._dc_superficie(P, Mx, My, tipo)
+        if lote:
+            P = np.array([unicas[i][0] for i in lote])
+            m = np.hypot([unicas[i][1] for i in lote], [unicas[i][2] for i in lote])
+            beta = np.arctan2([unicas[i][2] for i in lote], [unicas[i][1] for i in lote])
+            hi = np.where(P > 0, Pmax / P, Pmin / P)
+            g = lambda lam, k: self.momentos_capacidad(lam * P[k], beta[k], tipo) - lam * m[k]   # noqa: E731
+            todos = np.arange(len(lote))
+            g_hi, g_0 = g(hi, todos), g(np.zeros(len(lote)), todos)
+            dc = np.where(g_hi > 0, 1.0 / hi, np.nan)
+            vivo = (g_hi <= 0) & (g_0 > 0)
+            for k in np.nonzero(~vivo & (g_hi <= 0))[0]:          # sin capacidad en P = 0: por demanda
+                dc[k] = self._dc_superficie(float(P[k]), *unicas[lote[k]][1:3], tipo)
+            k = np.nonzero(vivo)[0]
+            lo, hi_ = np.zeros(len(lote)), hi.copy()
+            if len(k):
+                a, b = _raiz_acotada_lote(lambda x, q: g(x, k[q]), np.zeros(len(k)), hi[k], g_0[k], g_hi[k], 1e-7 * hi[k])
+                q = np.nonzero(b - a > 1e-7 * b)[0]      # la tolerancia es relativa al extremo superior final
+                if len(q):
+                    a[q], b[q] = _raiz_acotada_lote(lambda x, r: g(x, k[q[r]]), a[q], b[q], g(a[q], k[q]), g(b[q], k[q]), 1e-7 * b[q])
+                lo[k], hi_[k] = a, b
+            hi = hi_
+            lam = 0.5 * (lo + hi)
+            dc = np.where(vivo, np.where(lam > 0, 1.0 / np.where(lam > 0, lam, 1.0), math.inf), dc)
+            for k, i in enumerate(lote):
+                cache[unicas[i]] = float(dc[k])
+        return np.array([cache[k] for k in claves])
+
     def _dc_superficie(self, P: float, Mx: float, My: float, tipo: str) -> float:
         Pmin, Pmax = self._limites_P(tipo)
         m = math.hypot(Mx, My)
@@ -743,7 +846,8 @@ class MotorInteraccion:
         n = n or self.params.n_puntos_tabla
         pos, neg = (math.pi / 2, -math.pi / 2) if eje == "x" else (0.0, math.pi)
         k = 1 if eje == "x" else 2
-        cp, cn = self.curva(pos), self.curva(neg)
+        esq = self._esquinas_tope(np.array([pos, neg]))
+        cp, cn = self.curva(pos, esq[0]), self.curva(neg, esq[1])
         P, M = cp.Pn, cp.serie("nominal")[k]
         s = np.concatenate([[0], np.cumsum(np.hypot(np.diff(M) / max(np.abs(M).max(), 1e-9),
                                                     np.diff(P) / max(np.abs(P).max(), 1e-9)))])

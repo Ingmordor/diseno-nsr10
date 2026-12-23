@@ -1,5 +1,6 @@
 // Las verificaciones que no cumplen, dichas en palabras claras: qué pasa, con sus cifras, y qué hacer.
 // El círculo «i» agrega otras soluciones prácticas y el artículo de la norma; sin teoría.
+import type { SistemaEstructural } from "../types/beamDTO";
 
 /** Dónde dibujar el marcador de una falla en el detallado. */
 export interface Lugar {
@@ -144,6 +145,12 @@ const REGLAS: Regla[] = [
     "",
     { clave: "resto", zona: "estribos", lado: "centro" },
   ]],
+  [/^ϕVn ≥ Vu en el confinamiento/, (_, c) => [
+    `No resiste el cortante en el confinamiento: resiste ${c.val} tonf y necesita ${c.lim} tonf.`,
+    "Reduce la separación o aumenta el diámetro, las ramas o la sección.",
+    "",
+    { clave: "v_conf", zona: "estribos" },
+  ]],
   [/^ϕVn ≥ Vu fuera del confinamiento/, (_, c) => [
     `No resiste el cortante fuera del confinamiento: resiste ${c.val} tonf y necesita ${c.lim} tonf.`,
     "Agrega estribos de transición, alarga el confinamiento o reduce la separación del resto.",
@@ -186,11 +193,11 @@ const REGLAS: Regla[] = [
     "",
     { clave: "capas", zona: "apoyo", cara: caraDe(m[1]) },
   ]],
-  [/^Barras (sup|inf)\. caben en la capa (\d)/, (m, c) => [
-    `No caben las barras de ${altura(m[1])} en la capa ${m[2]}: hay ${c.val} y caben ${c.lim}.`,
+  [/^Barras (sup|inf)\. caben en la capa (\d)(?: \((?:cara (izq|der)|centro)\))?/, (m, c) => [
+    `No caben las barras de ${altura(m[1])} en la capa ${m[2]}${m[3] ? `, junto al apoyo ${lado(m[3])}` : ", al centro del tramo"}: hay ${c.val} y caben ${c.lim}.`,
     "Quita barras, pásalas a otra capa o usa una viga más ancha.",
     "",
-    { clave: `capa${m[2]}`, zona: "baston", cara: caraDe(m[1]) },
+    { clave: `capa${m[2]}`, zona: "baston", cara: caraDe(m[1]), lado: m[3] ? ladoDe(m[3]) : "centro" },
   ]],
   [/^Gancho 90°/, (_, c) => [
     `el gancho necesita ldh = ${c.val} cm y hay ${c.lim} cm disponibles.`,
@@ -234,11 +241,14 @@ export function textoBreve(texto: string): string {
 /** «Apoyo 0 (C1)» se lee «Apoyo C1»: el índice interno no le dice nada a quien revisa. */
 export const nombreAmbito = (ambito: string) => ambito.replace(/^Apoyo \d+ \((.+)\)$/, "Apoyo $1");
 
-/** Cortante por capacidad con el acero colocado; `lado` es la cara donde más se pide. */
-export const fallaCortante = (tramo: number, phiVn: number, vu: number, ladoPeor: "izq" | "der"): MotivoFalla => ({
+/** Numeral del cortante de diseño según el sistema del tramo: pórticos 21.5.4.1, muros (y albañilería) 21.4.3, gravedad 11.5. */
+const ART_CORTANTE: Record<SistemaEstructural, string> = { porticos: "21.5.4.1", muros: "21.4.3", albanileria: "21.4.3", no_sismica: "11.5" };
+
+/** Cortante con el acero colocado; `lado` es la cara donde más se pide; `sistema`, el del tramo (sistemaTramo). */
+export const fallaCortante = (tramo: number, phiVn: number, vu: number, ladoPeor: "izq" | "der", sistema: SistemaEstructural): MotivoFalla => ({
   texto: `Tramo ${tramo}: no resiste el cortante. Resiste ${phiVn.toFixed(2)} tonf y necesita ${vu.toFixed(2)} tonf. Reduce la separación de estribos o usa un diámetro mayor.`,
-  detalle: "Agregar acero longitudinal también sube esta exigencia.",
-  norma: "E.060 21.4.3",
+  detalle: sistema === "no_sismica" ? "" : "Agregar acero longitudinal también sube esta exigencia.",
+  norma: `E.060 ${ART_CORTANTE[sistema] ?? "21.4.3"}`,
   lugar: { clave: "cortante", zona: "estribos", lado: ladoPeor },
 });
 

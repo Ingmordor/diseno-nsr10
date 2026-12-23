@@ -1,4 +1,7 @@
 import * as d3 from "d3";
+import { cortanteSismo25, cortanteSismo25ConSigno } from "../../engine/bloquesTramo";
+import { aceroPasa, estribosEnApoyos, placasConMontaje } from "../../lib/estribosApoyo";
+import { pielEnTramos } from "../../lib/pielViga";
 import { extensionZoom, sinAutoscroll } from "../../lib/zoomSeguro";
 import { GripVertical, Scan, TriangleAlert } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -6,23 +9,26 @@ import { createPortal } from "react-dom";
 import { diamBarra } from "../../engine/aceros";
 import { areaBarra } from "../../engine/aceros";
 import {
-  CASO_DEFLEXION_INICIAL, distribucionEstribo, peralteEfectivo, phiMnExacto, recalcularCapacidad, seccionesDePayload,
+  CASO_DEFLEXION_INICIAL, ajustarExtremo, analizarSeccionDoble, cotaExtremo, aplicarEdicion, apoyoAncho, peralteEfectivo, phiMnExacto, recalcularCapacidad, seccionesDePayload,
   separacionEstribo, verificarDeflexionViga, type CasoDeflexion, type Recalculo,
 } from "../../engine/capacidad";
 import { propiedadesTorsion } from "../../engine/torsion";
 import { seccionesEditadas } from "../../engine/secciones";
 import {
-  cajaTexto, ejesDeApoyos, fmt2, formatoCota, ubicarRotulo, ubicarRotulosBarras, type CajaTexto, type LineaBarra,
+  anchoTexto, cajaTexto, ejesDeApoyos, fmt2, formatoCota, nombreViga, ubicarRotulo, ubicarRotulosBarras, type CajaTexto, type LineaBarra,
   type LugarTexto, type RotuloBarra, type Trazo,
 } from "../../lib/geometria";
 import { asMin, asRequerido, rhoMax } from "../../lib/norma";
 import { acomodarBarras } from "../../lib/seccionDibujo";
+import { ALA_SECCION, contornoConLosa, losasSeccion, textoEstribosPlano } from "../../lib/planoVigaElevacion";
+import { textoRotuloEstribos } from "../../lib/rotuloArmado";
 import { cadenasBastones, faltaEnZona, nombreZona, proponerBaston, zonaAdmiteBaston, zonaEn } from "../../engine/bastones";
 import type { MotivoFalla } from "../../lib/mensajesFalla";
 import { avisosDeViga, fallasDeViga, fallasFlexion, type FallaViga } from "../../lib/verificaciones";
 import { dibujoFisico, useBeamStore, vigaDe, type VistaDetalle } from "../../store/useBeamStore";
-import { recalculoFisico, seccionesFisicas } from "../../lib/dibujoFisico";
-import type { ApoyoRender, BarraDespiece, Cota, PayloadDiseno, SeccionTransversal } from "../../types/beamDTO";
+import { esApoyoVertical, recalculoFisico, seccionesFisicas } from "../../lib/dibujoFisico";
+import type { ApoyoRender, BarraDespiece, Cota, EdicionBarra, PayloadDiseno, SeccionTransversal } from "../../types/beamDTO";
+import { COLOR_SECCION } from "../../lib/coloresSeccion";
 import { BarPopover, ladoEditado, nombreBarra } from "./BarPopover";
 import { ListaFallas } from "./ListaFallas";
 import { Cargando } from "../ui/Cargando";
@@ -32,6 +38,23 @@ import { sistemaDeViga } from "../../lib/sistemaViga";
 
 type G = d3.Selection<SVGGElement, unknown, null, undefined>;
 const FS = 9;                    // tamaño de texto base (px)
+const FS_ACERO = FS - 1.5;       // rótulos de acero: barras, bastones y estribos, todos del mismo tamaño
+const L_REF_SY = 8;              // m: un eje más corto toma la escala vertical de uno de este largo (no sale más peraltado)
+const H_MIN_PX = 40;             // px: alto mínimo de la viga en el alzado (chatas largas: se ven sus barras y estribos)
+const H_MAX_FRAC = 0.25;         // alto máximo de la viga: esta fracción del ancho útil (peraltadas cortas)
+
+/**
+ * Escala vertical del alzado (px/m), para cualquier largo y sección:
+ * 1. La de siempre: el doble de la horizontal, con mínimo de 70 px/m; un eje de menos de L_REF_SY m toma la de uno de
+ *    L_REF_SY m (si no, un solo tramo corto saldría mucho más peraltado que un eje de varios tramos).
+ * 2. El alto de la viga queda entre H_MIN_PX y H_MAX_FRAC del ancho: una chata larga no se pierde y una peraltada corta
+ *    no ocupa la vista. Con eso, el mismo peralte se ve igual en ejes de cualquier largo.
+ */
+export function escalaVertical(anchoUtil: number, L: number, H: number): number {
+  const sy = Math.max((2 * anchoUtil) / Math.max(L, L_REF_SY), 70);
+  const alto = Math.min(Math.max(H * sy, H_MIN_PX), Math.max(H_MIN_PX, H_MAX_FRAC * anchoUtil));
+  return alto / Math.max(H, 0.05);
+}
 const MARGEN_X = 70;
 
 interface Escalas {
@@ -58,6 +81,8 @@ interface TipDiag {
 /** Clic derecho sobre el alzado, fuera de una barra. */
 interface MenuAlzado extends TipDiag {
   arriba: boolean;
+  /** Apoyo bajo el cursor (dentro de una placa: poner o quitar sus estribos de montaje). */
+  apoyoIdx?: number;
 }
 
 /** Tarjeta de un punto de falla: se abre al pasar el cursor y queda fija con un clic. */
@@ -69,11 +94,6 @@ interface TipFalla {
   fija: boolean;
   /** Solo avisos en ese punto: la tarjeta va en ámbar. */
   aviso: boolean;
-}
-
-/** Clic derecho sobre un diagrama: abscisa y tramo para la memoria de cálculo. */
-interface MenuDiag extends TipDiag {
-  tramoIdx: number;
 }
 
 /** Deflexión que se grafica: la inmediata por carga viva o la diferida (más la inmediata por CV). */
@@ -94,7 +114,17 @@ interface Paneles {
   ejes: ({ nombre: string; s: number } | null)[];
   /** Corte elegido en el alzado: su sección se resalta y las demás quedan en gris. */
   corte: string | null;
+  /** Placas de apoyo donde el usuario quitó los estribos de montaje. */
+  montajeApagado: number[];
+  /** Barra elegida (abierta en su ventana de edición): lleva asas en sus extremos para arrastrarlos. */
+  seleccionada: string | null;
 }
+
+/** Asa de un extremo de la barra elegida: al arrastrarla el extremo se mueve, a 5 cm desde la cara de referencia. */
+export interface Agarre { id: string; extremo: "inicio" | "fin" }
+
+/** Clic en los estribos de montaje de una placa de apoyo. */
+interface MontajeClic { apoyoIdx: number; px: number; py: number }
 
 interface Callbacks {
   /** Tamaño (px sin zoom) de la vista base: del título hasta el diagrama de cortante, sin torsión ni deflexiones. */
@@ -105,9 +135,17 @@ interface Callbacks {
   onCasoDeflexion: (m: MenuCaso) => void;
   onBarra: (b: BarraClic) => void;
   onMenu: (b: BarraClic) => void;
+  /** Se presionó el asa de un extremo de la barra elegida. */
+  onAgarre: (a: Agarre) => void;
+  /** Abscisa (m, del dibujo) bajo el puntero: la usa el arrastre de un extremo. */
+  onPuntero: (f: (ev: PointerEvent) => number) => void;
+  /** Vista previa del arrastre, sin rehacer todo el dibujo: la barra elegida (en el dibujo) con la cota del extremo que se
+   *  mueve, y la curva ϕMn del diagrama de momentos. Al soltar se aplica la edición y se dibuja todo una vez. */
+  onVistaPrevia: (f: { barra: (b: BarraDespiece, extremo: "inicio" | "fin", cota: string) => void; capacidad: (r: Recalculo) => void }) => void;
   onEstribo: (e: EstriboClic) => void;
-  onMemoria: (x: number) => void;
-  onMenuDiag: (m: MenuDiag) => void;
+  onMontaje: (m: MontajeClic) => void;
+  /** Clic en un diagrama: memoria del tramo. */
+  onMemoria: (tramoIdx: number) => void;
   onMenuAlzado: (m: MenuAlzado) => void;
   onPuntoFalla: (t: TipFalla) => void;
   onSalirFalla: () => void;
@@ -130,8 +168,6 @@ function escribir<E extends d3.BaseType>(t: d3.Selection<E, unknown, null, undef
   });
   return t;
 }
-/** Ancho aproximado de un texto con subíndices (px). */
-const anchoTexto = (s: string, size: number) => s.replace(/_\{([^}]*)\}/g, (_, q: string) => q.slice(0, Math.ceil(q.length * 0.75))).length * size * 0.56;
 const txt = (g: G, x: number, y: number, t: string, o: { size?: number; color?: string; anchor?: string; weight?: string; deco?: string } = {}) =>
   escribir(g.append("text").attr("x", x).attr("y", y).attr("font-size", o.size ?? FS).attr("fill", o.color ?? "var(--sb-cota)")
     .attr("text-anchor", o.anchor ?? "middle").attr("font-weight", o.weight ?? "normal").attr("text-decoration", o.deco ?? "none"), t, o.size ?? FS);
@@ -142,14 +178,103 @@ const linea = (g: G, x1: number, y1: number, x2: number, y2: number, color = "va
   g.append("line").attr("x1", x1).attr("y1", y1).attr("x2", x2).attr("y2", y2).attr("stroke", color).attr("stroke-width", w)
     .attr("stroke-dasharray", dash ?? null);
 
-function cotaH(g: G, x1: number, x2: number, y: number, texto: string, abajo = false, fina = false) {
+/** Lugar del texto de una cota: su abscisa y los renglones que se aleja de la línea (0: en su lugar). */
+interface LugarCota { x: number; renglon: number }
+
+/** Lo que se aleja de su línea (px) el texto de cota que no cabe a ningún lado. */
+const RENGLON_COTA = FS + 1;
+/** Aire (px) que gana una fila de cotas con textos alejados un renglón, para que no toquen lo que sigue. */
+const AIRE_RENGLON = 6;
+
+/** ``lugar``: dónde va el texto si no va al centro (ver separarTextos). Con halo: la línea de eje que baja por el apoyo y
+ *  las líneas de referencia no lo cruzan. ``fs``: tamaño del texto (la cota T del despiece, más chica). */
+function cotaH(g: G, x1: number, x2: number, y: number, texto: string, abajo = false, fina = false, lugar?: LugarCota, fs = FS - 1) {
   const t = fina ? 2 : 3, w = fina ? 0.45 : 0.7;
   linea(g, x1, y, x2, y, "var(--sb-cota)", w);
   [x1, x2].forEach((x) => {
     linea(g, x, y - t - 1, x, y + t + 1, "var(--sb-cota)", w);
     linea(g, x - t, y + t, x + t, y - t, "var(--sb-cota)", fina ? 0.6 : 1);
   });
-  txt(g, (x1 + x2) / 2, abajo ? y + 10 : y - 3, texto, { size: FS - 1 });
+  const dy = (lugar?.renglon ?? 0) * RENGLON_COTA;
+  conHalo(txt(g, lugar?.x ?? (x1 + x2) / 2, abajo ? y + 10 + dy : y - 3 - dy, texto, { size: fs }));
+}
+
+/** Texto de una cota entre sus marcas x1 < x2 (px): ``cabe`` si entra entre ellas sin tocar sus trazos oblicuos. */
+interface TextoCota { x1: number; x2: number; w: number; cabe: boolean }
+const textoCota = (xa: number, xb: number, texto: string): TextoCota => {
+  const w = anchoTexto(texto, FS - 1), x1 = Math.min(xa, xb), x2 = Math.max(xa, xb);
+  return { x1, x2, w, cabe: x2 - x1 >= w + 8 };
+};
+
+/** Centros de textos en fila (en orden de x) separados `aire` px con el menor corrimiento: cada choque se reparte entre
+ *  los dos y una última pasada de izquierda a derecha asegura que ninguno quede encimado. */
+function repartir(cajas: { x: number; w: number }[], aire: number): number[] {
+  const xs = cajas.map((c) => c.x);
+  const falta = (k: number) => xs[k - 1] + (cajas[k - 1].w + cajas[k].w) / 2 + aire - xs[k];
+  for (let it = 0; it < 30; it++) {
+    let movio = false;
+    for (let k = 1; k < xs.length; k++) {
+      const f = falta(k);
+      if (f > 0.01) { xs[k - 1] -= f / 2; xs[k] += f / 2; movio = true; }
+    }
+    if (!movio) break;
+  }
+  for (let k = 1; k < xs.length; k++) xs[k] += Math.max(0, falta(k));
+  return xs;
+}
+
+/**
+ * Textos de una fila de cotas, como AutoCAD: el que cabe va al centro de su tramo y no se mueve; el que no cabe sale
+ * junto a su marca por el lado libre (primero la derecha, luego la izquierda). Libre: sin otro texto ni un tramo vacío
+ * debajo (se leería como suyo) y, de preferencia, fuera de la cadena (sobre el apoyo o tras su extremo); si no, sobre un
+ * tramo vecino con su texto al centro. Sin lado libre, se aleja un renglón sobre su tramo, separado lo justo de los otros
+ * que suben; si ahí lo cruza la fila vecina (`bloqueos`: lo que ocupa en ese renglón, px), queda en el suyo donde menos
+ * choca, aunque sea sobre un tramo vacío.
+ */
+function separarTextos(items: TextoCota[], bloqueos: [number, number][] = []): LugarCota[] {
+  const AIRE = 3, SALIDA = 5, MARCA = 3;
+  type Caja = [number, number];
+  const caja = (x: number, w: number): Caja => [x - w / 2, x + w / 2];
+  const cruce = ([a, b]: Caja, c: number, d: number) => Math.max(0, Math.min(b, d) - Math.max(a, c));
+  const centro = (q: TextoCota) => (q.x1 + q.x2) / 2;
+  const ocupadas: Caja[] = items.filter((q) => q.cabe).map((q) => caja(centro(q), q.w));
+  // Cuánto se encima a otros textos (con su aire); si pasa sobre un tramo vacío (de su marca al otro extremo del texto, en
+  // todo el largo del tramo: no lo salta) o cae sobre uno con su texto (más allá del trazo de sus marcas)
+  const encima = (k: Caja, otras: Caja[]) => otras.reduce((s, [c, d]) => s + cruce(k, c - AIRE, d + AIRE), 0);
+  const sobreVacio = ([a, b]: Caja, q: TextoCota) =>
+    items.some((o) => o !== q && !o.cabe && cruce([Math.min(a, q.x2), Math.max(b, q.x1)], o.x1, o.x2) > 0);
+  const sobreTramo = (k: Caja, q: TextoCota) => items.some((o) => o !== q && o.cabe && cruce(k, o.x1 + MARCA, o.x2 - MARCA) > 0);
+  const out: LugarCota[] = items.map((q) => ({ x: centro(q), renglon: 0 }));
+  const poner = (i: number, x: number) => { out[i].x = x; ocupadas.push(caja(x, items[i].w)); };
+  const porX = (a: number, b: number) => items[a].x1 - items[b].x1;
+  // De izquierda a derecha: el de la izquierda elige primero, como se leen las cadenas
+  const sinLado: number[] = [];
+  items.map((_q, i) => i).filter((i) => !items[i].cabe).sort(porX).forEach((i) => {
+    const q = items[i], lados = [q.x2 + SALIDA + q.w / 2, q.x1 - SALIDA - q.w / 2];
+    const libre = (x: number) => !encima(caja(x, q.w), ocupadas) && !sobreVacio(caja(x, q.w), q);
+    const x = lados.find((xx) => libre(xx) && !sobreTramo(caja(xx, q.w), q)) ?? lados.find(libre);
+    if (x === undefined) sinLado.push(i); else poner(i, x);
+  });
+  // Un renglón afuera; el que ahí cae sobre la fila vecina vuelve a su renglón
+  const bloqueado = (i: number, x: number) => encima(caja(x, items[i].w), bloqueos) > 0;
+  let suben = sinLado.filter((i) => !bloqueado(i, centro(items[i])));
+  const quedan = sinLado.filter((i) => !suben.includes(i));
+  while (suben.length) {
+    const xs = repartir(suben.map((i) => ({ x: centro(items[i]), w: items[i].w })), AIRE);
+    const malos = suben.filter((i, k) => bloqueado(i, xs[k]));
+    if (!malos.length) { suben.forEach((i, k) => { out[i] = { x: xs[k], renglon: 1 }; }); break; }
+    quedan.push(...malos);
+    suben = suben.filter((i) => !malos.includes(i));
+  }
+  // En su renglón, donde menos se encima a otro texto (junto a su marca o al lado de un texto vecino) y lo más cerca de
+  // su tramo
+  quedan.sort(porX).forEach((i) => {
+    const q = items[i];
+    const xs = [q.x2 + SALIDA + q.w / 2, q.x1 - SALIDA - q.w / 2, ...ocupadas.flatMap(([c, d]) => [d + AIRE + q.w / 2, c - AIRE - q.w / 2])];
+    const costo = (x: number) => encima(caja(x, q.w), ocupadas) * 1e3 + Math.abs(x - centro(q));
+    poner(i, xs.reduce((m, x) => (costo(x) < costo(m) - 1e-6 ? x : m)));
+  });
+  return out;
 }
 
 function rotura(g: G, x1: number, x2: number, y: number) {
@@ -159,24 +284,47 @@ function rotura(g: G, x1: number, x2: number, y: number) {
 }
 
 /** Muñones de apoyos y contorno de la viga en una franja (alzado y marcos de los diagramas). Sin muñón arriba si el apoyo termina en este nivel. */
-function contornoViga(g: G, p: PayloadDiseno, e: Escalas, yTop: number, yBot: number, sobre: number, bajo: number, achurar = false) {
-  const ap = p.apoyos_render;
+function contornoViga(g: G, p: PayloadDiseno, e: Escalas, yTop: number, yBot: number, sobre: number, bajo: number, achurar = false,
+                      fondo: (k: number) => number = () => yBot) {
+  const todos = p.apoyos_render, tr = p.tramos_render;
+  // Solo columnas y placas llevan muñón; la viga de apoyo va cortada (vigas_cruzadas) y la punta del voladizo se cierra
+  const ap = todos.filter(esApoyoVertical);
   const arriba = (a: ApoyoRender) => (a.continua_arriba === false ? 0 : sobre);
+  // Fondo junto a cada cara de un apoyo: el del tramo que llega por ese lado (tramos de distinto peralte)
+  const fondoIzq = (a: ApoyoRender) => (a.apoyo_idx > 0 ? fondo(a.apoyo_idx - 1) : fondo(0));
+  const fondoDer = (a: ApoyoRender) => (a.apoyo_idx < tr.length ? fondo(a.apoyo_idx) : fondo(tr.length - 1));
+  // Punta de voladizo: la viga se cierra en su extremo exterior (con viga de borde, en la cara exterior de esta)
+  if (todos[0]?.tipo === "libre") linea(g, e.X(todos[0].x_inicio), yTop, e.X(todos[0].x_inicio), fondo(0));
+  const ult = todos[todos.length - 1];
+  if (ult?.tipo === "libre") linea(g, e.X(ult.x_fin), yTop, e.X(ult.x_fin), fondo(tr.length - 1));
   if (achurar) {
-    ap.filter((a) => a.tipo === "placa").forEach((a) => {
+    // Concreto de cada tramo con su peralte, de las vigas de apoyo bajo la viga y de los muñones de columnas y placas
+    tr.forEach((t, k) => {
+      g.append("rect").attr("x", e.X(t.x_inicio)).attr("y", yTop).attr("width", e.X(t.x_fin) - e.X(t.x_inicio))
+        .attr("height", fondo(k) - yTop).attr("fill", COLOR_SECCION.concreto).attr("stroke", "none");
+    });
+    todos.filter((a) => !esApoyoVertical(a)).forEach((a) => {
+      g.append("rect").attr("x", e.X(a.x_inicio)).attr("y", yTop).attr("width", e.X(a.x_fin) - e.X(a.x_inicio))
+        .attr("height", Math.min(fondoIzq(a), fondoDer(a)) - yTop).attr("fill", COLOR_SECCION.concreto).attr("stroke", "none");
+    });
+    ap.forEach((a) => {
       g.append("rect").attr("x", e.X(a.x_inicio)).attr("y", yTop - arriba(a)).attr("width", e.X(a.x_fin) - e.X(a.x_inicio))
-        .attr("height", yBot + bajo - (yTop - arriba(a))).attr("fill", "url(#sb-achurado)").attr("stroke", "none");
+        .attr("height", yBot + bajo - (yTop - arriba(a))).attr("fill", COLOR_SECCION.concreto).attr("stroke", "none");
     });
   }
-  linea(g, e.X(ap[0].x_inicio), yTop, e.X(ap[ap.length - 1].x_fin), yTop);
-  p.tramos_render.forEach((t) => linea(g, e.X(t.x_inicio), yBot, e.X(t.x_fin), yBot));
-  ap.forEach((a, i) => {
+  // La cara superior de la viga (y el eje en los diagramas) no cruza una columna o placa que sigue arriba: ahí el
+  // concreto es del elemento vertical; sí cruza la viga de apoyo, la punta del voladizo y el apoyo del último piso
+  tr.forEach((t) => linea(g, e.X(t.x_inicio), yTop, e.X(t.x_fin), yTop));
+  todos.filter((a) => !esApoyoVertical(a) || a.continua_arriba === false)
+    .forEach((a) => linea(g, e.X(a.x_inicio), yTop, e.X(a.x_fin), yTop));
+  tr.forEach((t, k) => linea(g, e.X(t.x_inicio), fondo(k), e.X(t.x_fin), fondo(k)));
+  ap.forEach((a) => {
     const x0 = e.X(a.x_inicio), x1 = e.X(a.x_fin);
-    [[x0, i === 0], [x1, i === ap.length - 1]].forEach(([x, ext]) => {
-      if (ext) linea(g, x as number, yTop - arriba(a), x as number, yBot + bajo);
+    ([[x0, a === todos[0], fondoIzq(a)], [x1, a === ult, fondoDer(a)]] as const).forEach(([x, ext, yF]) => {
+      if (ext) linea(g, x, yTop - arriba(a), x, yBot + bajo);
       else {
-        if (arriba(a)) linea(g, x as number, yTop - arriba(a), x as number, yTop);
-        linea(g, x as number, yBot, x as number, yBot + bajo);
+        if (arriba(a)) linea(g, x, yTop - arriba(a), x, yTop);
+        linea(g, x, yF, x, yBot + bajo);
       }
     });
     if (arriba(a)) rotura(g, x0, x1, yTop - arriba(a));
@@ -209,10 +357,10 @@ function dibujarDetalle(
   const g = raiz as G;
   const L = p.geometria_global.largo_total;
   const H = p.geometria_global.altura_maxima;
-  const factorEsc = vd.escala12 ? 1.2 : 1.0;
+  const factorEsc = 1.0;
   const anchoDibujo = Math.round(ancho * factorEsc);
   const sx = Math.max(20, (anchoDibujo - 2 * MARGEN_X) / L);
-  const sy = Math.max(sx * 2, 70 * factorEsc);
+  const sy = escalaVertical(anchoDibujo - 2 * MARGEN_X, L, H);
   const e: Escalas = { X: (x) => MARGEN_X + x * sx, sx, sy, ancho: anchoDibujo };
   let y = 26;
 
@@ -234,10 +382,28 @@ function dibujarDetalle(
 
   const cadenas = cadenasBastones(p, rec.barras);
   const filasDe = (cara: "sup" | "inf") => Math.max(0, ...cadenas.filter((c) => c.cara === cara).map((c) => (c.fila ?? 0) + 1));
+  const deFila = (cara: "sup" | "inf", fila: number) => cadenas.filter((c) => c.cara === cara && (c.fila ?? 0) === fila);
+  // Textos de las cadenas, por fila y desde la de afuera: un texto que se aleja un renglón no sube donde la fila de afuera
+  // tiene su línea (con sus marcas) o sus textos. La fila de más afuera no tiene vecina: si un texto sube, gana aire
+  const textoDe = (c: Cota) => textoCota(e.X(c.x1), e.X(c.x2), formatoCota(c.valor));
+  const lugarCota = new Map<Cota, LugarCota>();
+  (["sup", "inf"] as const).forEach((cara) => {
+    for (let f = filasDe(cara) - 1; f >= 0; f--) {
+      const bloqueos = deFila(cara, f + 1).flatMap((c): [number, number][] => {
+        const t = textoDe(c), l = lugarCota.get(c)!;
+        return [[t.x1 - 3, t.x2 + 3], ...(l.renglon ? [] : [[l.x - t.w / 2, l.x + t.w / 2] as [number, number]])];
+      });
+      const cs = deFila(cara, f), ls = separarTextos(cs.map(textoDe), bloqueos);
+      cs.forEach((c, i) => lugarCota.set(c, ls[i]));
+    }
+  });
+  const aireFila = (cara: "sup" | "inf") => (deFila(cara, filasDe(cara) - 1).some((c) => lugarCota.get(c)!.renglon) ? AIRE_RENGLON : 0);
   if (vd.cotas) {
-    p.cotas.caras.forEach((c) => cotaH(g, e.X(c.x1), e.X(c.x2), y, formatoCota(c.valor)));
+    const ls = separarTextos(p.cotas.caras.map((c) => textoCota(e.X(c.x1), e.X(c.x2), formatoCota(c.valor))));
+    if (ls.some((l) => l.renglon)) y += AIRE_RENGLON;
+    p.cotas.caras.forEach((c, i) => cotaH(g, e.X(c.x1), e.X(c.x2), y, formatoCota(c.valor), false, false, ls[i]));
     y += 18;
-    y += 15 * filasDe("sup") + 26;
+    y += 15 * filasDe("sup") + 26 + aireFila("sup");
   } else {
     y += 16;
   }
@@ -247,7 +413,8 @@ function dibujarDetalle(
   const Ye = (yy: number) => yTop + (H - yy) * sy;
   cb.onMarco({ e, yTop, yBot });
   const gAlz = g.append("g");
-  contornoViga(gAlz, pVis, e, yTop, yBot, 26, 30, true);
+  // Cada tramo con su peralte (tramos de distinta sección en un mismo eje)
+  contornoViga(gAlz, pVis, e, yTop, yBot, 26, 30, true, (k) => Ye(pVis.tramos_render[k]?.y_fondo ?? 0));
   // Misma luz (11 px) entre el muñón de columna y la primera cota, arriba (muñón de 26) y abajo (muñón de 30)
   const yCadena = (c: Cota) => (c.cara === "sup" ? yTop - 37 - 15 * (c.fila ?? 0) : yBot + 41 + 15 * (c.fila ?? 0));
   // Vigas que cruzan: su corte real b × h achurado, por debajo de estribos y barras; el nombre y la sección al pasar el cursor
@@ -260,12 +427,14 @@ function dibujarDetalle(
   if (vd.confinamiento) {
     const Lo = (k: number) => {
       const t = p.tramos_render[k], er = rec.estribos[k];
-      return !t || er?.viga_chata ? 0 : Math.min((2 * t.h_cm) / 100, (t.x_fin - t.x_inicio) / 2);
+      return !t || er?.viga_chata || t.gravedad ? 0 : Math.min((2 * t.h_cm) / 100, (t.x_fin - t.x_inicio) / 2);
     };
     const gConf = gAlz.append("g").attr("pointer-events", "none");
     p.apoyos_render.forEach((a, i) => {
+      if (!esApoyoVertical(a)) return;   // viga de apoyo o voladizo: sin nudo que confinar
       const x0 = a.x_inicio - Lo(i - 1), x1 = a.x_fin + Lo(i);
-      [["url(#sb-confinamiento)", 1], ["#5b6470", 0.14]].forEach(([fill, op]) => {
+      // Sobre el concreto: celeste (como la zona Lo de columnas) con su rayado
+      [["var(--sb-select)", 0.16], ["url(#sb-confinamiento)", 1]].forEach(([fill, op]) => {
         gConf.append("rect").attr("x", e.X(x0)).attr("y", yTop).attr("width", e.X(x1) - e.X(x0)).attr("height", yBot - yTop)
           .attr("fill", fill as string).attr("opacity", op as number);
       });
@@ -281,7 +450,9 @@ function dibujarDetalle(
     ev.stopPropagation();
     const r = svg.getBoundingClientRect();
     const [mx, my] = d3.pointer(ev, gAlz.node());
-    cb.onMenuAlzado({ px: ev.clientX - r.left, py: ev.clientY - r.top, x: (mx - MARGEN_X) / e.sx, arriba: my < yMedio });
+    const x = (mx - MARGEN_X) / e.sx;
+    const apoyoIdx = pVis.apoyos_render.find((a) => x >= a.x_inicio && x <= a.x_fin)?.apoyo_idx;
+    cb.onMenuAlzado({ px: ev.clientX - r.left, py: ev.clientY - r.top, x, arriba: my < yMedio, apoyoIdx });
   });
   // Estribos por tramo (clicables: abren el editor «Estribos · Tramo N» e iluminan en cian)
   const gEstribos = gAlz.append("g");
@@ -298,12 +469,12 @@ function dibujarDetalle(
       .attr("fill", "transparent");
     const gLineas = gTr.append("g");
     er.x_estribos.forEach((x) => {
-      linea(gLineas, e.X(x), ySupPx, e.X(x), yInfPx, activo ? "var(--sb-hover)" : "var(--sb-estribo)", activo ? 1.5 : 0.7);
+      linea(gLineas, e.X(x), ySupPx, e.X(x), yInfPx, activo ? "var(--sb-hover)" : "var(--sb-estribo)", activo ? 1.5 : 0.6);
     });
     gTr.on("mouseenter", () => {
       gLineas.selectAll("line").attr("stroke", "var(--sb-hover)").attr("stroke-width", 1.5);
     }).on("mouseleave", () => {
-      if (!activo) gLineas.selectAll("line").attr("stroke", "var(--sb-estribo)").attr("stroke-width", 0.7);
+      if (!activo) gLineas.selectAll("line").attr("stroke", "var(--sb-estribo)").attr("stroke-width", 0.6);
     }).on("click", (ev: MouseEvent) => {
       ev.stopPropagation();
       const r = svg.getBoundingClientRect();
@@ -315,6 +486,59 @@ function dibujarDetalle(
       gTr.append("rect").attr("x", e.X(tr.x_inicio)).attr("y", yBot + 6).attr("width", Math.max(2, er.Lo * e.sx))
         .attr("height", 2.5).attr("fill", "var(--sb-hover)");
     }
+  });
+  // Estribos de suspensión donde llega una viga secundaria (E.060 11.5.8): adicionales a los del tramo, a cada lado de ella
+  (pVis.suspensiones ?? []).forEach((s) => {
+    const gS = gEstribos.append("g");
+    s.x_estribos.forEach((x) => linea(gS, e.X(x), Ye(s.y_superior), e.X(x), Ye(s.y_inferior), "var(--sb-estribo)", 0.6));
+  });
+  // Acero de piel de cada tramo: líneas finas en la altura y su rótulo «1Ø3/8" c/cara» (clic: editar con los estribos). Sus
+  // líneas son obstáculos y su rótulo se acomoda junto con los de bastones: ninguno se encima con otro
+  const lineasPiel: LineaBarra[] = [];
+  const rotulosPiel: { r: RotuloBarra; etiqueta: string; color: string; tramo: number }[] = [];
+  pielEnTramos(pVis.apoyos_render, pVis.tramos_render, rec.estribos, rec.barras).forEach((q) => {
+    const gP = gEstribos.append("g").style("cursor", "pointer").on("click", (ev: MouseEvent) => {
+      ev.stopPropagation();
+      const r = svg.getBoundingClientRect();
+      onEstribo({ tramoIdx: q.tramo_idx, px: ev.clientX - r.left, py: ev.clientY - r.top });
+    });
+    q.ys.forEach((yy) => {
+      linea(gP, e.X(q.x_inicio), Ye(yy), e.X(q.x_fin), Ye(yy), "transparent", 6);
+      linea(gP, e.X(q.x_inicio), Ye(yy), e.X(q.x_fin), Ye(yy), "var(--sb-baston)", 0.9);
+    });
+    const t = pVis.tramos_render[q.tramo_idx];
+    q.ys.forEach((yy) => lineasPiel.push({ id: `PIEL_${q.tramo_idx}_${yy}`, x0: e.X(q.x_inicio), x1: e.X(q.x_fin), y: Ye(yy) }));
+    rotulosPiel.push({
+      r: { id: `PIEL_${q.tramo_idx}`, rangos: [[e.X(t.x_inicio), e.X(t.x_fin)]], yBarra: Ye(q.ys[q.ys.length - 1]), abajo: false,
+        ancho: anchoTexto(q.texto, FS_ACERO) + 4, alto: FS - 1 },
+      etiqueta: q.texto, color: "var(--sb-baston)", tramo: q.tramo_idx,
+    });
+    gP.append("title").text(`Acero de piel · Tramo ${q.tramo_idx + 1} — clic para editar`);
+  });
+  // Estribos de montaje dentro de las placas de apoyo largas por donde pasa acero de corrido: 1@.05, rto@.25 c/ext. con su
+  // rótulo en dos líneas, como el plano. Clic en ellos: quitarlos de esa placa; clic derecho en la placa: volver a ponerlos
+  placasConMontaje(pVis.apoyos_render, rec.barras).forEach((ap) => {
+    gAlz.insert("rect", ":first-child").attr("x", e.X(ap.x_inicio)).attr("y", yTop - 10).attr("width", e.X(ap.x_fin) - e.X(ap.x_inicio))
+      .attr("height", yBot - yTop + 20).attr("fill", "transparent");
+  });
+  estribosEnApoyos(pVis.apoyos_render, rec.barras, rec.estribos, paneles.montajeApagado).forEach((ea) => {
+    const ySupPx = Ye(ea.y_superior), yInfPx = Ye(ea.y_inferior);
+    const ap = pVis.apoyos_render[ea.apoyo_idx], xc = e.X((ap.x_inicio + ap.x_fin) / 2);
+    const gM = gEstribos.append("g").style("cursor", "pointer");
+    gM.append("rect").attr("x", e.X(ap.x_inicio)).attr("y", Math.min(ySupPx, yInfPx)).attr("width", e.X(ap.x_fin) - e.X(ap.x_inicio))
+      .attr("height", yBot + 24 - Math.min(ySupPx, yInfPx)).attr("fill", "transparent");
+    const gLineas = gM.append("g");
+    ea.x_estribos.forEach((x) => linea(gLineas, e.X(x), ySupPx, e.X(x), yInfPx, "var(--sb-estribo)", 0.6));
+    txt(gM, xc, yBot + 11, textoRotuloEstribos(1, 0, ea.lineas[0]), { size: FS_ACERO, color: "var(--sb-estribo-txt)" });
+    txt(gM, xc, yBot + 20, ea.lineas[1], { size: FS_ACERO, color: "var(--sb-estribo-txt)" });
+    gM.on("mouseenter", () => gLineas.selectAll("line").attr("stroke", "var(--sb-hover)").attr("stroke-width", 1.5))
+      .on("mouseleave", () => gLineas.selectAll("line").attr("stroke", "var(--sb-estribo)").attr("stroke-width", 0.6))
+      .on("click", (ev: MouseEvent) => {
+        ev.stopPropagation();
+        const r = svg.getBoundingClientRect();
+        cb.onMontaje({ apoyoIdx: ea.apoyo_idx, px: ev.clientX - r.left, py: ev.clientY - r.top });
+      });
+    gM.append("title").text(`Estribos de montaje · ${ap.label} — clic para quitarlos`);
   });
 
   // Marcas de cortes: clic en una resalta su sección transversal (las demás en gris); clic en otro lugar, todo normal
@@ -334,8 +558,15 @@ function dibujarDetalle(
 
   // Barras longitudinales (clicables)
   const gBar = g.append("g");
+  // Asas de la barra elegida, por encima de todo lo del alzado
+  const gAsas = g.append("g");
+  cb.onPuntero((ev) => (d3.pointer(ev, gBar.node())[0] - MARGEN_X) / e.sx);
+  const vistaPrevia: { barra: (b: BarraDespiece, extremo: "inicio" | "fin", cota: string) => void; capacidad: (r: Recalculo) => void } = {
+    barra: () => undefined, capacidad: () => undefined,
+  };
+  cb.onVistaPrevia(vistaPrevia);
   const cajasEtiqueta: CajaTexto[] = [];
-  const lineasBarra: LineaBarra[] = [];
+  const lineasBarra: LineaBarra[] = [...lineasPiel];
   const rotulos: { r: RotuloBarra; etiqueta: string; color: string }[] = [];
   rec.barras.forEach((b) => {
     const dc = rec.dcBarra[b.id_barra];
@@ -346,26 +577,52 @@ function dibujarDetalle(
     const grupo = gBar.append("g").style("cursor", "pointer");
     grupo.append("path").attr("d", d).attr("fill", "none").attr("stroke", "transparent").attr("stroke-width", 9);
     const trazo = grupo.append("path").attr("d", d).attr("fill", "none").attr("stroke", color)
-      .attr("stroke-width", b.tipo.startsWith("CORRIDA") ? 1.6 : 1.4);
+      .attr("stroke-width", 1.3).attr("stroke-linejoin", "round");
     const evento = (ev: MouseEvent): BarraClic => {
       const r = svg.getBoundingClientRect();
       const [mx, my] = d3.pointer(ev, gBar.node());
       return { barra: b, px: ev.clientX - r.left, py: ev.clientY - r.top, x: (mx - MARGEN_X) / e.sx, arriba: my < yMedio };
     };
-    grupo.on("mouseenter", () => trazo.attr("stroke", "#10b981").attr("stroke-width", 2.6))
-      .on("mouseleave", () => trazo.attr("stroke", color).attr("stroke-width", b.tipo.startsWith("CORRIDA") ? 1.6 : 1.4))
+    grupo.on("mouseenter", () => trazo.attr("stroke", "var(--sb-hover)").attr("stroke-width", 2.2))
+      .on("mouseleave", () => { if (paneles.seleccionada !== b.id_barra) trazo.attr("stroke", color).attr("stroke-width", 1.3); })
       .on("click", (ev: MouseEvent) => { ev.stopPropagation(); onBarra(evento(ev)); })
       .on("contextmenu", (ev: MouseEvent) => { ev.preventDefault(); ev.stopPropagation(); onMenu(evento(ev)); });
     grupo.append("title").text(`${b.rotulo_texto} · D/C = ${dc.dc.toFixed(2)} (clic: editar · clic derecho: opciones)`);
     const yb = Ye(b.geometria_svg[b.gancho_inicio > 0 ? 1 : 0][1]);
+    if (paneles.seleccionada === b.id_barra) {
+      trazo.attr("stroke", "var(--sb-hover)").attr("stroke-width", 2.2);
+      const asas = (["inicio", "fin"] as const).map((extremo) => {
+        // Del mismo tamaño en pantalla con cualquier zoom (como los puntos de falla: escalarPuntosFalla)
+        const xa = e.X(extremo === "inicio" ? b.x_inicio : b.x_fin);
+        const asa = gAsas.append("g").attr("class", "punto-falla").attr("data-x", xa).attr("data-y", yb)
+          .attr("transform", `translate(${xa},${yb})`).style("cursor", "ew-resize")
+          .on("pointerdown", (ev: PointerEvent) => { ev.preventDefault(); ev.stopPropagation(); cb.onAgarre({ id: b.id_barra, extremo }); })
+          .on("click", (ev: MouseEvent) => ev.stopPropagation());
+        asa.append("rect").attr("x", -6).attr("y", -6).attr("width", 12).attr("height", 12).attr("fill", "transparent");
+        asa.append("rect").attr("x", -2.5).attr("y", -2.5).attr("width", 5).attr("height", 5)
+          .attr("fill", "var(--sb-bg)").attr("stroke", "var(--sb-hover)").attr("stroke-width", 1);
+        asa.append("title").text("Arrastre para mover el extremo (a 5 cm de la cara)");
+        return asa;
+      });
+      // Cota en vivo del extremo que se mueve, junto a su asa
+      const cotaViva = txt(gAsas, 0, yb - 8, "", { size: FS_ACERO, color: "var(--sb-hover)" }).attr("pointer-events", "none");
+      vistaPrevia.barra = (q, extremo, cota) => {
+        const dq = q.geometria_svg.map(([x, yy], i) => `${i ? "L" : "M"}${e.X(x)},${Ye(yy)}`).join(" ");
+        grupo.selectAll("path").attr("d", dq);
+        [q.x_inicio, q.x_fin].forEach((x, i) => asas[i].attr("data-x", e.X(x)).attr("transform", function () {
+          return (this.getAttribute("transform") ?? "").replace(/translate\([^)]*\)/, `translate(${e.X(x)},${yb})`);
+        }));
+        conHalo(cotaViva.attr("x", e.X(extremo === "inicio" ? q.x_inicio : q.x_fin)).text(cota));
+      };
+    }
     lineasBarra.push({ id: b.id_barra, x0: e.X(b.x_inicio), x1: e.X(b.x_fin), y: yb });
     if (vd.cotas) {
-      const etiqueta = `${b.cantidad}ø${b.diametro}`;
-      const ancho = etiqueta.length * (FS - 1.5) * 0.56 + 4;
+      const etiqueta = `${b.cantidad}Ø${b.diametro}`;
+      const ancho = anchoTexto(etiqueta, FS_ACERO) + 4;
       if (b.tipo.startsWith("CORRIDA")) {
         p.tramos_render.forEach((t) => {
           const xc = e.X((t.x_inicio + t.x_fin) / 2), yc = b.cara === "sup" ? yTop - 3 : yBot + 9;
-          conHalo(txt(gBar, xc, yc, etiqueta, { size: FS - 1.5, color: "var(--sb-corrida)" }));
+          conHalo(txt(gBar, xc, yc, etiqueta, { size: FS_ACERO, color: "var(--sb-corrida)" }));
           // Los rótulos de las corridas ocupan su lugar: los de los bastones no se les encima
           cajasEtiqueta.push([xc - ancho / 2, yc - (FS - 1), xc + ancho / 2, yc + 1]);
         });
@@ -383,13 +640,36 @@ function dibujarDetalle(
       }
     }
   });
+  // Estribos de suspensión: rectángulo entrecortado, fino y gris alrededor de la zona, y su rótulo pegado debajo (si
+  // chocaría con otro rótulo, a un lado). Arriba y abajo sobresale de la viga salvo que cruce el rótulo de una corrida
+  (pVis.suspensiones ?? []).forEach((s) => {
+    const x0 = e.X(Math.min(...s.x_estribos) - 0.05), x1 = e.X(Math.max(...s.x_estribos) + 0.05);
+    const cruza = (yy: number) => cajasEtiqueta.some(([a, b, c, d]) => a < x1 && x0 < c && b <= yy && yy <= d);
+    const y0 = cruza(yTop - 6) ? yTop - 1.5 : yTop - 6, y1 = cruza(yBot + 6) ? yBot + 1.5 : yBot + 6;
+    gBar.append("rect").attr("x", x0).attr("y", y0).attr("width", x1 - x0).attr("height", y1 - y0).attr("fill", "none")
+      .attr("stroke", "var(--sb-text-dim)").attr("stroke-width", 0.6).attr("stroke-dasharray", "3 2").attr("pointer-events", "none");
+    const w = anchoTexto(s.texto, FS_ACERO), xm = (x0 + x1) / 2;
+    const caja = (xc: number, yc: number): CajaTexto => [xc - w / 2, yc - (FS - 1), xc + w / 2, yc + 1];
+    // Sin encimarse a otro rótulo ni cruzar las líneas de referencia de las cotas de bastones inferiores
+    const refs = vd.cotas ? cadenas.filter((c) => c.cara === "inf" && c.x_ref !== undefined).map((c) => e.X(c.x_ref!)) : [];
+    const libre = (q: CajaTexto) => !cajasEtiqueta.some(([a, b, c, d]) => a < q[2] && q[0] < c && b < q[3] && q[1] < d)
+      && !refs.some((x) => q[0] - 2 < x && x < q[2] + 2);
+    // Lo más cerca del centro del rectángulo: debajo o una fila más abajo
+    const xs = [xm, x1 + 3 + w / 2, x0 - 3 - w / 2, ...refs.flatMap((x) => [x + 4 + w / 2, x - 4 - w / 2])];
+    const opciones = [0, 11].flatMap((dy) => xs.map((xc) => [xc, dy]))
+      .sort((a, b) => Math.abs(a[0] - xm) - Math.abs(b[0] - xm) || a[1] - b[1]).map(([xc, dy]) => caja(xc, y1 + 9 + dy));
+    const q = opciones.find(libre) ?? opciones[0];
+    cajasEtiqueta.push(q);
+    conHalo(txt(gBar, (q[0] + q[2]) / 2, q[3] - 1, s.texto, { size: FS_ACERO, color: "var(--sb-estribo-txt)" })).attr("pointer-events", "none");
+  });
   // Rótulos de bastones al final, ya con todas las barras y las corridas conocidas: sin encimarse ni tapar barras ajenas
+  rotulos.push(...rotulosPiel);
   const ubicados = ubicarRotulosBarras(rotulos.map((q) => q.r), lineasBarra, cajasEtiqueta);
   rotulos.forEach(({ r, etiqueta, color }) => {
     const u = ubicados.get(r.id);
     if (!u) return;
     if (u.guia) linea(gBar, u.guia[0], u.guia[1], u.guia[2], u.guia[3], color, 0.5).attr("opacity", 0.75).attr("pointer-events", "none");
-    conHalo(txt(gBar, u.x, u.y, etiqueta, { size: FS - 1.5, color })).attr("pointer-events", "none");
+    conHalo(txt(gBar, u.x, u.y, etiqueta, { size: FS_ACERO, color })).attr("pointer-events", "none");
   });
 
   // Puntos de falla, por encima de barras y rótulos: ϕMn < Mu en la cara de un apoyo (sobre el apoyo) o en el vano
@@ -439,37 +719,39 @@ function dibujarDetalle(
       .on("dblclick", (ev: MouseEvent) => ev.stopPropagation())
       .on("click", (ev: MouseEvent) => { ev.stopPropagation(); abrir(ev, true); });
   });
-  if (ejesApoyo.length) {
-    // Por detrás de todo, hasta el final del muñón inferior
-    const gEje = g.insert("g", ":first-child").attr("pointer-events", "none");
-    ejesApoyo.forEach((q) => linea(gEje, e.X(q.s), yBurbuja + R_EJE, e.X(q.s), yBot + 30, "var(--sb-text-dim)", 0.6, "10 3 2 3"));
-  }
   y = yBot + 41;
 
   // Cadenas de cotas de bastones, con una línea de referencia hasta el extremo de cada barra; rótulos de estribos
   if (vd.cotas) {
     const gCot = g.insert("g", "g").attr("pointer-events", "none");
-    cadenas.forEach((c) => {
-      const yy = yCadena(c);
-      linea(gCot, e.X(c.x_ref!), yy, e.X(c.x_ref!), Ye(c.y_ref!), "var(--sb-cota)", 0.5, "2 2");
-      cotaH(gCot, e.X(c.x1), e.X(c.x2), yy, formatoCota(c.valor), c.cara === "inf");
-    });
-    y += 15 * filasDe("inf") + 14;
+    // Primero todas las líneas de referencia: el halo de cada texto las interrumpe, sean de su cadena o de otra
+    cadenas.forEach((c) => linea(gCot, e.X(c.x_ref!), yCadena(c), e.X(c.x_ref!), Ye(c.y_ref!), "var(--sb-cota)", 0.5, "2 2"));
+    cadenas.forEach((c) => cotaH(gCot, e.X(c.x1), e.X(c.x2), yCadena(c), formatoCota(c.valor), c.cara === "inf", false, lugarCota.get(c)));
+    y += 15 * filasDe("inf") + 14 + aireFila("inf");
+  }
+  if (ejesApoyo.length) {
+    // Por detrás de todo (también de las cadenas de cotas, cuyos textos lo interrumpen con su halo), hasta el final del
+    // muñón inferior
+    const gEje = g.insert("g", ":first-child").attr("pointer-events", "none");
+    ejesApoyo.forEach((q) => linea(gEje, e.X(q.s), yBurbuja + R_EJE, e.X(q.s), yBot + 30, "var(--sb-text-dim)", 0.6, "10 3 2 3"));
   }
   const fcViga = vigaDe(useBeamStore.getState().edificio, p.id_viga)?.viga.tramos[0]?.fc ?? 210;
   const conTraslapes = despieceConTraslapes(rec.barras, pVis, fcViga);
+  // Rótulos de estribos: centrados en su tramo; si se montarían sobre el del tramo vecino (tramos cortos), bajan
+  const cajasEst: CajaTexto[] = [];
+  let yEstMax = y;
   estribosConTraslape(rec.estribos, conTraslapes, pVis, fcViga).forEach((er) => {
     const t = p.tramos_render[er.tramo_idx];
     const xc = e.X((t.x_inicio + t.x_fin) / 2);
-    const suf = er.solo_izquierda ? "desde izq." : "c/ext";
-    const prefR = er.n_ramas > 2 ? `${er.n_ramas}r ` : "1";
-    const dist = `${distribucionEstribo(er)} ${suf}`;
-    // La cantidad (er.n_estribos) queda para el metrado; el plano solo lleva la distribución
-    const lineas = (t.x_fin - t.x_inicio) * e.sx > (dist.length + 16) * 4.6
-      ? [`Estribos ${prefR}ø${er.diametro}: ${dist}`]
-      : [`Estribos ${prefR}ø${er.diametro}:`, dist];
+    // El rótulo del plano («1□Ø3/8":1@.05,8@.10,rto@.25 c/ext.», lib/rotuloArmado.ts); la cantidad (er.n_estribos) queda
+    // para el metrado. En una línea si cabe en su tramo; si no, en dos, cortado tras «:» (no invade el tramo vecino)
+    const unaLinea = textoRotuloEstribos(1, 0, textoEstribosPlano(er)) + (er.n_ramas > 2 ? ` (${er.n_ramas} ramas)` : "");
+    const corte = unaLinea.indexOf(":") + 1;
+    const lineas = anchoTexto(unaLinea, FS_ACERO) < (t.x_fin - t.x_inicio) * e.sx - 8 ? [unaLinea] : [unaLinea.slice(0, corte), unaLinea.slice(corte)];
     // La separación en el traslape solo se ve con el despiece a la vista (no va al plano de AutoCAD)
     if (vd.despiece && er.s_traslape) lineas.push(`(@${formatoCota(er.s_traslape)} en traslape)`);
+    // Tramo solo por gravedad dentro de un pórtico sísmico (chato o marcado a mano): se dice bajo sus estribos (no va al plano)
+    if (t.gravedad && p.viga.config?.sistema_estructural !== "no_sismica") lineas.push("(tramo por gravedad)");
     const gLbl = g.append("g").style("cursor", "pointer")
       .on("click", (ev: MouseEvent) => {
         ev.stopPropagation();
@@ -477,9 +759,18 @@ function dibujarDetalle(
         onEstribo({ tramoIdx: er.tramo_idx, px: ev.clientX - r.left, py: ev.clientY - r.top });
       });
     const colLbl = tramoEstriboActivo === er.tramo_idx ? "var(--sb-hover)" : "var(--sb-estribo-txt)";
-    lineas.forEach((l, i) => txt(gLbl, xc, y + i * 11, l, { size: FS - 1, color: colLbl }));
+    const w = Math.max(...lineas.map((l) => anchoTexto(l, FS_ACERO))) / 2 + 4, alto = lineas.length * 10;
+    let y0 = y;
+    for (let k = 0; k < 8; k++) {
+      const choca = cajasEst.find(([x0, ya, x1, yb]) => x0 < xc + w && xc - w < x1 && ya < y0 + alto - 9 && y0 - 9 < yb);
+      if (!choca) break;
+      y0 = choca[3] + 13;
+    }
+    cajasEst.push([xc - w, y0 - 9, xc + w, y0 - 9 + alto]);
+    yEstMax = Math.max(yEstMax, y0 + alto - 11);
+    lineas.forEach((l, i) => txt(gLbl, xc, y0 + i * 10, l, { size: FS_ACERO, color: colLbl }));
   });
-  y += 38;
+  y = Math.max(y + 38, yEstMax + 16);
 
   // Secciones transversales (las deflexiones se ven en su propio gráfico, más abajo)
   if (vd.secciones) {
@@ -495,7 +786,7 @@ function dibujarDetalle(
   if (vd.diagramas) {
     // La línea guía de los diagramas se repite sobre el alzado, en la misma abscisa
     const alzado: [number, number] = [yTop - 12, yBot + 12];
-    y = dibujarMomentos(g, pVis, rec, e, y + 14, cb, paneles.momento, alzado);
+    y = dibujarMomentos(g, pVis, rec, e, y + 14, cb, paneles.momento, alzado, vistaPrevia);
     y = dibujarCortantes(g, pVis, p, rec, e, y + 18, cb, paneles.cortante, alzado);
     cb.onBase({ ancho: anchoDibujo + 10, alto: y + 8 });
     y = dibujarTorsion(g, pVis, rec, e, y + 18, paneles.torsion, cb);
@@ -504,15 +795,23 @@ function dibujarDetalle(
   return y + 30;
 }
 
-/** «Sup.: ● 3ø3/4" + ○ 2ø5/8"»: como en la sección, bastones rellenos y corridas en anillo. */
-function textoCara(g: G, x: number, y: number, s: SeccionTransversal, cara: "sup" | "inf") {
+/** «Sup.: ● 3Ø3/4" + ○ 2Ø5/8"»: como en la sección, bastones rellenos y corridas en anillo. */
+function partesCara(s: SeccionTransversal, cara: "sup" | "inf") {
   const grupos = (corrida: boolean) => {
     const m = new Map<string, number>();
     s.varillas.filter((v) => v.cara === cara && v.tipo.startsWith("CORRIDA") === corrida && v.tipo !== "PIEL")
       .forEach((v) => m.set(v.diametro, (m.get(v.diametro) ?? 0) + 1));
-    return [...m.entries()].sort((a, b) => diamBarra(b[0]) - diamBarra(a[0])).map(([d, n]) => `${n}ø${d}`).join(" + ");
+    return [...m.entries()].sort((a, b) => diamBarra(b[0]) - diamBarra(a[0])).map(([d, n]) => `${n}Ø${d}`).join(" + ");
   };
-  const partes = [{ t: grupos(false), c: "var(--sb-baston)", s: "● " }, { t: grupos(true), c: "var(--sb-corrida)", s: "○ " }].filter((q) => q.t);
+  return [{ t: grupos(false), c: "var(--sb-baston)", s: "● " }, { t: grupos(true), c: "var(--sb-corrida)", s: "○ " }].filter((q) => q.t);
+}
+
+/** Ancho en px del rótulo de una cara (para separar las secciones sin que sus rótulos se encimen). */
+const anchoCara = (s: SeccionTransversal, cara: "sup" | "inf") =>
+  anchoTexto(`${cara === "sup" ? "Sup.: " : "Inf.: "}${partesCara(s, cara).map((q) => q.s + q.t).join(" + ")}`, FS - 2);
+
+function textoCara(g: G, x: number, y: number, s: SeccionTransversal, cara: "sup" | "inf") {
+  const partes = partesCara(s, cara);
   const t = g.append("text").attr("x", x).attr("y", y).attr("font-size", FS - 2).attr("fill", "var(--sb-cota)").attr("text-anchor", "middle");
   t.append("tspan").text(cara === "sup" ? "Sup.: " : "Inf.: ");
   partes.forEach((q, i) => {
@@ -522,20 +821,28 @@ function textoCara(g: G, x: number, y: number, s: SeccionTransversal, cara: "sup
   });
 }
 
+/** Refuerzo de piel (E.060 10.6.7) o longitudinal de torsión, cuando se requiere: «Lat.: 1Ø3/8" c/cara», como la memoria. */
+const conPiel = (s: SeccionTransversal) => !!s.texto_piel && !/^no requerido/i.test(s.texto_piel);
+const textoPiel = (s: SeccionTransversal) => `Lat.: ${s.texto_piel}`;
+
 /** `corte`: sección resaltada desde su marca en el alzado; las demás quedan en gris. */
 function dibujarSecciones(g: G, secs: SeccionTransversal[], e: Escalas, y0: number, corte: string | null): number {
   const n = secs.length;
   if (!n) return y0;
   const util = e.ancho - 40;
-  const porFila = Math.max(3, Math.min(n, Math.floor(util / 110)));
+  // Cada sección ocupa al menos el ancho de su rótulo más largo, el de piel incluido (más aire): así los rótulos vecinos
+  // no se encuentran
+  const anchoRot = Math.max(...secs.flatMap((s) => [anchoCara(s, "sup"), anchoCara(s, "inf"), conPiel(s) ? anchoTexto(textoPiel(s), FS - 2) : 0])) + 18;
+  const porFila = Math.max(1, Math.min(n, Math.floor(util / Math.max(110, anchoRot))));
   const slot = util / porFila;
   const hMax = Math.max(...secs.map((s) => s.h));
-  const ala = 0.25, losa = 0.2;
+  const ala = ALA_SECCION;
   const ss = Math.min(68, (slot * 0.6) / Math.max(...secs.map((s) => s.b + 2 * ala)), 44 / hMax);
-  const altoFila = hMax * ss + (secs.some((s) => s.texto_piel && !/^no requerido/i.test(s.texto_piel)) ? 81 : 72);
+  const altoFila = hMax * ss + (secs.some(conPiel) ? 81 : 72);
   secs.forEach((s, k) => {
     const fila = Math.floor(k / porFila);
-    const cx = 20 + slot * ((k % porFila) + 0.5);
+    const enFila = Math.min(porFila, n - fila * porFila);                      // la última fila, centrada
+    const cx = 20 + (util - slot * enFila) / 2 + slot * ((k % porFila) + 0.5);
     const x0 = cx - (s.b * ss) / 2;
     const yT = y0 + 6 + fila * altoFila;
     const P = (px: number, py: number): [number, number] => [x0 + px * ss, yT + (s.h - py) * ss];
@@ -543,11 +850,13 @@ function dibujarSecciones(g: G, secs: SeccionTransversal[], e: Escalas, y0: numb
     const activa = corte !== null && String(s.id_corte) === corte;
     const gS = g.append("g");
     if (corte !== null && !activa) gS.attr("opacity", 0.3).style("filter", "grayscale(1)");
-    const contorno: [number, number][] = [P(-ala, s.h), P(s.b + ala, s.h), P(s.b + ala, s.h - losa), P(s.b, s.h - losa), P(s.b, 0), P(0, 0), P(0, s.h - losa), P(-ala, s.h - losa)];
-    gS.append("polygon").attr("points", contorno.map((q) => q.join(",")).join(" ")).attr("fill", "var(--sb-section-fill)")
+    // Con la losa del modelo a cada lado (en T, en L o rectangular), como el plano
+    const [ti, td] = losasSeccion(s);
+    const contorno = contornoConLosa(s.b, s.h, [ti, td], ala).map(([x, y]) => P(x, y));
+    gS.append("polygon").attr("points", contorno.map((q) => q.join(",")).join(" ")).attr("fill", COLOR_SECCION.concreto)
       .attr("stroke", "var(--sb-concrete-line)").attr("stroke-width", 0.6).attr("stroke-linejoin", "miter");
     // El alma continúa dentro de la losa
-    [0, s.b].forEach((x) => linea(gS, ...P(x, s.h), ...P(x, s.h - losa), "var(--sb-concrete-line)", 0.4, "2 1.5"));
+    ([[0, ti], [s.b, td]] as const).forEach(([x, t]) => t && linea(gS, ...P(x, s.h), ...P(x, s.h - t), "var(--sb-concrete-line)", 0.4, "2 1.5"));
     // Estribo de esquinas redondeadas, concéntricas con las barras de esquina, y su gancho a 135°
     const xsE = s.estribo.map((q) => q[0]), ysE = s.estribo.map((q) => q[1]);
     const [ex0, ey0] = P(Math.min(...xsE), Math.max(...ysE)), [ex1, ey1] = P(Math.max(...xsE), Math.min(...ysE));
@@ -566,23 +875,28 @@ function dibujarSecciones(g: G, secs: SeccionTransversal[], e: Escalas, y0: numb
     circulos.forEach(({ v, cx: vx, cy: vy, r: rv }) => {
       const corrida = v.tipo.startsWith("CORRIDA"), color = corrida ? "var(--sb-corrida)" : v.tipo === "PIEL" ? "var(--sb-estribo)" : "var(--sb-baston)";
       gS.append("circle").attr("cx", vx).attr("cy", vy).attr("r", rv)
-        .attr("fill", corrida ? "var(--sb-section-fill)" : color).attr("stroke", color).attr("stroke-width", 0.4);
+        .attr("fill", corrida ? COLOR_SECCION.concreto : color).attr("stroke", color).attr("stroke-width", 0.4);
     });
     const [xa, ya] = P(0, 0), [xb] = P(s.b, 0), [, yh] = P(0, s.h);
-    const xBorde = P(s.b + ala, 0)[0], xr = xBorde + 12;
+    const xBorde = P(s.b + (td ? ala : 0), 0)[0], xr = xBorde + 12;
     // Líneas auxiliares cortas e iguales, separadas de la sección
     cotaH(gS, xa, xb, ya + 9, formatoCota(s.b), true, true);
-    linea(gS, xr - 3, yh, xr + 3, yh, "var(--sb-cota)", 0.35);
-    linea(gS, xr - 3, ya, xr + 3, ya, "var(--sb-cota)", 0.35);
-    linea(gS, xr, yh, xr, ya, "var(--sb-cota)", 0.45);
-    [yh, ya].forEach((y) => linea(gS, xr - 2, y + 2, xr + 2, y - 2, "var(--sb-cota)", 0.6));
-    gS.append("text").attr("transform", `translate(${xr + 9},${(ya + yh) / 2}) rotate(-90)`).attr("font-size", FS - 1)
-      .attr("fill", "var(--sb-cota)").attr("text-anchor", "middle").text(formatoCota(s.h));
+    const cotaV = (x: number, y1: number, y2: number, texto: string, lado: 1 | -1) => {
+      [y1, y2].forEach((y) => linea(gS, x - 3, y, x + 3, y, "var(--sb-cota)", 0.35));
+      linea(gS, x, y1, x, y2, "var(--sb-cota)", 0.45);
+      [y1, y2].forEach((y) => linea(gS, x - 2, y + 2, x + 2, y - 2, "var(--sb-cota)", 0.6));
+      gS.append("text").attr("transform", `translate(${x + 9 * lado},${(y1 + y2) / 2}) rotate(-90)`).attr("font-size", FS - 1)
+        .attr("fill", "var(--sb-cota)").attr("text-anchor", "middle").text(texto);
+    };
+    cotaV(xr, yh, ya, formatoCota(s.h), 1);
+    // Espesor de la losa del modelo, por fuera de su ala (la izquierda; en una viga en L hacia la derecha, la derecha)
+    if (ti && s.losa_izq !== undefined) cotaV(P(-ala, 0)[0] - 12, yh, P(0, s.h - ti)[1], formatoCota(ti), -1);
+    else if (td && s.losa_der !== undefined) cotaV(xr + 14, yh, P(0, s.h - td)[1], formatoCota(td), 1);
     textoCara(gS, cx, ya + 31, s, "sup");
     textoCara(gS, cx, ya + 40, s, "inf");
-    // Refuerzo de piel (E.060 10.6.7) o longitudinal de torsión, cuando se requiere
-    const piel = s.texto_piel && !/^no requerido/i.test(s.texto_piel);
-    if (piel) txt(gS, cx, ya + 49, `Lat: ${s.texto_piel}`, { size: FS - 1.5, color: "var(--sb-text-dim)" });
+    // Piel en tenue y del tamaño de los renglones Sup. e Inf., como en la memoria
+    const piel = conPiel(s);
+    if (piel) txt(gS, cx, ya + 49, textoPiel(s), { size: FS - 2, color: "var(--sb-text-dim)" });
     txt(gS, cx, ya + (piel ? 61 : 52), `${s.id_corte} - ${s.id_corte}`, { size: FS - 0.5, color: "var(--sb-cut)", deco: "underline" });
   });
   return y0 + Math.ceil(n / porFila) * altoFila - 4;
@@ -604,20 +918,39 @@ function dibujarDespiece(g: G, barras: BarraDespiece[], e: Escalas, y0: number, 
       .flatMap((b) => (b.grupos_traslape?.length
         ? b.grupos_traslape.map((gr) => ({ b, cantidad: gr.cantidad, piezas: gr.piezas, traslapes: gr.traslapes }))
         : [{ b, cantidad: b.cantidad, piezas: [{ x0: b.x_inicio, x1: b.x_fin, L: b.longitud_total }], traslapes: [] }]));
-    const conTraslape = lista.some((f) => f.traslapes.length);
-    const alto = conTraslape ? 28 : 22;
-    const filas: { fin: number }[] = [];
+    const nombreDe = ({ b, cantidad }: Fila) => `${cantidad}Ø${b.diametro.replace(/^Ø/, "")}${b.aviso_traslape?.includes("mecánico") ? " (empalme mecánico)" : ""}`;
+    const rotuloPieza = (f: Fila, L: number) => `${nombreDe(f)}  L = ${formatoCota(L)}`;
+    // Rótulo de cada pieza al centro; en el acero inferior el gancho sube y cruzaría el rótulo de un bastón más corto que
+    // él: ahí el rótulo arranca junto al gancho, hacia el otro extremo (si los dos tienen gancho, queda al centro)
+    const lugarRotulo = (f: Fila, k: number): { a: number; z: number; anchor: "start" | "middle" | "end" } => {
+      const pz = f.piezas[k], a = e.X(pz.x0), z = e.X(pz.x1), w = anchoTexto(rotuloPieza(f, pz.L), FS - 1.5);
+      const gi = cara === "inf" && k === 0 && f.b.gancho_inicio > 0, gf = cara === "inf" && k === f.piezas.length - 1 && f.b.gancho_fin > 0;
+      if (w + 8 > z - a && gi !== gf) return gi ? { a: a + 4, z: a + 4 + w, anchor: "start" } : { a: z - 4 - w, z: z - 4, anchor: "end" };
+      return { a: (a + z) / 2 - w / 2, z: (a + z) / 2 + w / 2, anchor: "middle" };
+    };
+    // Fila de cada barra: la primera donde caben su trazo (0.4 m tras la barra anterior) y sus textos (rótulos y ganchos,
+    // con su ancho real), para que los bastones cortos de rótulo largo no se encimen
+    const filas: { finBarra: number; finTexto: number; traslape: boolean }[] = [];
     const posFila = lista.map((f) => {
-      let k = filas.findIndex((r) => r.fin + 0.4 < f.b.x_inicio);
-      if (k < 0) { filas.push({ fin: f.b.x_fin }); k = filas.length - 1; } else filas[k].fin = f.b.x_fin;
+      const x0 = e.X(f.b.x_inicio), x1 = e.X(f.b.x_fin);
+      const rot = f.piezas.map((_pz, k) => lugarRotulo(f, k));
+      const ini = Math.min(...rot.map((r) => r.a), f.b.gancho_inicio > 0 ? x0 - 4 - anchoTexto(formatoCota(f.b.gancho_inicio), FS - 2.5) : x0);
+      const fin = Math.max(...rot.map((r) => r.z), f.b.gancho_fin > 0 ? x1 + 4 + anchoTexto(formatoCota(f.b.gancho_fin), FS - 2.5) : x1);
+      let k = filas.findIndex((r) => r.finBarra + 0.4 * e.sx < x0 && r.finTexto + 6 < ini);
+      if (k < 0) { filas.push({ finBarra: x1, finTexto: fin, traslape: false }); k = filas.length - 1; }
+      else Object.assign(filas[k], { finBarra: x1, finTexto: fin });
+      if (f.traslapes.length) filas[k].traslape = true;
       return k;
     });
-    lista.forEach(({ b, cantidad, piezas, traslapes }, i) => {
-      const yy = y + posFila[i] * alto + (conTraslape ? 14 : 8);
+    // Solo la fila con empalmes crece (la cota T va sobre el rótulo de la barra y no toca los largos de la fila de arriba)
+    const altoFila = (k: number) => (filas[k].traslape ? 40 : 22);
+    const yFila = filas.map((_, k) => y + d3.sum(filas.slice(0, k), (_r, j) => altoFila(j)));
+    lista.forEach((f, i) => {
+      const { b, piezas, traslapes } = f;
+      const k0 = posFila[i], yy = yFila[k0] + (filas[k0].traslape ? 26 : 8);
       const color = editadas.has(b.id_barra) && !rec.dcBarra[b.id_barra].cumple ? "var(--sb-fail)" : colorBarra(b);
       const x0 = e.X(b.x_inicio), x1 = e.X(b.x_fin);
       const s = cara === "sup" ? 1 : -1;
-      const nombre = `${cantidad}ø${b.diametro.replace(/^Ø/, "")}${b.aviso_traslape?.includes("mecánico") ? " (empalme mecánico)" : ""}`;
       // Cada pieza con su rótulo y su largo recto, una corrida bajo la anterior (DESFASE) para que en el empalme se vea una
       // barra sobre la otra, como el detalle de traslapes; los ganchos en los extremos de la barra
       const yP = (k: number) => yy + (k % 2) * DESFASE_TRASLAPE;
@@ -627,23 +960,21 @@ function dibujarDespiece(g: G, barras: BarraDespiece[], e: Escalas, y0: number, 
         if (k === 0 && b.gancho_inicio > 0) d = `M${e.X(pz.x0)},${y + s * 6} L${e.X(pz.x0)},${y} L${e.X(pz.x1)},${y}`;
         if (k === piezas.length - 1 && b.gancho_fin > 0) d += ` L${e.X(pz.x1)},${y + s * 6}`;
         g.append("path").attr("d", d).attr("fill", "none").attr("stroke", color).attr("stroke-width", 1.3);
-        const xc = (e.X(pz.x0) + e.X(pz.x1)) / 2;
-        txt(g, xc, yy - 3, `${nombre}  L = ${pz.L.toFixed(2)}`, { size: FS - 1.5, color });
-        txt(g, xc, yy + DESFASE_TRASLAPE + 8, (pz.x1 - pz.x0).toFixed(2), { size: FS - 2.5, color: "var(--sb-text-dim)" });
+        const xc = (e.X(pz.x0) + e.X(pz.x1)) / 2, r = lugarRotulo(f, k);
+        txt(g, r.anchor === "start" ? r.a : r.anchor === "end" ? r.z : xc, yy - 3, rotuloPieza(f, pz.L), { size: FS - 1.5, color, anchor: r.anchor });
+        txt(g, xc, yy + DESFASE_TRASLAPE + 8, formatoCota(pz.x1 - pz.x0), { size: FS - 2.5, color: "var(--sb-text-dim)" });
       });
       // Empalme: las dos barras superpuestas con sus amarres (trazos oblicuos entre ellas) y la cota T encima
       traslapes.forEach((tr, k) => {
         const a = e.X(tr.x0), c = e.X(tr.x1), y0 = yP(k), y1 = yP(k + 1), yA = Math.min(y0, y1), yB = Math.max(y0, y1);
         for (let xr = a + 2; xr + 2 <= c; xr += 4) linea(g, xr, yA, xr + 2, yB, "var(--sb-text)", 0.8);
-        const ya = yy - 11;
-        linea(g, a, ya, c, ya, "var(--sb-text)", 0.8);
-        [a, c].forEach((xx) => { linea(g, xx, ya - 3, xx, ya + 3, "var(--sb-text)", 0.8); linea(g, xx - 2, ya + 2, xx + 2, ya - 2, "var(--sb-text)", 0.8); });
-        txt(g, (a + c) / 2, ya - 3, `T = ${tr.T.toFixed(2)} (${tr.claseB ? "B" : "A"})`, { size: FS - 2.5, color: "var(--sb-text)" });
+        // La cota T: la cota fina de las secciones, con texto más chico
+        cotaH(g, a, c, yy - 16, `T = ${formatoCota(tr.T)} (${tr.claseB ? "B" : "A"})`, false, true, undefined, FS - 2.5);
       });
-      if (b.gancho_inicio > 0) txt(g, x0 - 4, yy + 3, b.gancho_inicio.toFixed(2), { size: FS - 2.5, anchor: "end", color: "var(--sb-text-dim)" });
-      if (b.gancho_fin > 0) txt(g, x1 + 4, yy + 3, b.gancho_fin.toFixed(2), { size: FS - 2.5, anchor: "start", color: "var(--sb-text-dim)" });
+      if (b.gancho_inicio > 0) txt(g, x0 - 4, yy + 3, formatoCota(b.gancho_inicio), { size: FS - 2.5, anchor: "end", color: "var(--sb-text-dim)" });
+      if (b.gancho_fin > 0) txt(g, x1 + 4, yy + 3, formatoCota(b.gancho_fin), { size: FS - 2.5, anchor: "start", color: "var(--sb-text-dim)" });
     });
-    y += filas.length * alto + 10;
+    y += d3.sum(filas, (_r, k) => altoFila(k)) + 10;
   });
   return y;
 }
@@ -655,8 +986,21 @@ function dibujarDespiece(g: G, barras: BarraDespiece[], e: Escalas, y0: number, 
 function marcoDiagrama(g: G, p: PayloadDiseno, e: Escalas, y0: number, alto: number): { yTop: number; yBot: number } {
   const yTop = y0 + alto + 6;
   const yBot = yTop;
-  contornoViga(g, p, e, yTop, yBot, alto + 6, alto + 6, false);
+  // Columnas y placas en corte (con su concreto), igual que los diagramas de la memoria
+  contornoViga(g, p, e, yTop, yBot, alto + 6, alto + 6, true);
   return { yTop, yBot };
+}
+
+/** Último piso (la columna o placa no sigue arriba): ϕMn o ϕVn del lado superior baja a cero en la cara del apoyo, con
+ *  una línea vertical del color y grosor de su curva. */
+function bajadasUltimoPiso(g: G, p: PayloadDiseno, e: Escalas, xs: number[], cap: number[], dem: number[], tramoIdx: number,
+                           base: number, k: number) {
+  const n = xs.length - 1;
+  ([[p.apoyos_render[tramoIdx], 0], [p.apoyos_render[tramoIdx + 1], n]] as const).forEach(([a, i]) => {
+    if (!a || !esApoyoVertical(a) || a.continua_arriba !== false || Math.abs(cap[i]) < 1e-6) return;
+    const color = Math.abs(cap[i]) < Math.abs(dem[i]) - 1e-3 ? "var(--sb-fail)" : "var(--sb-phi)";
+    linea(g, e.X(xs[i]), yDe(base, Math.abs(cap[i]), k, -1), e.X(xs[i]), base, color, 1.5).attr("pointer-events", "none");
+  });
 }
 
 /** y de un valor ≥ 0 medido desde la base: sentido −1 hacia arriba, +1 hacia abajo. */
@@ -675,30 +1019,35 @@ function areaDesde(g: G, e: Escalas, xs: number[], vals: number[], base: number,
  */
 function curvaCapacidad(g: G, e: Escalas, xs: number[], cap: number[], dem: number[], base: number, k: number, sentido: 1 | -1,
                         escalones = false) {
+  // Una polilínea por tramo de un mismo color (pizarra; rojo donde no alcanza), como las curvas de columnas y placas
+  let pts: [number, number][] = [], color = "";
+  const cerrar = () => {
+    if (pts.length > 1) g.append("path").attr("d", pts.map(([x, y], i) => `${i ? "L" : "M"}${x},${y}`).join(" ")).attr("fill", "none")
+      .attr("stroke", color).attr("stroke-width", 1.5).attr("stroke-linejoin", "round").attr("stroke-linecap", "round");
+  };
   for (let i = 0; i < xs.length - 1; i++) {
-    const color = cap[i] < dem[i] - 1e-3 || cap[i + 1] < dem[i + 1] - 1e-3 ? "var(--sb-fail)" : "var(--sb-phi)";
+    const c = cap[i] < dem[i] - 1e-3 || cap[i + 1] < dem[i + 1] - 1e-3 ? "var(--sb-fail)" : "var(--sb-phi)";
     const y0 = yDe(base, cap[i], k, sentido), y1 = yDe(base, cap[i + 1], k, sentido);
+    if (c !== color) { cerrar(); color = c; pts = [[e.X(xs[i]), y0]]; }
     if (escalones && Math.abs(cap[i + 1] - cap[i]) > 0.05) {
       const xm = e.X((xs[i] + xs[i + 1]) / 2);
-      linea(g, e.X(xs[i]), y0, xm, y0, color, 1.4);
-      linea(g, xm, y0, xm, y1, color, 1.4);
-      linea(g, xm, y1, e.X(xs[i + 1]), y1, color, 1.4);
-    } else linea(g, e.X(xs[i]), y0, e.X(xs[i + 1]), y1, color, 1.4);
+      pts.push([xm, y0], [xm, y1], [e.X(xs[i + 1]), y1]);
+    } else pts.push([e.X(xs[i + 1]), y1]);
   }
+  cerrar();
 }
 
 function leyenda(g: G, x: number, y: number, items: { color: string; texto: string; tipo: "area" | "linea"; dash?: string }[]) {
   items.forEach((it, i) => {
     const yy = y + i * 11;
     if (it.tipo === "area") g.append("rect").attr("x", x).attr("y", yy - 6).attr("width", 9).attr("height", 7).attr("fill", it.color).attr("fill-opacity", 0.6).attr("stroke", it.color);
-    else linea(g, x, yy - 2.5, x + 9, yy - 2.5, it.color, 1.4, it.dash);
+    else linea(g, x, yy - 2.5, x + 9, yy - 2.5, it.color, 1.5, it.dash);
     txt(g, x + 13, yy, it.texto, { size: FS - 2, anchor: "start" });
   });
 }
 
 /**
- * Zona sensible del diagrama: línea guía + tooltip; en el de momentos, además, clic (memoria en el punto) y clic derecho
- * (menú de memoria). `alzado`: franja [y0, y1] del alzado donde se repite la línea guía, en la misma abscisa.
+ * Zona sensible del diagrama: línea guía + tooltip; en el de momentos, además, clic (memoria del tramo). `alzado`: franja [y0, y1] del alzado donde se repite la línea guía, en la misma abscisa.
  */
 function zonaInteractiva(g: G, p: PayloadDiseno, rec: Recalculo, e: Escalas, yA: number, yB: number,
                          cb: Callbacks, onTip: (t: TipDiag | null) => void, conMemoria = false, alzado?: [number, number]) {
@@ -726,17 +1075,11 @@ function zonaInteractiva(g: G, p: PayloadDiseno, rec: Recalculo, e: Escalas, yA:
     })
     .on("mouseleave", () => { guia.style("display", "none"); onTip(null); });
   if (!conMemoria) return;
-  zona.on("click", (ev: MouseEvent) => { ev.stopPropagation(); cb.onMemoria(Math.max(0, enX(ev).x)); })
-    .on("contextmenu", (ev: MouseEvent) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const q = enX(ev);
-      const c = rec.curvas.find((cv) => q.x >= cv.x_global[0] - 1e-6 && q.x <= cv.x_global[cv.x_global.length - 1] + 1e-6)
-        ?? rec.curvas.reduce((a, cv) => (Math.abs((cv.x_global[0] + cv.x_global[cv.x_global.length - 1]) / 2 - q.x)
-          < Math.abs((a.x_global[0] + a.x_global[a.x_global.length - 1]) / 2 - q.x) ? cv : a));
-      onTip(null);
-      cb.onMenuDiag({ px: q.px, py: q.py, x: Math.min(xMax, Math.max(xMin, q.x)), tramoIdx: c.tramo_idx });
-    });
+  /** Tramo de una abscisa: el que la contiene o, sobre un apoyo, el más cercano. */
+  const tramoDe = (x: number) => (rec.curvas.find((cv) => x >= cv.x_global[0] - 1e-6 && x <= cv.x_global[cv.x_global.length - 1] + 1e-6)
+    ?? rec.curvas.reduce((a, cv) => (Math.abs((cv.x_global[0] + cv.x_global[cv.x_global.length - 1]) / 2 - x)
+      < Math.abs((a.x_global[0] + a.x_global[a.x_global.length - 1]) / 2 - x) ? cv : a))).tramo_idx;
+  zona.on("click", (ev: MouseEvent) => { ev.stopPropagation(); cb.onMemoria(tramoDe(enX(ev).x)); });
 }
 
 /** La línea de As máx aparece desde esta fracción de su momento. */
@@ -770,7 +1113,8 @@ interface ValorDiagrama { t: string; color: string; lugares: LugarTexto[] }
 const lugaresExtremo = (px: number, py: number, desde: 1 | -1, arribaPrimero: boolean): LugarTexto[] => {
   const anchor = desde > 0 ? "start" : "end";
   const ys = arribaPrimero ? [py - 4, py + 11, py - 13, py + 20] : [py + 11, py - 4, py + 20, py - 13];
-  return [3, 18, 34].flatMap((dx) => ys.map((y) => ({ x: px + desde * dx, y, anchor })));
+  // 6 px de aire desde la cara: el valor no toca la línea ni el corte del apoyo
+  return [6, 18, 34].flatMap((dx) => ys.map((y) => ({ x: px + desde * dx, y, anchor })));
 };
 
 /** Lugares de un valor (px, py) de un tramo que va de xa a xb (px): encima o debajo, y algo corrido a los lados, sin salir del tramo. */
@@ -839,18 +1183,57 @@ function dibujarResaltes(g: G, p: PayloadDiseno, m: MarcoAlzado, motivos: Motivo
 }
 
 function dibujarMomentos(g: G, pVis: PayloadDiseno, rec: Recalculo, e: Escalas, y0: number, cb: Callbacks, abierta: boolean,
-                         alzado: [number, number]): number {
+                         alzado: [number, number], vistaPrevia?: { capacidad: (r: Recalculo) => void }): number {
   tituloPlegable(g, y0, "Momento flector", abierta, "", "var(--sb-text-dim)", () => cb.onTitulo("momento", !abierta));
   if (!abierta) return y0 + 6;
   const alto = 56;
   const { yTop, yBot } = marcoDiagrama(g, pVis, e, y0 + 10, alto);
-  const curvas = rec.curvas;
-  const maxM = Math.max(1, ...curvas.flatMap((c) => [
-    ...c.Mu_neg.map(Math.abs), ...c.Mu_pos, ...c.phiMn_sup.map(Math.abs), ...c.phiMn_inf]));
-  const k = alto / maxM;
+  // En una viga de apoyo o en la punta de un voladizo no hay elemento vertical: cada curva sigue horizontal hasta el nudo
+  // del modelo matemático y baja ahí a cero, sin marcar el apoyo como si fuera una columna
+  const curvas = curvasAlNudo(pVis, rec.curvas);
   const secciones = seccionesDePayload(pVis);
   const sistema = pVis.viga.config.sistema_estructural;
+  const cfgV = pVis.viga.config;
+  /** ϕMn con As mínimo y con As máximo de cada cara del tramo (con A' si el diseño lo considera, E.060 10.3.4: el mismo
+   *  límite con que se verifica) y cuándo mostrarlos: falta el mínimo, se está cerca del máximo o falta resistencia. */
+  const limitesAs = (c: (typeof curvas)[number]) => {
+    const s = secciones[c.tramo_idx], d = peralteEfectivo(cfgV, s, 1.588, 1), xs = c.x_global, n = xs.length - 1;
+    const rmax = rhoMax(s.fc, s.fy, sistema);
+    const mMin = phiMnExacto(asMin(s.fc, s.fy, s.b, s.h, d, cfgV.criterios_aci !== false), d, 0, 0, s, false);
+    const mMaxSimple = phiMnExacto(rmax * s.b * d, d, 0, 0, s, false);
+    const cara = (cr: "sup" | "inf") => {
+      const cap = (cr === "sup" ? c.phiMn_sup : c.phiMn_inf).map(Math.abs), dem = (cr === "sup" ? c.Mu_neg.map(Math.abs) : c.Mu_pos.map((v) => Math.max(0, v)));
+      let mMax = mMaxSimple;
+      if (cfgV.considerar_as_compresion) {
+        const i = cap.reduce((a, v, j) => (v > cap[a] ? j : a), 0), x = xs[i], otra: "sup" | "inf" = cr === "sup" ? "inf" : "sup";
+        const area = (q: "sup" | "inf") => rec.barras.filter((b) => b.cara === q && b.x_inicio <= x + 1e-6 && x <= b.x_fin + 1e-6).reduce((a, b) => a + b.area, 0);
+        const Ac = area(otra), dc = s.h - d;
+        mMax = phiMnExacto(analizarSeccionDoble(0, area(cr), d, Ac, dc, s, true, rmax).As_max, d, Ac, dc, s, true, rmax * s.b * d);
+      }
+      // Sin los extremos del tramo: allí ϕMn baja por el desarrollo de las barras
+      const interior = cap.slice(Math.ceil(n * 0.1), Math.floor(n * 0.9) + 1);
+      const faltaRes = cap.some((v, j) => v < dem[j] - 1e-3);
+      return {
+        mMax, faltaMin: Math.min(...interior) < mMin - 1e-3, excedeMax: Math.max(...cap) > mMax + 1e-3,
+        verMax: Math.max(...cap) >= CERCA_AS_MAX * mMax || faltaRes,
+      };
+    };
+    return { mMin, sup: cara("sup"), inf: cara("inf") };
+  };
+  const limites = curvas.map(limitesAs);
+  const maxM = Math.max(1, ...curvas.flatMap((c) => [
+    ...c.Mu_neg.map(Math.abs), ...c.Mu_pos, ...c.phiMn_sup.map(Math.abs), ...c.phiMn_inf]),
+    ...limites.flatMap((l) => [...(l.sup.verMax ? [l.sup.mMax] : []), ...(l.inf.verMax ? [l.inf.mMax] : [])]));
+  const k = alto / maxM;
   const trazos = trazosMarco(pVis, e, yTop, alto), ocupadas: CajaTexto[] = [], valores: ValorDiagrama[] = [];
+  if (vistaPrevia) {
+    vistaPrevia.capacidad = (r) => curvasAlNudo(pVis, r.curvas).forEach((c) => {
+      const gCap = g.select<SVGGElement>(`g[data-cap="${c.tramo_idx}"]`);
+      gCap.selectAll("*").remove();
+      curvaCapacidad(gCap as G, e, c.x_global, c.phiMn_sup.map(Math.abs), c.Mu_neg.map(Math.abs), yTop, k, -1);
+      curvaCapacidad(gCap as G, e, c.x_global, c.phiMn_inf.map(Math.abs), c.Mu_pos.map((v) => Math.max(0, v)), yBot, k, 1);
+    });
+  }
   curvas.forEach((c) => {
     const xs = c.x_global;
     const muN = c.Mu_neg.map(Math.abs), muP = c.Mu_pos.map((v) => Math.max(0, v));
@@ -858,10 +1241,13 @@ function dibujarMomentos(g: G, pVis: PayloadDiseno, rec: Recalculo, e: Escalas, 
     const capN = c.phiMn_sup.map(Math.abs), capP = c.phiMn_inf.map(Math.abs);
     // Momento negativo: desde el borde superior de la viga hacia arriba
     areaDesde(g, e, xs, muN, yTop, k, -1, "var(--sb-mneg-fill)", "var(--sb-mneg-stroke)");
-    curvaCapacidad(g, e, xs, capN, muN, yTop, k, -1);
+    // Las dos curvas ϕMn del tramo en su grupo: el arrastre de una barra las rehace solas (vista previa)
+    const gCap = g.append("g").attr("data-cap", c.tramo_idx);
+    curvaCapacidad(gCap, e, xs, capN, muN, yTop, k, -1);
+    bajadasUltimoPiso(g, pVis, e, xs, capN, muN, c.tramo_idx, yTop, k);
     // Momento positivo: desde el borde inferior hacia abajo
     areaDesde(g, e, xs, muP, yBot, k, 1, "var(--sb-mpos-fill)", "var(--sb-mpos-stroke)");
-    curvaCapacidad(g, e, xs, capP, muP, yBot, k, 1);
+    curvaCapacidad(gCap, e, xs, capP, muP, yBot, k, 1);
     trazos.push(trazoDe(e, xs, muN, yTop, k, -1), trazoDe(e, xs, capN, yTop, k, -1), trazoDe(e, xs, muP, yBot, k, 1), trazoDe(e, xs, capP, yBot, k, 1));
 
     const n = xs.length - 1, kc = Math.floor(n / 2);
@@ -880,16 +1266,12 @@ function dibujarMomentos(g: G, pVis: PayloadDiseno, rec: Recalculo, e: Escalas, 
     medio(capN[kc], kc, yTop, -1, true, fallaN ? "var(--sb-fail)" : "var(--sb-phi)");
     medio(capP[kc], kc, yBot, 1, false, fallaP ? "var(--sb-fail)" : "var(--sb-phi)");
 
-    // Lo que resiste la sección con As mínimo y máximo: solo si no se cumple o se está cerca del máximo, sin cambiar la escala
-    const cfg = pVis.viga.config, s = secciones[c.tramo_idx], d = peralteEfectivo(cfg, s, 1.588, 1);
-    const mMin = phiMnExacto(asMin(s.fc, s.fy, s.b, s.h, d, cfg.criterios_aci !== false), d, 0, 0, s, false);
-    const mMax = phiMnExacto(rhoMax(s.fc, s.fy, sistema) * s.b * d, d, 0, 0, s, false);
-    ([[yTop, -1, capN], [yBot, 1, capP]] as const).forEach(([base, sentido, cap]) => {
-      // Sin los extremos del tramo: allí ϕMn baja por el desarrollo de las barras
-      const interior = cap.slice(Math.ceil(n * 0.1), Math.floor(n * 0.9) + 1);
-      const faltaMin = Math.min(...interior) < mMin - 1e-3, excedeMax = Math.max(...cap) > mMax + 1e-3, cercaMax = Math.max(...cap) >= CERCA_AS_MAX * mMax;
-      ([["mín", mMin, faltaMin, faltaMin], ["máx", mMax, cercaMax, excedeMax]] as const).forEach(([nombre, m, ver, falla]) => {
-        if (!ver || m > maxM * 1.15) return;
+    // Lo que resiste la sección con As mínimo y máximo: si no se cumple, si se está cerca del máximo o si falta
+    // resistencia (así se ve si aún cabe más acero o la sección llegó a su límite)
+    const lim = limitesAs(c);
+    ([[yTop, -1, lim.sup], [yBot, 1, lim.inf]] as const).forEach(([base, sentido, l]) => {
+      ([["mín", lim.mMin, l.faltaMin, l.faltaMin], ["máx", l.mMax, l.verMax, l.excedeMax]] as const).forEach(([nombre, m, ver, falla]) => {
+        if (!ver) return;
         const yy = yDe(base, m, k, sentido), color = falla ? "var(--sb-fail)" : "var(--sb-text-dim)";
         linea(g, e.X(xs[0]), yy, e.X(xs[n]), yy, color, 0.6, "3 3").attr("pointer-events", "none");
         trazos.push([[e.X(xs[0]), yy], [e.X(xs[n]), yy]]);
@@ -904,6 +1286,31 @@ function dibujarMomentos(g: G, pVis: PayloadDiseno, rec: Recalculo, e: Escalas, 
     { color: "var(--sb-mneg-stroke)", texto: "M_{u} −", tipo: "area" }, { color: "var(--sb-mpos-stroke)", texto: "M_{u} +", tipo: "area" },
     { color: "var(--sb-phi)", texto: "ϕM_{n}", tipo: "linea" }]);
   return yBot + alto + 18;
+}
+
+/** Curvas de un tramo llevadas al nudo del modelo matemático donde el apoyo no es una columna ni una placa (viga de
+ *  apoyo o viga de borde en la punta de un voladizo): cada valor sigue horizontal de la cara al eje del apoyo y baja a 0. */
+function curvasAlNudo(p: PayloadDiseno, curvas: Recalculo["curvas"]): Recalculo["curvas"] {
+  const ap = p.apoyos_render;
+  return curvas.map((c) => {
+    const n = c.x_global.length;
+    if (n < 2) return c;
+    const izq = ap[c.tramo_idx], der = ap[c.tramo_idx + 1];
+    const nudoIzq = izq && !esApoyoVertical(izq) && izq.eje_x < c.x_global[0] - 1e-6 ? izq.eje_x : null;
+    const nudoDer = der && !esApoyoVertical(der) && der.eje_x > c.x_global[n - 1] + 1e-6 ? der.eje_x : null;
+    if (nudoIzq === null && nudoDer === null) return c;
+    const out: Record<string, unknown> = { ...c };
+    Object.entries(c).forEach(([clave, v]) => {
+      if (!Array.isArray(v) || v.length !== n || typeof v[0] !== "number") return;
+      const xs = clave === "x_global";
+      const a = v as number[];
+      out[clave] = [
+        ...(nudoIzq !== null ? (xs ? [nudoIzq, nudoIzq] : [0, a[0]]) : []), ...a,
+        ...(nudoDer !== null ? (xs ? [nudoDer, nudoDer] : [a[n - 1], 0]) : []),
+      ];
+    });
+    return out as unknown as Recalculo["curvas"][number];
+  });
 }
 
 /** Curvas de cortante por capacidad lineal a lo largo del tramo (sismo → y sismo ←). */
@@ -948,8 +1355,12 @@ function dibujarCortantes(g: G, pVis: PayloadDiseno, p: PayloadDiseno, rec: Reca
   if (!abierta) return y0 + 6;
   const alto = 52;
   const { yTop, yBot } = marcoDiagrama(g, pVis, e, y0 + 10, alto);
-  const curvas = rec.curvas;
-  const maxV = Math.max(1, ...curvas.flatMap((c) => [...c.Vu_max.map(Math.abs), ...c.Vu_min.map(Math.abs), ...c.phiVn, c.Ve_izq, c.Ve_der]));
+  // Viga de apoyo o punta de voladizo: las curvas llegan al nudo del modelo y bajan ahí a cero (como los momentos)
+  const curvas = curvasAlNudo(pVis, rec.curvas);
+  // Tramo por gravedad: sin cortante por capacidad ni sismo × 2.5 (ni en el gráfico ni en el cálculo)
+  const porGravedad = (k: number) => pVis.viga.config.sistema_estructural === "no_sismica" || !!pVis.tramos_render[k]?.gravedad;
+  const maxV = Math.max(1, ...curvas.flatMap((c) => [...c.Vu_max.map(Math.abs), ...c.Vu_min.map(Math.abs), ...c.phiVn,
+    ...(porGravedad(c.tramo_idx) ? [] : [c.Ve_izq, c.Ve_der])]));
   const k = alto / maxV;
   const trazos = trazosMarco(pVis, e, yTop, alto), ocupadas: CajaTexto[] = [], valores: ValorDiagrama[] = [];
 
@@ -960,19 +1371,44 @@ function dibujarCortantes(g: G, pVis: PayloadDiseno, p: PayloadDiseno, rec: Reca
     areaDesde(g, e, xs, vPos, yTop, k, -1, "var(--sb-mpos-fill)", "var(--sb-mpos-stroke)");
     areaDesde(g, e, xs, vNeg, yBot, k, 1, "var(--sb-mneg-fill)", "var(--sb-mneg-stroke)");
     curvaCapacidad(g, e, xs, c.phiVn, vPos, yTop, k, -1, true);
+    bajadasUltimoPiso(g, pVis, e, xs, c.phiVn, vPos, c.tramo_idx, yTop, k);
     curvaCapacidad(g, e, xs, c.phiVn, vNeg, yBot, k, 1, true);
 
     const x0 = xs[0], x1 = xs[xs.length - 1];
-    // Ve de cada sentido del sismo, por tramos rectos (la gravedad cambia de pendiente en el centro); solo su parte con signo
+    // Cortante sísmico de diseño de cada sentido, por tramos rectos (la gravedad cambia de pendiente en el centro); solo
+    // su parte con signo. Pórticos (E.060 21.5.4): Ve por capacidad (Mpr). Muros y albañilería (21.4.3): el menor entre
+    // Ve por capacidad (Mn) y el de las combinaciones con 2.5·sismo, punto a punto
     const us = [...Array.from({ length: 20 }, (_, i) => i / 20), 0.5, 1].sort((a, b) => a - b);
-    const caps = us.map((u) => cortanteCapacidadTramo(p, rec, c.tramo_idx, u));
+    const trC = p.tramos_render[c.tramo_idx];
+    const comoMuros = ["muros", "albanileria"].includes(pVis.viga.config.sistema_estructural);
+    const caps = us.map((u) => {
+      const q = cortanteCapacidadTramo(p, rec, c.tramo_idx, u);
+      const s25 = comoMuros && trC ? cortanteSismo25ConSigno(trC, x0 + u * (x1 - x0) - trC.x_inicio) : null;
+      if (!s25) return q;
+      return {
+        ...q,
+        vSismoDer: Math.min(Math.max(q.vSismoDer, 0), Math.max(s25.pos, 0)),
+        vSismoIzq: -Math.min(Math.max(-q.vSismoIzq, 0), Math.max(-s25.neg, 0)),
+      };
+    });
     const segs = (clave: "vSismoDer" | "vSismoIzq", signo: 1 | -1) => us.slice(0, -1).flatMap((u, i) => {
       const s = tramoConSigno(x0 + u * (x1 - x0), caps[i][clave], x0 + us[i + 1] * (x1 - x0), caps[i + 1][clave], signo);
       return s ? [s] : [];
     });
-    const sDerT = segs("vSismoDer", 1), sIzqT = segs("vSismoIzq", -1);
-    sDerT.forEach((s) => linea(g, e.X(s[0]), yDe(yTop, s[1], k, -1), e.X(s[2]), yDe(yTop, s[3], k, -1), "var(--sb-vcap1)", 1.15));
-    sIzqT.forEach((s) => linea(g, e.X(s[0]), yDe(yBot, s[1], k, 1), e.X(s[2]), yDe(yBot, s[3], k, 1), "var(--sb-vcap2)", 1.15));
+    const sDerT = porGravedad(c.tramo_idx) ? [] : segs("vSismoDer", 1), sIzqT = porGravedad(c.tramo_idx) ? [] : segs("vSismoIzq", -1);
+    // Ve con el trazo discontinuo de su leyenda: los segmentos seguidos se unen en una polilínea (el trazo no se reinicia)
+    const discontinua = (sg: number[][], y0: number, sentido: 1 | -1, color: string) => {
+      const cadenas: [number, number][][] = [];
+      sg.forEach((q) => {
+        const a1: [number, number] = [e.X(q[0]), yDe(y0, q[1], k, sentido)], b1: [number, number] = [e.X(q[2]), yDe(y0, q[3], k, sentido)];
+        const u = cadenas[cadenas.length - 1]?.at(-1);
+        if (u && Math.hypot(u[0] - a1[0], u[1] - a1[1]) < 0.5) cadenas[cadenas.length - 1].push(b1); else cadenas.push([a1, b1]);
+      });
+      cadenas.forEach((c2) => g.append("polyline").attr("points", c2.map((q) => q.join(",")).join(" ")).attr("fill", "none")
+        .attr("stroke", color).attr("stroke-width", 1.15).attr("stroke-dasharray", "3 2"));
+    };
+    discontinua(sDerT, yTop, -1, "var(--sb-vcap1)");
+    discontinua(sIzqT, yBot, 1, "var(--sb-vcap2)");
     trazos.push(trazoDe(e, xs, vPos, yTop, k, -1), trazoDe(e, xs, vNeg, yBot, k, 1), trazoDe(e, xs, c.phiVn, yTop, k, -1), trazoDe(e, xs, c.phiVn, yBot, k, 1));
     sDerT.forEach((s) => trazos.push([[e.X(s[0]), yDe(yTop, s[1], k, -1)], [e.X(s[2]), yDe(yTop, s[3], k, -1)]]));
     sIzqT.forEach((s) => trazos.push([[e.X(s[0]), yDe(yBot, s[1], k, 1)], [e.X(s[2]), yDe(yBot, s[3], k, 1)]]));
@@ -997,8 +1433,12 @@ function dibujarCortantes(g: G, pVis: PayloadDiseno, p: PayloadDiseno, rec: Reca
     { color: "var(--sb-mpos-stroke)", texto: "V_{u} +", tipo: "area" },
     { color: "var(--sb-mneg-stroke)", texto: "V_{u} −", tipo: "area" },
     { color: "var(--sb-phi)", texto: "ϕV_{n}", tipo: "linea" },
-    { color: "var(--sb-vcap1)", texto: "V_{e} →", tipo: "linea", dash: "3 2" },
-    { color: "var(--sb-vcap2)", texto: "V_{e} ←", tipo: "linea", dash: "3 2" },
+    // En muros la curva es el menor entre la capacidad y 2.5·sismo: la leyenda lo dice
+    ...(curvas.every((c) => porGravedad(c.tramo_idx)) ? [] : ["muros", "albanileria"].includes(pVis.viga.config.sistema_estructural) ? [
+      { color: "var(--sb-vcap1)", texto: "mín(V_{e}, V_{2.5S}) →", tipo: "linea" as const, dash: "3 2" },
+      { color: "var(--sb-vcap2)", texto: "mín(V_{e}, V_{2.5S}) ←", tipo: "linea" as const, dash: "3 2" }] : [
+      { color: "var(--sb-vcap1)", texto: "V_{e} →", tipo: "linea" as const, dash: "3 2" },
+      { color: "var(--sb-vcap2)", texto: "V_{e} ←", tipo: "linea" as const, dash: "3 2" }]),
   ]);
   return yBot + alto + 14;
 }
@@ -1179,12 +1619,15 @@ export function DetalladoView() {
   const [ancho, setAncho] = useState(800);
   const [altoPanel, setAltoPanel] = useState(700);
   const [clic, setClic] = useState<BarraClic | null>(null);
+  /** Abscisa del dibujo bajo el puntero y vista previa del arrastre (las registra el dibujo en cada pasada). */
+  const punteroRef = useRef<((ev: PointerEvent) => number) | null>(null);
+  const vistaPreviaRef = useRef<{ barra: (b: BarraDespiece, extremo: "inicio" | "fin", cota: string) => void; capacidad: (r: Recalculo) => void } | null>(null);
   const [estriboClic, setEstriboClic] = useState<EstriboClic | null>(null);
   const [menu, setMenu] = useState<BarraClic | null>(null);
   const [tipMom, setTipMom] = useState<TipDiag | null>(null);
   const [tipCor, setTipCor] = useState<TipDiag | null>(null);
-  const [menuDiag, setMenuDiag] = useState<MenuDiag | null>(null);
   const [menuAlzado, setMenuAlzado] = useState<MenuAlzado | null>(null);
+  const [menuMontaje, setMenuMontaje] = useState<MontajeClic | null>(null);
   const [tipFalla, setTipFalla] = useState<TipFalla | null>(null);
   const [momentoAbierto, setMomentoAbierto] = useState(true);
   const [cortanteAbierto, setCortanteAbierto] = useState(true);
@@ -1202,10 +1645,16 @@ export function DetalladoView() {
 
   const abrirCorte = useBeamStore((s) => s.abrirCorte);
   const idViga = useBeamStore((s) => s.vigaActiva);
+  const errorViga = useBeamStore((s) => (s.vigaActiva ? s.erroresVigas[s.vigaActiva] : undefined));
   const ed = useBeamStore((s) => s.edificio);
   const p = useBeamStore((s) => (s.vigaActiva ? s.disenos[s.vigaActiva] : undefined));
   const ediciones = useBeamStore((s) => (s.vigaActiva ? s.ediciones[s.vigaActiva] : undefined));
   const edicionesEstribos = useBeamStore((s) => (s.vigaActiva ? s.edicionesEstribos[s.vigaActiva] : undefined));
+  const montajeApagado = useBeamStore((s) => (s.vigaActiva ? s.montajeApagado[s.vigaActiva] : undefined));
+  const alternarMontaje = useBeamStore((s) => s.alternarMontaje);
+  const setGravedadTramo = useBeamStore((s) => s.setGravedadTramo);
+  const setTorsionTramo = useBeamStore((s) => s.setTorsionTramo);
+  const setContinuidadApoyo = useBeamStore((s) => s.setContinuidadApoyo);
   const vd = useBeamStore((s) => s.vistaDetalle);
   const pestanaActiva = useBeamStore((s) => s.pestanaIzq === "detallado" && s.detalladoAbierto);
   const tema = useBeamStore((s) => s.tema);
@@ -1283,12 +1732,12 @@ export function DetalladoView() {
       .on("zoom", (ev) => {
         transformRef.current = ev.transform;
         sel.select<SVGGElement>("g.raiz").attr("transform", ev.transform.toString());
+        grosorConZoom(svg, ev.transform.k);
         escalarPuntosFalla(svg, ev.transform.k);
         if (ev.sourceEvent) {
-          setClic(null);
+          // La barra elegida sigue elegida (sus asas no cambian de tamaño con el zoom)
           setEstriboClic(null);
           setMenu(null);
-          setMenuDiag(null);
           setMenuAlzado(null);
           setTipFalla(null);
           setTipMom(null);
@@ -1329,8 +1778,8 @@ export function DetalladoView() {
     setClic(null);
     setEstriboClic(null);
     setMenu(null);
-    setMenuDiag(null);
     setMenuAlzado(null);
+    setMenuMontaje(null);
     setMenuCaso(null);
     setResalte([]);
     setTorsionAbierta(null);   // cada viga decide de nuevo según su torsión
@@ -1359,25 +1808,84 @@ export function DetalladoView() {
       onTitulo: (cual, abierta) => ({ momento: setMomentoAbierto, cortante: setCortanteAbierto, torsion: setTorsionAbierta, deflexion: setDeflexionAbierta })[cual](abierta),
       onCorte: setCorte,
       onTipoDeflexion: (t) => { setMenuCaso(null); setTipoDeflexion(t); },
-      onCasoDeflexion: (m) => { setClic(null); setMenu(null); setMenuDiag(null); setMenuAlzado(null); setMenuCaso(m); },
-      onBarra: (b) => { setMenu(null); setMenuDiag(null); setEstriboClic(null); setClic(barraDiseno(b)); },
-      onMenu: (b) => { setClic(null); setMenuDiag(null); setEstriboClic(null); setMenu(barraDiseno(b)); },
-      onEstribo: (ec) => { setClic(null); setMenu(null); setMenuDiag(null); setEstriboClic(ec); },
-      onMemoria: (x) => abrirModal("memoria", { tipo: "punto", x: aDiseno(x) }),
-      onMenuDiag: (m) => { setClic(null); setMenu(null); setEstriboClic(null); setMenuAlzado(null); setMenuDiag(m); },
-      onMenuAlzado: (m) => { setClic(null); setMenu(null); setMenuDiag(null); setEstriboClic(null); setMenuAlzado({ ...m, x: aDiseno(m.x) }); },
+      onCasoDeflexion: (m) => { setClic(null); setMenu(null); setMenuAlzado(null); setMenuCaso(m); },
+      onBarra: (b) => { setMenu(null); setEstriboClic(null); setClic(barraDiseno(b)); },
+      onMenu: (b) => { setClic(null); setEstriboClic(null); setMenu(barraDiseno(b)); },
+      onPuntero: (f) => { punteroRef.current = f; },
+      onVistaPrevia: (f) => { vistaPreviaRef.current = f; },
+      onAgarre: (a) => {
+        // Arrastre de un extremo: a cada cuadro se ajusta a 5 cm y se aplica (ϕMn, cotas y plano se rehacen con él); un
+        // solo paso de «Deshacer» por arrastre
+        // Arrastre de un extremo, fluido: a cada cuadro se ajusta a 5 cm y solo se mueven la barra, su cota y la curva ϕMn
+        // (el recálculo de capacidad toma ~1 ms); al soltar se guarda la edición (un paso de «Deshacer») y se dibuja todo
+        const original = p.barras_despiece.find((q) => q.id_barra === a.id) ?? ediciones?.[a.id]?.nueva;
+        if (!original || !idViga) return;
+        const edViga = ediciones ?? {};
+        const edAct = edViga[a.id];
+        const base: EdicionBarra = edAct ?? { cantidad: original.cantidad, diametro: original.diametro, cantidad2: 0, diametro2: original.diametro, capa: original.capa };
+        const actual = aplicarEdicion(original, edAct, p);
+        let pendiente: number | null = null, cuadro = 0, xUltimo = a.extremo === "fin" ? actual.x_fin : actual.x_inicio;
+        let edicion: EdicionBarra | null = null;
+        const aplicar = () => {
+          cuadro = 0;
+          if (pendiente === null) return;
+          const xs = ajustarExtremo(p, actual, a.extremo, pendiente);
+          if (Math.abs(xs - xUltimo) < 1e-6) return;
+          xUltimo = xs;
+          edicion = a.extremo === "fin" ? { ...base, x_fin: xs, L_der: undefined } : { ...base, x_inicio: xs, L_izq: undefined };
+          const r = recalcularCapacidad(p, { ...edViga, [a.id]: edicion }, edicionesEstribos ?? {});
+          const rv = fisico ? recalculoFisico(r, fisico.mapa) : r;
+          const bq = r.barras.find((q) => q.id_barra === a.id), bv = rv.barras.find((q) => q.id_barra === a.id);
+          if (!bq || !bv) return;
+          vistaPreviaRef.current?.barra(bv, a.extremo, cotaExtremo(p, bq, a.extremo));
+          vistaPreviaRef.current?.capacidad(rv);
+        };
+        const mover = (ev: PointerEvent) => {
+          const f = punteroRef.current;
+          if (!f) return;
+          pendiente = aDiseno(f(ev));
+          if (!cuadro) cuadro = requestAnimationFrame(aplicar);
+        };
+        const soltar = () => {
+          window.removeEventListener("pointermove", mover);
+          window.removeEventListener("pointerup", soltar);
+          if (cuadro) { cancelAnimationFrame(cuadro); aplicar(); }
+          if (edicion) editarBarra(a.id, edicion);
+        };
+        window.addEventListener("pointermove", mover);
+        window.addEventListener("pointerup", soltar);
+      },
+      onEstribo: (ec) => { setClic(null); setMenu(null); setMenuMontaje(null); setEstriboClic(ec); },
+      onMontaje: (m) => { setClic(null); setMenu(null); setMenuAlzado(null); setEstriboClic(null); setMenuMontaje(m); },
+      onMemoria: (tramoIdx) => abrirModal("memoria", { tipo: "tramo", tramoIdx }),
+      onMenuAlzado: (m) => { setClic(null); setMenu(null); setEstriboClic(null); setMenuAlzado({ ...m, x: aDiseno(m.x) }); },
       onPuntoFalla: (t) => { cancelarCierreTip(); setTipFalla((q) => (q?.fija && !t.fija ? q : t)); if (t.fija) setResalte(t.motivos); },
       onMarco: (m) => { marcoRef.current = m; },
       onBase: (b) => { baseRef.current = b; },
       onSalirFalla: cerrarTipLuego,
       onTipMom: (t) => { setTipCor(null); setTipMom(t); },
       onTipCor: (t) => { setTipMom(null); setTipCor(t); },
-    }, p.grupo && p.grupo.length > 1 ? `${viga.label} · típico: envolvente de ${p.grupo.length} pórticos` : p.viga.nombre, fallas, avisos, listaIgnoradas,
+    }, p.grupo && p.grupo.length > 1 ? `${viga.label} · típico: envolvente de ${p.grupo.length} pórticos` : nombreViga(p.viga.nombre), fallas, avisos, listaIgnoradas,
     { momento: momentoAbierto, cortante: cortanteAbierto, torsion: torsionAbierta, deflexion: deflexionAbierta, tipoDeflexion, casos: casosViga ?? {},
-      ejes: ed ? ejesDeApoyos(ed, viga, p.apoyos_render) : [], corte });
+      ejes: ed ? ejesDeApoyos(ed, viga, p.apoyos_render) : [], corte, montajeApagado: montajeApagado ?? [], seleccionada: clic?.barra.id_barra ?? null });
     d3.select(svg).select<SVGGElement>("g.raiz").attr("transform", transformRef.current.toString());
+    grosorConZoom(svg, transformRef.current.k);
     escalarPuntosFalla(svg, transformRef.current.k);
-  }, [p, pVis, rec, recVis, secsVis, fisico, ancho, tema, ed, idViga, ediciones, edicionesEstribos, estriboClic?.tramoIdx, vd, abrirModal, fallas, avisos, listaIgnoradas, momentoAbierto, cortanteAbierto, torsionAbierta, deflexionAbierta, tipoDeflexion, casosViga, corte]);
+  }, [p, pVis, rec, recVis, secsVis, fisico, ancho, tema, ed, idViga, ediciones, edicionesEstribos, estriboClic?.tramoIdx, vd, abrirModal, fallas, avisos, listaIgnoradas, momentoAbierto, cortanteAbierto, torsionAbierta, deflexionAbierta, tipoDeflexion, casosViga, corte, montajeApagado, clic?.barra.id_barra]);
+
+  // Supr con una barra elegida: se quita (como «Quitar bastón»); la corrida no
+  useEffect(() => {
+    if (!clic || clic.barra.tipo.startsWith("CORRIDA")) return;
+    const quitar = (ev: KeyboardEvent) => {
+      const t = ev.target as HTMLElement | null;
+      if (ev.key !== "Delete" || (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.isContentEditable))) return;
+      const b = clic.barra, e = ediciones?.[b.id_barra];
+      editarBarra(b.id_barra, { ...(e ?? { cantidad: b.cantidad, diametro: b.diametro, cantidad2: 0, diametro2: b.diametro, capa: b.capa }), cantidad: 0 });
+      setClic(null);
+    };
+    window.addEventListener("keydown", quitar);
+    return () => window.removeEventListener("keydown", quitar);
+  }, [clic, ediciones, editarBarra]);
 
   // Con un corte resaltado, un clic en cualquier otro lugar del dibujo vuelve todo a lo normal
   useEffect(() => {
@@ -1409,17 +1917,16 @@ export function DetalladoView() {
   }, [resalte, p, pVis, fisico, rec, secs, ancho, tema, ed, idViga, ediciones, edicionesEstribos, estriboClic?.tramoIdx, vd, abrirModal, fallas, avisos, listaIgnoradas, momentoAbierto, cortanteAbierto, torsionAbierta, deflexionAbierta, tipoDeflexion, casosViga]);
 
   useEffect(() => {
-    if (!menu && !menuDiag && !menuAlzado && !menuCaso) return;
+    if (!menu && !menuAlzado && !menuCaso) return;
     const cerrar = (e: Event) => {
       if ((e.target as HTMLElement).closest?.("[data-menu-contextual]")) return;
       setMenu(null);
-      setMenuDiag(null);
       setMenuAlzado(null);
       setMenuCaso(null);
     };
     window.addEventListener("pointerdown", cerrar, true);
     return () => window.removeEventListener("pointerdown", cerrar, true);
-  }, [menu, menuDiag, menuAlzado, menuCaso]);
+  }, [menu, menuAlzado, menuCaso]);
 
   /** Coloca el bastón propuesto para la zona del clic y lo informa. */
   const agregar = (x: number, arriba: boolean) => {
@@ -1433,15 +1940,15 @@ export function DetalladoView() {
   return (
     <div ref={contRef} className="absolute inset-0 overflow-hidden bg-[var(--sb-bg)]">
       {!p && (ocupado ? <div className="absolute inset-0"><Cargando texto="Diseñando la viga…" /></div> : (
-        <div className="absolute inset-0 flex items-center justify-center text-[11px] text-[var(--sb-text-dim)]">
-          Seleccione una viga en la planta o en la vista 3D.
+        <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-[11px] text-[var(--sb-text-dim)]">
+          {idViga && errorViga ? `No se pudo diseñar la viga: ${errorViga}` : "Seleccione una viga en la planta o en la vista 3D."}
         </div>
       ))}
       <svg ref={svgRef} className="block h-full w-full cursor-grab select-none active:cursor-grabbing"
-           onClick={() => { setClic(null); setEstriboClic(null); setMenu(null); setMenuDiag(null); setResalte([]); }} />
+           onClick={() => { setClic(null); setEstriboClic(null); setMenu(null); setMenuMontaje(null); setResalte([]); }} />
       {vd.confinamiento && p && (
         <div className="pointer-events-none absolute right-[34px] top-1.5 z-20 flex h-[22px] items-center gap-1 rounded-[3px] bg-[var(--sb-bg)] px-1 text-[10px] text-[var(--sb-text-dim)]">
-          <svg width={14} height={9}><rect x={0.5} y={0.5} width={13} height={8} fill="url(#sb-confinamiento)" stroke="#5b6470" strokeWidth={0.6} /></svg>
+          <svg width={14} height={9}><rect x={0.5} y={0.5} width={13} height={8} fill="var(--sb-select)" fillOpacity={0.16} /><rect x={0.5} y={0.5} width={13} height={8} fill="url(#sb-confinamiento)" stroke="#5b6470" strokeWidth={0.6} /></svg>
           Zona de confinamiento
         </div>
       )}
@@ -1484,25 +1991,14 @@ export function DetalladoView() {
       )}
       {clic && p && rec?.dcBarra[clic.barra.id_barra] && (
         <BarPopover clic={clic} original={p.barras_despiece.find((b) => b.id_barra === clic.barra.id_barra) ?? ediciones?.[clic.barra.id_barra]?.nueva ?? clic.barra}
+                    actual={rec.barras.find((b) => b.id_barra === clic.barra.id_barra) ?? clic.barra}
                     edicion={ediciones?.[clic.barra.id_barra]} dc={rec.dcBarra[clic.barra.id_barra]}
                     anchoPanel={contRef.current?.clientWidth ?? ancho} altoPanel={altoPanel}
                     onCerrar={() => setClic(null)} />
       )}
-      {menuDiag && (
-        <MenuFlotante px={menuDiag.px} py={menuDiag.py} ancla={svgRef.current}>
-          <button type="button" className="block w-full px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)]"
-                  onClick={() => { abrirModal("memoria", { tipo: "punto", x: menuDiag.x }); setMenuDiag(null); }}>
-            Memoria de cálculo en este punto (x = {menuDiag.x.toFixed(2)} m)
-          </button>
-          <button type="button" className="block w-full px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)]"
-                  onClick={() => { abrirModal("memoria", { tipo: "tramo", tramoIdx: menuDiag.tramoIdx }); setMenuDiag(null); }}>
-            Memoria de cálculo de este tramo (Tramo {menuDiag.tramoIdx + 1})
-          </button>
-        </MenuFlotante>
-      )}
       {estriboClic && p && rec && p.estribos_render[estriboClic.tramoIdx] && (
         <StirrupPopover clic={estriboClic}
-                        original={p.estribos_render[estriboClic.tramoIdx]}
+                        original={{ ...p.estribos_render[estriboClic.tramoIdx], piel: rec.estribos[estriboClic.tramoIdx]?.piel }}
                         edicion={edicionesEstribos?.[estriboClic.tramoIdx]}
                         anchoPanel={contRef.current?.clientWidth ?? ancho}
                         altoPanel={altoPanel}
@@ -1513,14 +2009,92 @@ export function DetalladoView() {
                    onAgregar={() => { agregar(menu.x, menu.arriba); setMenu(null); }}
                    onCorte={(clave) => { abrirCorte(clave); setMenu(null); }} />
       )}
-      {menuAlzado && p && rec && zonaEn(p, menuAlzado.x, menuAlzado.arriba) && (
-        <MenuFlotante px={menuAlzado.px} py={menuAlzado.py} ancla={svgRef.current}>
-          {filasBaston(p, rec, menuAlzado.x, menuAlzado.arriba, () => { agregar(menuAlzado.x, menuAlzado.arriba); setMenuAlzado(null); }).map((it, i) => (
-            <button key={i} type="button" disabled={it.off} onClick={it.f}
-                    className={`block w-full px-3 py-[5px] text-left ${it.off ? "text-[var(--sb-text-dim)]" : "hover:bg-[var(--sb-hover-ui)]"} ${it.off ? "border-b border-[var(--sb-border)]" : ""}`}>
-              {it.t}
-            </button>
-          ))}
+      {menuAlzado && p && rec && zonaEn(p, menuAlzado.x, menuAlzado.arriba) && (() => {
+        // Tramo bajo el cursor: diseñarlo solo por gravedad o volver al sísmico (si el pórtico entero no es ya de gravedad)
+        const z = zonaEn(p, menuAlzado.x, menuAlzado.arriba)!;
+        const tr = p.tramos_render[z.tramoIdx];
+        const viga = vigaDe(ed, idViga);
+        const porticoGravedad = viga ? sistemaDeViga(config, ed, viga) === "no_sismica" : true;
+        const manual = idViga ? (config.gravedad_tramos?.[idViga] ?? []).includes(z.tramoIdx) : false;
+        const filaGravedad = porticoGravedad ? null : tr?.gravedad && !manual
+          ? { t: `Tramo ${z.tramoIdx + 1}: por gravedad (${[p.apoyos_render[z.tramoIdx]?.tipo, p.apoyos_render[z.tramoIdx + 1]?.tipo].includes("libre") ? "voladizo"
+              : [p.apoyos_render[z.tramoIdx]?.tipo, p.apoyos_render[z.tramoIdx + 1]?.tipo].includes("viga") ? "apoyado en vigas" : "tramo chato"})`, off: true }
+          : { t: manual ? `Tramo ${z.tramoIdx + 1}: volver al diseño sísmico` : `Tramo ${z.tramoIdx + 1}: diseñar solo por gravedad`,
+              f: () => { setMenuAlzado(null); if (idViga) void setGravedadTramo(idViga, z.tramoIdx, !manual); } };
+        // Torsión del tramo (solo si la tiene: Tu supera ϕTth): de compatibilidad o de equilibrio
+        const curvaT = rec.curvas.find((c) => c.tramo_idx === z.tramoIdx), sT = seccionesDePayload(p)[z.tramoIdx];
+        const tuMaxT = curvaT?.Tu_max && curvaT.Tu_min ? Math.max(...curvaT.Tu_max.map((v, i) => Math.max(Math.abs(v), Math.abs(curvaT.Tu_min![i] ?? 0)))) : 0;
+        const conTorsion = !!sT && tuMaxT > propiedadesTorsion(sT.fc, sT.fy, sT.b, sT.h, sT.rec_libre, sT.db_estribo).umbral + 1e-6;
+        // Por defecto, compatibilidad; el usuario marca los de equilibrio
+        const equil = idViga ? (config.torsion_equil_tramos?.[idViga] ?? []).includes(z.tramoIdx) : false;
+        const filaTorsion = conTorsion
+          ? { t: equil ? `Tramo ${z.tramoIdx + 1}: torsión de compatibilidad (Tu ≤ ϕTcr)` : `Tramo ${z.tramoIdx + 1}: torsión de equilibrio (torsor completo)`,
+              f: () => { setMenuAlzado(null); if (idViga) void setTorsionTramo(idViga, z.tramoIdx, !equil); } }
+          : null;
+        return (
+          <MenuFlotante px={menuAlzado.px} py={menuAlzado.py} ancla={svgRef.current}>
+            {filasBaston(p, rec, menuAlzado.x, menuAlzado.arriba, () => { agregar(menuAlzado.x, menuAlzado.arriba); setMenuAlzado(null); }).map((it, i) => (
+              <button key={i} type="button" disabled={it.off} onClick={it.f}
+                      className={`block w-full px-3 py-[5px] text-left ${it.off ? "text-[var(--sb-text-dim)]" : "hover:bg-[var(--sb-hover-ui)]"} ${it.off ? "border-b border-[var(--sb-border)]" : ""}`}>
+                {it.t}
+              </button>
+            ))}
+            {filaTorsion && (
+              <button type="button" onClick={filaTorsion.f}
+                      className="block w-full border-t border-[var(--sb-border)] px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)]">
+                {filaTorsion.t}
+              </button>
+            )}
+            {filaGravedad && (
+              <button type="button" disabled={filaGravedad.off} onClick={filaGravedad.f}
+                      className={`block w-full border-t border-[var(--sb-border)] px-3 py-[5px] text-left ${filaGravedad.off ? "text-[var(--sb-text-dim)]" : "hover:bg-[var(--sb-hover-ui)]"}`}>
+                {filaGravedad.t}
+              </button>
+            )}
+          </MenuFlotante>
+        );
+      })()}
+      {menuAlzado && p && rec && menuAlzado.apoyoIdx !== undefined && (() => {
+        // Clic derecho dentro de un apoyo ancho: su acero corrido y sus bastones, de corrido o anclados (vale para su piso
+        // típico); en una placa por donde pasa acero, poner o quitar sus estribos de montaje
+        const apoyo = p.apoyos_render[menuAlzado.apoyoIdx];
+        const ancho = !!apoyo && apoyoAncho(p.viga.config, apoyo, p, menuAlzado.apoyoIdx);
+        const montaje = placasConMontaje(p.apoyos_render, rec.barras).find((a) => a.apoyo_idx === menuAlzado.apoyoIdx);
+        if (!ancho && !montaje) return null;
+        const apagado = (montajeApagado ?? []).includes(menuAlzado.apoyoIdx);
+        // La corrida que se ancla pasa igual si las puntas de los dos lados casi se tocan (criterio «Unir»)
+        const corridaPasa = aceroPasa(apoyo, rec.barras.filter((b) => b.tipo.startsWith("CORRIDA")));
+        const filas = ancho && idViga ? [
+          { t: "Acero corrido continuo", marca: corridaPasa, off: corridaPasa && apoyo.ancla_corrida,
+            ayuda: corridaPasa && apoyo.ancla_corrida ? "Las Ld de los dos lados se cruzan o quedan a menos de «Unir»: va de corrido" : "",
+            f: () => void setContinuidadApoyo(idViga, menuAlzado.apoyoIdx!, "corrida", !corridaPasa) },
+          { t: "Bastones continuos", marca: !apoyo.ancla_bastones, off: false, ayuda: "",
+            f: () => void setContinuidadApoyo(idViga, menuAlzado.apoyoIdx!, "bastones", !!apoyo.ancla_bastones) },
+        ] : [];
+        return (
+          <MenuFlotante px={menuAlzado.px} py={menuAlzado.py} ancla={svgRef.current}>
+            {filas.map((it) => (
+              <button key={it.t} type="button" disabled={it.off} title={it.ayuda || undefined} onClick={() => { setMenuAlzado(null); it.f(); }}
+                      className={`flex w-full items-baseline gap-2 px-3 py-[5px] text-left ${it.off ? "text-[var(--sb-text-dim)]" : "hover:bg-[var(--sb-hover-ui)]"}`}>
+                <span className="w-[10px] shrink-0">{it.marca ? "✓" : ""}</span>
+                <span>{it.t} en {apoyo.label}</span>
+              </button>
+            ))}
+            {montaje && (
+              <button type="button" onClick={() => { setMenuAlzado(null); alternarMontaje(montaje.apoyo_idx); }}
+                      className={`block w-full px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)] ${filas.length ? "border-t border-[var(--sb-border)]" : ""}`}>
+                {apagado ? "Colocar estribos de montaje" : "Quitar estribos de montaje"}
+              </button>
+            )}
+          </MenuFlotante>
+        );
+      })()}
+      {menuMontaje && (
+        <MenuFlotante px={menuMontaje.px} py={menuMontaje.py} ancla={svgRef.current}>
+          <button type="button" className="block w-full px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)]"
+                  onClick={() => { alternarMontaje(menuMontaje.apoyoIdx); setMenuMontaje(null); }}>
+            Quitar estribos de montaje
+          </button>
         </MenuFlotante>
       )}
       {menuCaso && idViga && (() => {
@@ -1554,6 +2128,12 @@ export function DetalladoView() {
       {tipCor && p && rec && <TooltipCortante tip={tipCor} p={p} rec={rec} anchoPanel={contRef.current?.clientWidth ?? ancho} altoPanel={altoPanel} />}
     </div>
   );
+}
+
+/** Grosor de las líneas con el zoom: al acercar quedan finas (fijas en pantalla); al alejar se adelgazan con el dibujo,
+ *  como un plano visto de lejos, y no quedan gruesas junto al texto que se achica (regla .sb-trazo-fijo de index.css). */
+function grosorConZoom(svg: SVGSVGElement, k: number) {
+  svg.classList.toggle("sb-trazo-fijo", k >= 1 - 1e-6);
 }
 
 /** Los puntos de falla conservan su tamaño en pantalla con cualquier zoom: siempre fáciles de ver y de pulsar. */
@@ -1645,7 +2225,7 @@ function MenuBarra({ m, p, rec, ancla, onEditar, onAgregar, onCorte }: {
   const nombre = nombreBarra(b, lado);
   const [corto, tramo] = nombre.split(" - ");
   const corrida = b.tipo.startsWith("CORRIDA");
-  const texto = `${b.cantidad}ø${b.diametro}`;
+  const texto = `${b.cantidad}Ø${b.diametro}`;
   const agregada = b.id_barra.startsWith("AGREGADO_");
   const filaAgregar = filasBaston(p, rec, m.x, m.arriba, onAgregar).filter((q) => !q.off);
   const items: { t: string; f?: () => void; off?: boolean }[] = [
@@ -1726,10 +2306,13 @@ function TooltipCortante({ tip, p, rec, anchoPanel, altoPanel }: {
   const cap = cortanteCapacidadTramo(p, rec, k, u);
   const vAna = Math.max(Math.abs(interp(c.Vu_max)), Math.abs(interp(c.Vu_min)));
   const vSismo = Math.max(0, vAna - Math.abs(cap.vgU));
-  const vSismo25 = Math.abs(cap.vgU) + 2.5 * vSismo;
-  const vSismicoLim = Math.min(cap.vCapAbs, vSismo25);
+  // Sismo × 2.5 por casos (1.25(CM+CV) ± 2.5CS, 0.9CM ± 2.5CS), el mismo cálculo del motor; sin casos, la aproximación
+  const vSismo25 = cortanteSismo25(tr, Math.max(0, tip.x - tr.x_inicio)) ?? Math.abs(cap.vgU) + 2.5 * vSismo;
+  // Tramo por gravedad: solo el Vu del análisis (sin capacidad ni sismo × 2.5)
+  const gravedad = p.viga.config.sistema_estructural === "no_sismica" || !!tr?.gravedad;
+  const vSismicoLim = gravedad ? 0 : Math.min(cap.vCapAbs, vSismo25);
   const vDis = Math.max(vAna, vSismicoLim);
-  const rige = vAna >= vSismicoLim - 1e-3
+  const rige = gravedad ? <>V<sub>u</sub> del análisis, diseño por gravedad</> : vAna >= vSismicoLim - 1e-3
     ? <>rige V<sub>u</sub> del análisis</>
     : cap.vCapAbs <= vSismo25
       ? <>rige capacidad M<sub>n</sub></>
@@ -1737,7 +2320,6 @@ function TooltipCortante({ tip, p, rec, anchoPanel, altoPanel }: {
 
   const phi = Math.abs(interp(c.phiVn));
   const sCm = er && tr ? separacionEstribo(er, er.solo_izquierda ? tip.x - tr.x_inicio : Math.min(tip.x - tr.x_inicio, tr.x_fin - tip.x)) * 100 : 0;
-  const sTxt = sCm % 1 === 0 ? sCm.toFixed(0) : sCm.toFixed(1);
   const falla = vDis > phi + 1e-3;
 
   return (
@@ -1745,10 +2327,10 @@ function TooltipCortante({ tip, p, rec, anchoPanel, altoPanel }: {
          style={{ left: Math.max(4, Math.min(tip.px + 14, anchoPanel - 310)), top: Math.max(4, Math.min(tip.py - 78, altoPanel - 90)) }}>
       <div className="font-sans font-semibold">x {tip.x.toFixed(2)} m · Tramo {k + 1}</div>
       <div>V<sub>u</sub> diseño {fmt2(vDis)} <span className="font-sans text-[var(--sb-text-dim)]">({rige})</span></div>
-      <div>V<sub>e</sub> capacidad (M<sub>n</sub>) {fmt2(cap.vCapAbs)} tonf</div>
-      <div>sismo × 2.5 {fmt2(vSismo25)} tonf · V<sub>u</sub> análisis {fmt2(vAna)} tonf</div>
+      {!gravedad && <div>V<sub>e</sub> capacidad (M<sub>n</sub>) {fmt2(cap.vCapAbs)} tonf</div>}
+      {!gravedad && <div>sismo × 2.5 {fmt2(vSismo25)} tonf · V<sub>u</sub> análisis {fmt2(vAna)} tonf</div>}
       <div className={falla ? "font-semibold text-[var(--sb-fail)]" : "text-[var(--sb-phi)]"}>
-        ϕV<sub>n</sub> {fmt2(phi)} tonf {er ? `ø${er.diametro} @${sTxt}` : ""}
+        ϕV<sub>n</sub> {fmt2(phi)} tonf {er ? `Ø${er.diametro}@${formatoCota(sCm / 100)}` : ""}
       </div>
     </div>
   );

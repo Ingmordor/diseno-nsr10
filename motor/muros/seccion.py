@@ -52,6 +52,9 @@ class Panel:
     # Acero horizontal del alma: "exterior" (por defecto: por fuera de la vertical, con grifado 1:6 para entrar al núcleo
     # del borde; la vertical va un diámetro horizontal más adentro) o "interior" (por dentro, recto hasta el borde)
     armado_h: str = "exterior"
+    # Grapas que confinan la malla vertical del alma (11.10.9 y 21.9.4.4, exigidas si ρv > 0.01): "ninguna", "alternadas"
+    # (una barra sí y otra no, 7.10.5.3) o "continuas" (todas las barras)
+    grapas_alma: str = "ninguna"
 
     @property
     def largo(self) -> float:
@@ -219,6 +222,30 @@ class SeccionMuro:
         ss = [(x - p.x1) * ux + (y - p.y1) * uy for x, y in g.exterior.coords]
         return min(ss), max(ss)
 
+    def largo_muro(self, p: Panel) -> float:
+        """lm (cm) del muro al que pertenece p en su dirección: el concreto continuo de su recta, sumando los paños
+        alineados que lo prolongan aunque tengan otro espesor (E.060 11.10.10.3 y 21.9.5.2: «longitud total del
+        muro»). Para αc, ρv mínimo y ρv ≥ ρh; el Acv de cada paño sigue siendo el de su tramo (tramo_corte)."""
+        ux, uy = p.dir
+        nx, ny = -uy, ux
+        lo, hi = self.tramo_corte(p)
+        alineados = []
+        for q in self.paneles:
+            if q is p or abs(ux * q.dir[0] + uy * q.dir[1]) < 0.98 or abs((q.x1 - p.x1) * nx + (q.y1 - p.y1) * ny) >= 1.0:
+                continue
+            a, b = self.tramo_corte(q)
+            s1 = (q.x1 - p.x1) * ux + (q.y1 - p.y1) * uy
+            s2 = s1 + (q.largo if (q.x2 - q.x1) * ux + (q.y2 - q.y1) * uy > 0 else -q.largo)
+            k = 1.0 if s2 >= s1 else -1.0
+            alineados.append((min(s1 + k * a, s1 + k * b), max(s1 + k * a, s1 + k * b)))
+        crece = True
+        while crece:
+            crece = False
+            for a, b in alineados:
+                if a <= hi + 1.0 and b >= lo - 1.0 and (a < lo - 1e-6 or b > hi + 1e-6):
+                    lo, hi, crece = min(lo, a), max(hi, b), True
+        return hi - lo
+
     def profundidad_encuentro(self, p: Panel, extremo: int) -> float:
         """Profundidad (cm) del encuentro en el extremo del paño: cuánto se meten en su franja los paños no alineados que
         llegan, desde la cara extrema del concreto continuo (en una esquina, el ancho del cuadrado común, se crucen o no
@@ -307,6 +334,25 @@ class SeccionMuro:
         return out
 
     @property
+    def poligonos_macizos(self) -> List[List[List[float]]]:
+        """El contorno en polígonos sin huecos, para el Section Designer de SAP2000 (dibuja polígonos macizos): el de un
+        núcleo cerrado se parte con una recta por cada hueco. La suma de sus áreas es la de la sección."""
+        pend = list(self.geom.geoms) if isinstance(self.geom, MultiPolygon) else [self.geom]
+        out = []
+        while pend:
+            pg = pend.pop()
+            if not pg.interiors:
+                pg = shapely.geometry.polygon.orient(pg, 1.0)
+                out.append([[round(x, 4), round(y, 4)] for x, y in list(pg.exterior.coords)[:-1]])
+                continue
+            cx = Polygon(pg.interiors[0]).centroid.x
+            x0, y0, x1, y1 = pg.bounds
+            for mitad in (shapely.box(x0 - 1, y0 - 1, cx, y1 + 1), shapely.box(cx, y0 - 1, x1 + 1, y1 + 1)):
+                g = pg.intersection(mitad)
+                pend += [q for q in getattr(g, "geoms", [g]) if isinstance(q, Polygon) and q.area > 1e-6]
+        return out
+
+    @property
     def area(self) -> float:
         return float(self.geom.area)
 
@@ -314,10 +360,45 @@ class SeccionMuro:
     def As(self) -> float:
         return float(sum(b.area for b in self.barras))
 
+    @property
+    def anillos(self) -> List[np.ndarray]:
+        """Contornos del concreto (N×2, cm, sin repetir el primer punto): exteriores antihorarios y huecos horarios,
+        de modo que las integrales de Green de todos sumadas dan las de la sección."""
+        if getattr(self, "_anillos", None) is None:
+            polys = list(self.geom.geoms) if isinstance(self.geom, MultiPolygon) else [self.geom]
+            out = []
+            for pg in polys:
+                pg = shapely.geometry.polygon.orient(pg, 1.0)
+                out.append(np.asarray(pg.exterior.coords, float)[:-1])
+                out += [np.asarray(h.coords, float)[:-1] for h in pg.interiors]
+            self._anillos = out
+        return self._anillos
+
+    def integrales(self) -> Tuple[float, float, float, float, float, float]:
+        """(A, ∫x dA, ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA) exactas del polígono (fórmula de Green), en cm."""
+        tot = np.zeros(6)
+        for r in self.anillos:
+            x1, y1 = r[:, 0], r[:, 1]
+            x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
+            k = x1 * y2 - x2 * y1
+            tot += [k.sum() / 2, ((x1 + x2) * k).sum() / 6, ((y1 + y2) * k).sum() / 6,
+                    ((x1 * x1 + x1 * x2 + x2 * x2) * k).sum() / 12, ((y1 * y1 + y1 * y2 + y2 * y2) * k).sum() / 12,
+                    ((x1 * y2 + 2 * x1 * y1 + 2 * x2 * y2 + x2 * y1) * k).sum() / 24]
+        return tuple(float(v) for v in tot)  # type: ignore[return-value]
+
+    def inercias_completas(self) -> Tuple[float, float, float]:
+        """(I33, I22, I23) en cm⁴ respecto del centroide, exactas (Green): I33 = ∫x² dA (M3), I22 = ∫y² dA (M2) e
+        I23 = ∫xy dA, que no es cero en secciones L, T o C sin simetría (E-08)."""
+        A, Sx, Sy, Ixx, Iyy, Ixy = self.integrales()
+        if A <= 0:
+            return 0.0, 0.0, 0.0
+        cx, cy = Sx / A, Sy / A
+        return Ixx - A * cx * cx, Iyy - A * cy * cy, Ixy - A * cx * cy
+
     def inercias(self) -> Tuple[float, float]:
         """(I33, I22) en cm⁴ respecto del centroide: I33 = ∫x² dA (flexión en el plano 1-2, M3), I22 = ∫y² dA."""
-        xs, ys, a = self.fibras(2.0)
-        return float((a * xs * xs).sum()), float((a * ys * ys).sum())
+        I33, I22, _ = self.inercias_completas()
+        return I33, I22
 
     def limites(self) -> Tuple[float, float, float, float]:
         return tuple(float(v) for v in self.geom.bounds)  # type: ignore[return-value]
@@ -376,7 +457,8 @@ class SeccionMuro:
             "barras": [b.to_dict() for b in self.barras],
             "propiedades": {"Ag": round(self.area, 2), "As": round(self.As, 2),
                             "rho": round(self.As / self.area, 5) if self.area else 0.0,
-                            "I33": round(I33, 0), "I22": round(I22, 0), "limites": self.limites()},
+                            "I33": round(I33, 0), "I22": round(I22, 0), "I23": round(self.inercias_completas()[2], 0),
+                            "limites": self.limites()},
         }
 
     # ------------------------------------------------------- armado auto
@@ -482,7 +564,7 @@ class SeccionMuro:
             o_max = max(0.0, p.t / 2 - r_b)
             n_b = max(1, int(math.ceil(2 * o_max / op.s_borde - 1e-9))) if o_max > 0 else 1
             filas = [-o_max + 2 * o_max * j / n_b for j in range(n_b + 1)]
-            medias_todas = 2 * o_max > 35.0 + 1e-6      # caras a más de 35 cm (E.060 21.6.4.2): fila media en todas
+            medias_todas = 2 * o_max > 35.0 + 1e-6      # caras a más de 35 cm (E.060 21.6.4.3): fila media en todas
             columnas = self.columnas_borde(p, ia, ib, r_b, s_col)
             n = len(columnas) - 1
             for k, u in enumerate(columnas):
@@ -617,6 +699,43 @@ def seccion_rectangular(largo_cm: float, espesor_cm: float, nombre: str = "") ->
     return SeccionMuro([Panel("P1", -largo_cm / 2, 0.0, largo_cm / 2, 0.0, espesor_cm)], nombre=nombre)
 
 
+def unir_colineales(placas: Sequence[Dict[str, Any]], tol: float = 0.01, grados: float = 0.5) -> List[Dict[str, Any]]:
+    """Un muro partido en varios shells (discretizado) es un solo muro: los paños del mismo espesor, alineados en la misma
+    recta y que se tocan o se superponen se unen en un paño continuo (id del primero). Coordenadas en m."""
+    out = [dict(p) for p in placas]
+    cos_tol = math.cos(math.radians(grados))
+    unidos = True
+    while unidos:
+        unidos = False
+        for i in range(len(out)):
+            a = out[i]
+            La = math.hypot(a["x2"] - a["x1"], a["y2"] - a["y1"])
+            if La < 1e-9:
+                continue
+            ux, uy = (a["x2"] - a["x1"]) / La, (a["y2"] - a["y1"]) / La
+            for j in range(i + 1, len(out)):
+                b = out[j]
+                if abs(float(a["espesor"]) - float(b["espesor"])) > 1e-3:
+                    continue
+                Lb = math.hypot(b["x2"] - b["x1"], b["y2"] - b["y1"])
+                if Lb < 1e-9 or abs(ux * (b["x2"] - b["x1"]) / Lb + uy * (b["y2"] - b["y1"]) / Lb) < cos_tol:
+                    continue
+                d = [(b["x1"] - a["x1"], b["y1"] - a["y1"]), (b["x2"] - a["x1"], b["y2"] - a["y1"])]
+                if max(abs(-uy * dx + ux * dy) for dx, dy in d) > tol:
+                    continue
+                ts = [ux * dx + uy * dy for dx, dy in d]
+                if min(ts) > La + tol or max(ts) < -tol:
+                    continue
+                t0, t1 = min(0.0, *ts), max(La, *ts)
+                a.update(x1=a["x1"] + ux * t0, y1=a["y1"] + uy * t0, x2=a["x1"] + ux * t1, y2=a["y1"] + uy * t1)
+                del out[j]
+                unidos = True
+                break
+            if unidos:
+                break
+    return out
+
+
 def seccion_desde_placas(placas: Sequence[Dict[str, Any]], angulo: float | None = None,
                          nombre: str = "") -> SeccionMuro:
     """Sección de un pier a partir de sus paños en planta (PlacaDTO: x1, y1, x2, y2 en m, espesor en m).
@@ -625,6 +744,7 @@ def seccion_desde_placas(placas: Sequence[Dict[str, Any]], angulo: float | None 
     """
     if not placas:
         raise ValueError("El pier no tiene paños.")
+    placas = unir_colineales(placas)
     if angulo is None:
         larga = max(placas, key=lambda p: math.hypot(p["x2"] - p["x1"], p["y2"] - p["y1"]))
         angulo = math.degrees(math.atan2(larga["y2"] - larga["y1"], larga["x2"] - larga["x1"])) % 180.0

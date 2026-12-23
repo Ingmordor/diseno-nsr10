@@ -325,11 +325,11 @@ def es_principal(p: Pieza) -> bool:
 
 
 def despiece(lista: list[Pieza], juegos: int = 1, vueltas_zuncho: float | None = None,
-             juegos_nudo: int = 0) -> list[FilaDespiece]:
+             juegos_nudo: int = 0, nudo_completo: bool = False) -> list[FilaDespiece]:
     """Agrupa piezas iguales (tipo, diámetro, medidas y ganchos).
 
-    juegos: estribos en la luz libre; juegos_nudo: estribos del nudo, que solo llevan los
-    estribos perimetrales (principales). vueltas_zuncho: vueltas de un zuncho.
+    juegos: estribos en la luz libre; juegos_nudo: estribos del nudo, que llevan todo el juego en pórticos
+    (``nudo_completo``, 21.7.3) y solo los perimetrales (principales) en muros. vueltas_zuncho: vueltas de un zuncho.
     """
     grupos: dict[str, list[Pieza]] = {}
     for p in lista:
@@ -341,7 +341,7 @@ def despiece(lista: list[Pieza], juegos: int = 1, vueltas_zuncho: float | None =
         letra = {"E": "E", "O": "R", "G": "G", "C": "C", "Z": "Z"}[p.tipo]
         cuenta[letra] = cuenta.get(letra, 0) + 1
         marca = letra if letra == "Z" else f"{letra}{cuenta[letra]}"
-        j = juegos + (juegos_nudo if es_principal(p) else 0)
+        j = juegos + (juegos_nudo if nudo_completo or es_principal(p) else 0)
         if p.tipo == "Z" and vueltas_zuncho is not None:
             j = math.ceil(vueltas_zuncho)
         filas.append(FilaDespiece(marca, p, len(ps), j, p.largo))

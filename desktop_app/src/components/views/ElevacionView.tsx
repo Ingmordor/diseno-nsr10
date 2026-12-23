@@ -2,9 +2,10 @@ import * as d3 from "d3";
 import { extensionZoom, filtroPaneo, sinAutoscroll } from "../../lib/zoomSeguro";
 import { useEffect, useMemo, useRef } from "react";
 import { ajustarAnotaciones } from "../../lib/anotaciones";
-import { NOMBRE_FUERZA, claveFuerzaVista, fmt2, placaEnModo, tramosEnPlanta } from "../../lib/geometria";
+import { NOMBRE_FUERZA, claveFuerzaVista, fmt2, placaEnModo, tramosEnPlanta, seccionTxt } from "../../lib/geometria";
 import { filtroDe, NOMBRE_MODO, useBeamStore, type ColorArea, type FiltroElementos } from "../../store/useBeamStore";
 import { useVistaPanel } from "../../store/vistaPanel";
+import { muroComoAlbanileria } from "../../lib/sistemaProyecto";
 import type { Edificio, FuerzasElemento, ModoDiseno, OffsetApoyo, VigaEdificio } from "../../types/beamDTO";
 
 const K = 40;              // px por metro a zoom 1
@@ -132,7 +133,9 @@ function dibujar(raiz: Sel, ed: Edificio, eje: { eje: string; direccion: string 
   geos.forEach(({ v, apoyos, z }) => {
     const n = ed.niveles.find((q) => q.nombre === v.nivel)!;
     apoyos.filter((a) => (a.tipo === "placa" ? filtro.muros : filtro.columnas)).forEach((a) => {
-      const claseMuro = colorArea === "albanileria" ? "alb" : "conc";
+      // El muro cortado por el pórtico va en su dirección: la misma regla de la planta y el 3D
+      const pl = ed.placas.find((q) => q.label === a.label && (q.nivel ?? v.nivel) === v.nivel);
+      const claseMuro = (pl ? muroComoAlbanileria(pl, useBeamStore.getState().config, colorArea) : colorArea === "albanileria") ? "alb" : "conc";
       const fillPlaca = `var(--sb-wall-${claseMuro})`, strokePlaca = `var(--sb-wall-${claseMuro}-stroke)`;
       gCol.append("rect").attr("x", X(a.sa)).attr("y", Y(z)).attr("width", (a.sb - a.sa) * K).attr("height", n.altura * K)
         .attr("fill", a.tipo === "placa" ? fillPlaca : "var(--sb-col-fill)").attr("fill-opacity", 1)
@@ -149,7 +152,7 @@ function dibujar(raiz: Sel, ed: Edificio, eje: { eje: string; direccion: string 
         .attr("height", h * K).attr("vector-effect", "non-scaling-stroke").style("cursor", "pointer")
         .on("click", () => { if (modo === "vigas") alClic(v.id_viga); })
         .on("dblclick", (ev: MouseEvent) => { ev.stopPropagation(); if (modo === "vigas") alDoble(v.id_viga); })
-        .append("title").text(`${v.label} · Tramo ${t.idx + 1} (${(v.b / 100).toFixed(2)}x${h.toFixed(2)})${modo === "vigas" ? " — doble clic: detallado" : ""}`);
+        .append("title").text(`${v.label} · Tramo ${t.idx + 1} (${seccionTxt(v.b / 100, h)})${modo === "vigas" ? " — doble clic: detallado" : ""}`);
       gTxt.append("text").attr("x", X((t.sa + t.sb) / 2)).attr("y", Y(z - 0.12)).attr("text-anchor", "middle").attr("dy", "0.35em")
         .attr("font-size", 0.13 * K).attr("fill", "var(--sb-text-dim)").attr("pointer-events", "none").text(`B${t.idx + 1}`);
     });
@@ -256,7 +259,8 @@ export function ElevacionView() {
     ajustarAnotaciones(raiz.node(), transformRef.current?.k ?? 1, visualizacion);
   };
   dibujarRef.current = dibujarTodo;
-  useEffect(dibujarTodo, [ed, eje, vis, colorArea, offsets, filtro, modo, visualizacion]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sistemas = useBeamStore((s) => `${s.config.sistema_x}|${s.config.sistema_y}`);
+  useEffect(dibujarTodo, [ed, eje, vis, colorArea, sistemas, offsets, filtro, modo, visualizacion]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(estilizar, [activa, resumen, modo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const elementos = NOMBRE_MODO[modo].charAt(0).toUpperCase() + NOMBRE_MODO[modo].slice(1);

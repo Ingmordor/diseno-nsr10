@@ -1,64 +1,68 @@
-// Memoria de cálculo de un muro (placa): mismo estilo libro que las memorias de vigas y columnas (serif, KaTeX, tablas con
-// filetes negros y figuras en blanco y negro). Las figuras son los mismos gráficos del visor de muros (graficosMuro.tsx)
-// dibujados con la paleta de la memoria.
-import katex from "katex";
-import { Copy, Printer, Save } from "lucide-react";
-import { useMemo, useRef, useState, type ReactNode } from "react";
+// Memoria de cálculo de un muro (placa): mismo estilo libro que las demás memorias (piezasMemoria.tsx). Las figuras son
+// los gráficos del visor de muros (graficosMuro.tsx), a color con la letra de la hoja; el anexo, el plano de la vista
+// AUTOCAD (lib/planoMuro.ts).
+import { Fragment, useMemo, useRef, type ReactNode } from "react";
 import { modoBackend } from "../../api/backend";
+import { formatoCota, seccionTxt } from "../../lib/geometria";
 import { piezasDeZona } from "../../lib/piezasMuro";
 import { longitudPolilinea } from "../../lib/piezasTransversales";
+import { planoMuro } from "../../lib/planoMuro";
 import { useBeamStore } from "../../store/useBeamStore";
 import { AREA_BARRA, partirUbicacion, useMuroStore } from "../../store/useMuroStore";
-import type { FilaCorte, PlanoBorde, ResultadoMuro } from "../../types/muroDTO";
+import type { FilaCorte, PlanoBorde, ResultadoMuro, SeccionMuro } from "../../types/muroDTO";
 import {
-  CasoBorde, GraficoInterseccionCorte, GraficoPMEje, GraficoPlanoPM, NOMBRE_CASO_BORDE, PALETA_MEMORIA_MURO as PM,
-  SeccionAreasCorte, SeccionEjes, puntosPlano,
+  CasoBorde, GraficoInterseccionCorte, GraficoPMEje, GraficoPlanoPM, NOMBRE_CASO_BORDE, PALETA_MEMORIA_COLOR as PM,
+  SeccionEjes, limitesSeccion, numeroPano, puntosPlano, rotuloBordeTexto,
 } from "../views/graficosMuro";
+import { VistaPlanoMuro } from "../views/VistaPlanoMuro";
+import { Ec, Encabezado, Estado, Fig, H2, H3, P, Pie, Sub, TablaMem, TablaParametros, TexT, TINTA_HOJA } from "./piezasMemoria";
 import { VentanaModal } from "./VentanaModal";
-import { ControlesZoom, useZoomMemoria } from "./VisorMemoria";
+import { BarraMemoria, useZoomMemoria } from "./VisorMemoria";
 
 const n2 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(2) : "—");
 const n1 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(1) : "—");
 const n3 = (v: number | null | undefined) => (v !== null && v !== undefined && Number.isFinite(v) ? v.toFixed(3) : "—");
-const pct = (v: number) => `${(v * 100).toFixed(3)} %`;
+const pct = (v: number) => (v * 100).toFixed(3);
 const KG_M = 0.785;   // kg por metro lineal y cm² de acero (7850 kg/m³)
+/** Malla o estribos con la notación del plano, sin espacios para que no se parta en la tabla: 2×Ø3/8"@.20 (s en cm). */
+const armado = (n: number, d: string, s: number) => `${n}×Ø${d}@${formatoCota(s / 100)}`;
 
-export function Tex({ f, bloque = false }: { f: string; bloque?: boolean }) {
-  const html = useMemo(() => katex.renderToString(f, { throwOnError: false, displayMode: bloque }), [f, bloque]);
-  return <span dangerouslySetInnerHTML={{ __html: html }} />;
+/** Alto de la caja de una sección dibujada en `ancho` px: el de su proporción más `extra` px de títulos y rótulos, entre
+ *  `min` y `max`. Así el dibujo llena su caja y queda centrado, sin vacíos. */
+function altoSeccion(sec: SeccionMuro, ancho: number, extra: number, min: number, max: number): number {
+  const L = limitesSeccion(sec);
+  return Math.round(Math.min(max, Math.max(min, extra + (ancho * (L.ymax - L.ymin)) / ((L.xmax - L.xmin) || 1))));
 }
 
-/** Ecuación con su referencia normativa en gris debajo. */
-export function Ec({ f, ref_ }: { f: string; ref_?: string }) {
-  return (
-    <div className="my-1">
-      <Tex bloque f={f} />
-      {ref_ && <div className="-mt-2 mb-2 text-center text-[11px] italic text-[#555]">{ref_}</div>}
-    </div>
-  );
+/** Sección de la placa con la notación del plano: «.30x2.20» si es un rectángulo (su área bruta llena la caja); si no
+ *  (L, T, C), su espesor «t = .25» (o «t = .20 y .25»), con la t de la tabla de paños y de las memorias hermanas. */
+function seccionPlaca(sec: SeccionMuro, Ag: number): string | null {
+  const L = limitesSeccion(sec), dx = L.xmax - L.xmin, dy = L.ymax - L.ymin;
+  if (dx > 0 && dy > 0 && Math.abs(Ag - dx * dy) <= 0.005 * dx * dy) return seccionTxt(Math.min(dx, dy) / 100, Math.max(dx, dy) / 100);
+  const t = [...new Set(sec.paneles.map((q) => Math.round(q.t * 10) / 10))].sort((a, b) => a - b);
+  return t.length ? `t = ${t.map((v) => formatoCota(v / 100)).join(" y ")}` : null;
 }
 
-export const Estado = ({ ok }: { ok: boolean }) => <b className="whitespace-nowrap">{ok ? "Cumple" : "No cumple"}</b>;
-export const Pie = ({ n, children }: { n: number; children: ReactNode }) => <p className="mb-4 mt-1 text-center text-[12.5px]"><b>Figura {n}.</b> {children}</p>;
-export const H2 = ({ children }: { children: ReactNode }) => <h2 className="mt-6 text-[16px] font-bold">{children}</h2>;
-export const H3 = ({ children }: { children: ReactNode }) => <h3 className="mt-4 text-[13.5px] font-bold">{children}</h3>;
-export const P = ({ children }: { children: ReactNode }) => <p className="my-1.5 text-justify text-[12.5px]">{children}</p>;
-
-export function TablaMem({ titulo, cab, filas, der = [] }: { titulo?: string; cab: string[]; filas: ReactNode[][]; der?: number[] }) {
-  return (
-    <div className="my-3">
-      {titulo && <div className="mb-1 text-[12.5px]"><b>{titulo.split(".")[0]}.</b>{titulo.slice(titulo.indexOf(".") + 1)}</div>}
-      <table className="w-full border-collapse text-[12px]">
-        <thead className="border-y-[1.5px] border-black"><tr>{cab.map((c, j) => <th key={c + j} className={`px-1.5 py-1 font-semibold ${der.includes(j) ? "text-right" : "text-left"}`}>{c}</th>)}</tr></thead>
-        <tbody>{filas.map((f, i) => <tr key={i} className={i === filas.length - 1 ? "border-b-[1.5px] border-black" : ""}>{f.map((c, j) => <td key={j} className={`px-1.5 py-[2px] align-top ${der.includes(j) ? "text-right" : ""}`}>{c}</td>)}</tr>)}</tbody>
-      </table>
-    </div>
-  );
-}
-
-/** Figura de ancho fijo (viewBox) que se ajusta a la hoja. */
-export function Fig({ w, h, children }: { w: number; h: number; children: ReactNode }) {
-  return <svg viewBox={`0 0 ${w} ${h}`} className="mx-auto block w-full" style={{ maxWidth: w }} fontFamily="serif">{children}</svg>;
+/** Comprobaciones de una zona de borde (motor/muros/diseno.py: «s ≤ 16·db», «Ash ⊥ L (cm²)»…) como fórmula, con la unidad
+ *  aparte y a la altura del texto de la tabla (TexT); las que no son una expresión («traslape de estribos», «Ø estribo
+ *  (cm)») quedan como texto. */
+const COMPROBACION: [RegExp, (m: RegExpExecArray) => string][] = [
+  [/^s ≤ ([\d.]+)·d([be])$/, (m) => `s \\le ${m[1]}\\,d_${m[2]}`],
+  [/^s ≤ menor dimensión$/, () => "s \\le \\min(b,\\ L)"],
+  [/^s ≤ (b|[\d.]+)$/, (m) => `s \\le ${m[1]}`],
+  [/^b ≥ ([\d.]+)$/, (m) => `b \\ge ${m[1]}`],
+  [/^hx( en el espesor)?$/, (m) => `h_x${m[1] ? "\\ \\text{en el espesor}" : ""}`],
+  [/^Ash ⊥ ([bL])$/, (m) => `A_{sh} \\perp ${m[1]}`],
+  [/^Av ∥ L \/ s corte$/, () => "A_v \\parallel L\\,/\\,s"],
+];
+function comprobacion(nombre: string): ReactNode {
+  const u = /\s*(\([^)]*\))$/.exec(nombre);
+  const base = u ? nombre.slice(0, u.index) : nombre;
+  for (const [re, tex] of COMPROBACION) {
+    const m = re.exec(base);
+    if (m) return <span className="whitespace-nowrap"><TexT f={tex(m)} />{u ? ` ${u[1]}` : ""}</span>;
+  }
+  return nombre;
 }
 
 /** «inferior» o, si el patrón se verifica con las fuerzas de varios pisos, «inferior de T2». */
@@ -67,7 +71,6 @@ const extremo = (u: string) => {
   const t = /top/i.test(ext) ? "superior" : /bot/i.test(ext) ? "inferior" : ext;
   return piso ? `${t} de ${piso}` : t;
 };
-const nombreDir = (eje: string) => (eje === "2" ? "dirección 2 (V2, con M3)" : "dirección 3 (V3, con M2)");
 
 // ---------------------------------------------------------------------------
 // Cómputo de acero por metro de altura del muro
@@ -86,13 +89,13 @@ function computoAcero(r: ResultadoMuro) {
     const p = sec.paneles.find((q) => q.id === f.panel);
     const L = p ? Math.hypot(p.x2 - p.x1, p.y2 - p.y1) : 0;
     const a = AREA_BARRA[f.d_h ?? '3/8"'] ?? 0.71, cort = f.cortinas ?? 2;
-    return { panel: f.panel, texto: `${cort} × Ø${f.d_h ?? '3/8"'} @ ${n1(f.s_h)} cm`, kg: f.s_h > 0 ? (100 / f.s_h) * cort * (L / 100) * a * KG_M : 0 };
+    return { panel: numeroPano(sec, f.panel), texto: armado(cort, f.d_h ?? '3/8"', f.s_h), kg: f.s_h > 0 ? (100 / f.s_h) * cort * (L / 100) * a * KG_M : 0 };
   });
   const transversal = sec.zonas.map((z) => {
     const piezas = piezasDeZona(z, sec);
     const largo = piezas.reduce((s, q) => s + longitudPolilinea(q.puntos), 0);
     const a = AREA_BARRA[z.d_estribo ?? '3/8"'] ?? 0.71, s = z.s_estribo ?? 10;
-    return { zona: z.id, texto: `${piezas.length} pieza(s) Ø${z.d_estribo ?? '3/8"'} @ ${n1(s)} cm`, kg: (100 / s) * (largo / 100) * a * KG_M };
+    return { zona: z.id, texto: armado(piezas.length, z.d_estribo ?? '3/8"', s), kg: (100 / s) * (largo / 100) * a * KG_M };
   });
   const suma = (v: { kg: number }[]) => v.reduce((s, q) => s + q.kg, 0);
   return { longitudinal, horizontal, transversal, kgL: suma(longitudinal), kgH: suma(horizontal), kgT: suma(transversal) };
@@ -108,220 +111,235 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
   const pisosGrupo = grupoDe[id] ? Object.keys(grupoDe).filter((x) => grupoDe[x] === grupoDe[id]).map((x) => x.split("|")[0]) : [nivel];
   const sec = r.seccion, sup = r.superficie.resumen, op = r.opciones ?? {};
   const fc = Number(r.materiales.concreto.fc ?? 210), fy = Number(r.materiales.acero.fy ?? 4200), Es = Number(r.materiales.acero.Es ?? 2e6);
-  const hm = Number(op.hm ?? 0), du = op.delta_u ?? null, R = Number(op.R ?? 6), ampMin = Number(op.amplificacion_min ?? 1.5);
+  const hm = Number(op.hm ?? 0), R = Number(op.R ?? 6), ampMin = Number(op.amplificacion_min ?? 1.5);
   const phiV = Number(op.phi_corte ?? 0.85), k = Number(r.bordes.factor ?? op.factor_desplazamiento ?? 1);
   const aci = String(op.norma_diagrama ?? "E.060").startsWith("ACI");
   const phiC = aci ? 0.65 : 0.7;
-  const xs = sec.poligonos.flat().map((q) => q[0]), ys = sec.poligonos.flat().map((q) => q[1]);
-  const Lx = (Math.max(...xs) - Math.min(...xs)) / 100, Ly = (Math.max(...ys) - Math.min(...ys)) / 100;
   const filas = r.flexocompresion.filas;
   const gob = filas.reduce((m, f, i) => (f.dc > filas[m].dc ? i : m), 0);
   const fg = filas[gob];
   const planos = [...r.bordes.planos].sort((a, b) => [180, 0, 90, 270].indexOf(a.theta) - [180, 0, 90, 270].indexOf(b.theta));
-  const eta = r.bordes.delta_hm;
+  // δu y R de cada dirección del sismo (los da el motor en los planos de bordes)
+  const porDir = (["X", "Y"] as const).map((d) => planos.find((pl) => pl.direccion === d)).filter((pl): pl is NonNullable<typeof pl> => !!pl);
+  const factorDesp = op.irregular ? 0.85 : 0.75;
+  // Sin δu de ETABS ni escrito, rige el mínimo δu/hm = 0.005 de 21.9.7.4(a)
+  const textoDelta = (pl: (typeof planos)[number]): ReactNode => pl.fuente_delta === "ETABS" ? `Desplazamiento inelástico del tope (${factorDesp}R)`
+    : pl.fuente_delta === "manual" ? "Desplazamiento inelástico del tope" : <>Desplazamiento mínimo del tope, <TexT f={"0.005\\,h_m"} /></>;
   const tb = r.transversal_bordes;
   const acero = computoAcero(r);
+  const ejesCorte = Object.keys(r.corte);
   let fig = 0, tab = 0;
   const T = (t: string) => `Tabla ${++tab}. ${t}`;
   const cumpleBordes = r.resumen.cumple_bordes ?? true;
+  // Caja de la figura de la sección, a su proporción: márgenes de SeccionEjes (graficosMuro.tsx), 40 px a cada lado y 62 px
+  // entre arriba y la cota de abajo; a lo más 2.5 px/cm para que una placa corta no salga enorme junto a las demás figuras
+  const limSec = limitesSeccion(sec);
+  const wSeccion = Math.round(Math.min(560, 80 + 2.5 * (limSec.xmax - limSec.xmin)));
+  const hSeccion = altoSeccion(sec, wSeccion - 80, 62, 130, 380);
+  const seccion = seccionPlaca(sec, sup.Ag);
   return (
     <>
-      <h1 className="text-center text-[22px]">Memoria de cálculo - Muro {label}</h1>
-      <p className="text-center text-[15px]">Nivel {nivel} · {sec.paneles.length} paño(s) · NTE E.060</p>
-      <p className="mt-2 text-center text-[12px] italic">Norma de diseño: NTE E.060 Concreto Armado (Perú), capítulo 21 (muros estructurales), con criterios del ACI 318-19.</p>
+      <Encabezado elemento="Placas de concreto armado"
+                  detalle={[`Placa ${label}`, pisosGrupo.length > 1 ? pisosGrupo.join(", ") : nivel, seccion].filter(Boolean).join(" · ")} />
 
       {/* 1 ------------------------------------------------------------------------------------------------ */}
-      <H2>1. Datos generales y sección resistente</H2>
-      <P>Se comprueba la resistencia a flexocompresión biaxial y a cortante por capacidad del muro en su sección crítica, se identifican las zonas que requieren elementos de borde y se verifica su detallado transversal y las cuantías mínimas del alma.</P>
-      <TablaMem titulo={T("Datos del muro")} cab={["Parámetro", "Valor"]} der={[1]} filas={[
-        ["Pier / nivel (sección crítica)", `${label} / ${nivel}`],
-        ...(pisosGrupo.length > 1 ? [["Pisos con el mismo armado (fuerzas de todos)", pisosGrupo.join(", ")]] : []),
-        ["Altura del muro sobre la sección crítica hm", `${n2(hm)} m`],
-        ["Dimensiones totales en los ejes 2 / 3", `${n2(Lx)} m / ${n2(Ly)} m`],
-        ["Área bruta Ag", `${(sup.Ag / 1e4).toFixed(3)} m²`],
-        ["Refuerzo longitudinal As", `${n2(sup.As)} cm² · ${sec.barras.length} barras · ρ = ${(sup.rho * 100).toFixed(2)} %`],
-        ["Concreto f'c", `${fc} kgf/cm²`],
-        ["Acero longitudinal y transversal fy / Es", `${fy} kgf/cm² / ${Es.toExponential(1)} kgf/cm²`],
-        ["Desplazamiento inelástico del tope δu", du ? `${n2(du * 100)} cm` : "no dado: δu/hm = 0.005"],
-        ["Factor de reducción sísmica R", n1(R)],
-        ["Diagrama de interacción", aci ? "ACI 318-19 (ϕ según εt)" : "E.060 9.3.2.2"],
-        ["Fuerzas", fuente === "etabs" ? "ETABS (pier, ejes locales)" : fuente === "manual" ? "editadas por el usuario" : "de ejemplo (sin ETABS)"],
+      <H2>1. Datos de la placa</H2>
+      <TablaParametros titulo={T("Materiales y geometría")} filas={[
+        ["f'_c", `${fc} kgf/cm²`, "Resistencia del concreto"],
+        ["f_y", `${fy} kgf/cm²`, "Fluencia del acero"],
+        ["E_s", `${(Es / 1e6).toFixed(1)}×10⁶ kgf/cm²`, "Módulo de elasticidad del acero"],
+        ["h_m", `${n2(hm)} m`, "Altura sobre la sección crítica"],
+        ["A_g", `${(sup.Ag / 1e4).toFixed(3)} m²`, "Área bruta de la sección"],
+        ["A_s", `${n2(sup.As)} cm²`, `Acero longitudinal (ρ = ${(sup.rho * 100).toFixed(2)} %)`],
+        ...porDir.map((pl): [string, string, ReactNode] => [`\\delta_{u,${pl.direccion}}`, `${n2((pl.delta_u ?? 0.005 * hm) * 100)} cm`, textoDelta(pl)]),
+        ...(porDir.length ? porDir.map((pl): [string, string, string] => [`R_{${pl.direccion}}`, n1(pl.R ?? R), `Coeficiente de reducción sísmica en ${pl.direccion}`])
+                          : [["R", n1(R), "Coeficiente de reducción sísmica"] as [string, string, string]]),
       ]} />
-      <figure className="my-3">
-        <Fig w={560} h={360}><SeccionEjes sec={sec} w={560} h={360} p={PM} piezas /></Fig>
-        <Pie n={++fig}>Geometría y refuerzo de la sección; ejes locales 2 y 3 del pier en el centroide (la sección se dibuja con el eje 2 a la derecha y el eje 3 hacia arriba).</Pie>
+      {/* El ϕ del diagrama (E.060 o ACI) ya lo dice su fórmula en 2 */}
+      <P>Fuerzas {fuente === "etabs" || fuente === "modelo" ? "de ETABS" : fuente === "manual" ? "editadas" : "de ejemplo"} en los ejes locales de la placa.</P>
+      <figure className="my-3" style={TINTA_HOJA}>
+        <Fig w={wSeccion} h={hSeccion}><SeccionEjes sec={sec} w={wSeccion} h={hSeccion} p={PM} piezas /></Fig>
+        <Pie n={++fig}>Sección y ejes locales.</Pie>
       </figure>
 
       {/* 2 ------------------------------------------------------------------------------------------------ */}
-      <H2>2. Fundamentos y criterios normativos</H2>
-      <P>Las cargas axiales se toman con compresión positiva (tonf) y los momentos M3 y M2 (tonf·m) en los ejes locales del pier. La superficie de interacción se obtiene por equilibrio y compatibilidad de deformaciones (εcu = 0.003, bloque de Whitney, acero elastoplástico, descontando el concreto desplazado) en 72 orientaciones del eje neutro.</P>
-      <H3>2.1. Flexocompresión y reducción de resistencia</H3>
-      <Ec f={"P_o = 0.85\\,f'_c\\,(A_g - A_{st}) + f_y\\,A_{st}"} ref_="E.060 10.3.6: resistencia nominal a compresión axial" />
-      <Ec f={`P_{n,\\text{máx}} = 0.80\\,P_o \\qquad \\phi P_{n,\\text{máx}} = ${phiC.toFixed(2)}\\,(0.80\\,P_o)`} ref_="E.060 10.3.6.2 y 9.3.2.2" />
+      <H2>2. Flexocompresión</H2>
+      <P>Superficie de interacción por compatibilidad de deformaciones (<TexT f={"\\varepsilon_{cu} = 0.003"} />, bloque de Whitney, acero elastoplástico, descontando el concreto desplazado) en 72 orientaciones del eje neutro. <TexT f="P > 0" /> en compresión; M3 y M2 en los ejes locales.</P>
+      {/* Las fórmulas que no caben en el ancho de la hoja van en dos renglones (gathered / aligned), nunca fuera del papel */}
+      <Ec f={`\\begin{gathered} P_o = 0.85\\,f'_c\\,(A_g - A_{st}) + f_y\\,A_{st} = ${n2(sup.Po)}\\ \\text{tonf} \\\\ \\phi P_{n,\\text{máx}} = ${phiC.toFixed(2)}\\,(0.80\\,P_o) = ${n2(sup.phiPn_max)}\\ \\text{tonf} \\end{gathered}`} ref_="E.060 10.3.6 y 9.3.2.2" />
       {aci
-        ? <Ec f={"\\phi = 0.65 + 0.25\\,\\frac{\\varepsilon_t - \\varepsilon_y}{0.003},\\qquad 0.65 \\le \\phi \\le 0.90"} ref_="ACI 318-19 21.2.2: transición según la deformación del acero extremo" />
-        : <Ec f={"\\phi = 0.90 - 0.20\\,\\frac{P_n}{L_\\phi},\\qquad 0.70 \\le \\phi \\le 0.90,\\qquad L_\\phi = \\min\\!\\left(\\frac{0.1\\,f'_c A_g}{0.70},\\ P_b\\right)"} ref_="E.060 9.3.2.2: transición en flexocompresión" />}
-      <Ec f={"P_d = \\phi P_n \\qquad M_d = \\phi M_n"} ref_="E.060 9.3.1: resistencia de diseño" />
-      <Ec f={"M_R = \\sqrt{M_{u3}^2 + M_{u2}^2} \\qquad \\psi = \\operatorname{atan2}(M_{u2},\\ M_{u3})"} ref_="Momento resultante y su plano" />
-      <Ec f={"\\left(\\frac{D}{C}\\right)_P = \\frac{M_R}{M_{d,R}(P_u)} \\qquad (P_C,\\ M_C) = t\\,(P_u,\\ M_R),\\quad \\left(\\frac{D}{C}\\right)_e = \\frac{1}{t}"} ref_="Carga axial constante (informativo) y excentricidad constante (criterio de aceptación)" />
-      <P>Se interpola el contorno de la superficie reducida en el plano del momento resultante; no se reemplaza por la curva de la orientación del eje neutro más cercana. La aceptación se decide con la excentricidad constante, que es el criterio radial de ETABS.</P>
-
-      <H3>2.2. Elementos de borde y criterio de desplazamiento</H3>
-      <Ec f={"\\eta_u = \\max\\!\\left(\\frac{\\delta_u}{h_m},\\ 0.005\\right)"} ref_="E.060 21.9.7.4(a)" />
-      <Ec f={k !== 1 ? `c \\ge c_{\\text{lím}} = \\frac{l_m}{600\\,(${k})\\,\\eta_u} \\;\\Rightarrow\\; \\text{confinar}` : "c \\ge c_{\\text{lím}} = \\frac{l_m}{600\\,\\eta_u} \\;\\Rightarrow\\; \\text{confinar}"}
-          ref_={k !== 1 ? `Factor ${k} sobre δu/hm del ACI 318-19 18.10.6.2(a) (propuesta de actualización de la E.060); el mínimo 0.005 se aplica antes del factor` : "E.060 21.9.7.4(a), ecuación 21-6"} />
-      <P>La profundidad c del eje neutro corresponde a εc = 0.003 en la fibra extrema comprimida bajo la Pu de cada combinación sísmica (curva momento-curvatura), en los cuatro sentidos de compresión de los ejes 2 y 3.</P>
-      <Ec f={"l_c = \\max\\!\\left(c - 0.1\\,l_m,\\ \\frac{c}{2}\\right) \\qquad h_{conf} = \\max\\!\\left(l_m,\\ \\frac{|M_u|}{4\\,|V_u|}\\right)"} ref_="E.060 21.9.7.6(a) y 21.9.7.4(b)" />
-      <Ec f={"\\sigma = \\frac{P_u}{A_g} + \\frac{M_u\\,y}{I} \\ge 0.2\\,f'_c"} ref_="E.060 21.9.7.5: criterio por esfuerzos (informativo)" />
-      <P>Refuerzo transversal del borde (E.060 21.9.7.6 y ACI 318-19 18.10.6.4):</P>
-      <Ec f={"A_{sh} \\ge \\max\\!\\left(0.3\\left(\\frac{A_g}{A_{ch}} - 1\\right),\\ 0.09\\right)\\frac{s\\,b_c\\,f'_c}{f_{yt}}"} ref_="Por cada dirección de la zona de borde" />
-      <Ec f={`s \\le \\min\\!\\left(\\frac{b}{3},\\ ${Number(op.factor_db ?? 8)}\\,d_b,\\ s_o\\right),\\quad s_o = 10 + \\frac{35 - h_x}{3}\\ (10 \\le s_o \\le 15\\ \\text{cm}),\\quad h_x \\le \\min\\!\\left(35,\\ \\frac{2b}{3}\\right)`} ref_="Separación de estribos y apoyo lateral de las barras" />
-
-      <H3>2.3. Cortante por capacidad y resistencia</H3>
-      <Ec f={`\\chi = \\frac{M_n(P_u)}{|M_{ua}|},\\qquad V_u = \\min\\!\\left(\\max(\\chi,\\ ${ampMin}),\\ R\\right) V_{ua}`} ref_="E.060 21.9.5.3, ecuación 21-5: Mn a la Pu concurrente y del lado del signo de Mua" />
-      <Ec f={"d = 0.8\\,l_w \\qquad A_{cv} = t\\,d"} ref_="E.060 11.10.4" />
-      <Ec f={"V_c = \\alpha_c\\sqrt{f'_c}\\,A_{cv},\\quad \\alpha_c = \\begin{cases} 0.80 & h_m/l_w \\le 1.5\\\\ 0.53 & h_m/l_w \\ge 2.0\\\\ \\text{lineal} & \\text{entre ambos} \\end{cases}"} ref_="E.060 11.10.5 (unidades kgf y cm)" />
-      <Ec f={"V_s = \\rho_h\\,f_y\\,A_{cv} \\qquad V_n = \\min\\!\\left(V_c + V_s,\\ 2.6\\sqrt{f'_c}\\,A_{cv}\\right)"} ref_="E.060 11.10.10 y 11.10.4" />
-      <Ec f={`\\phi_v = ${phiV.toFixed(2)},\\qquad \\frac{D}{C} = \\frac{V_u}{\\phi_v V_n}`} ref_="E.060 9.3.2.3 y 11.1.1" />
-      <P>Se informa además el momento probable Mpr, calculado con la curva de la sección con 1.25 fy y ϕ = 1 a la misma Pu (no se obtiene escalando Mn).</P>
-
-      <H3>2.4. Cuantías mínimas del alma</H3>
-      <Ec f={"\\rho_h \\ge 0.0025 \\qquad \\rho_v \\ge 0.0025 + 0.5\\left(2.5 - \\frac{h_m}{l_m}\\right)(\\rho_h - 0.0025) \\ge 0.0025 \\qquad s \\le \\min(3t,\\ 40\\ \\text{cm})"} ref_="E.060 11.10.7 y 11.10.10" />
-
-      {/* 3 ------------------------------------------------------------------------------------------------ */}
-      <H2>3. Comprobación a flexocompresión</H2>
-      <Ec f={`P_o = ${n2(sup.Po)}\\ \\text{tonf} \\qquad P_{n,\\text{máx}} = ${n2(sup.Pn_max)}\\ \\text{tonf} \\qquad \\phi P_{n,\\text{máx}} = ${n2(sup.phiPn_max)}\\ \\text{tonf} \\qquad P_t = ${n2(sup.Pt)}\\ \\text{tonf}`} />
+        ? <Ec f={"\\phi = 0.65 + 0.25\\,\\frac{\\varepsilon_t - \\varepsilon_y}{0.003},\\qquad 0.65 \\le \\phi \\le 0.90"} ref_="ACI 318-19 21.2.2" />
+        : <Ec f={"\\phi = 0.90 - 0.20\\,\\frac{\\phi P_n}{P_0},\\qquad 0.70 \\le \\phi \\le 0.90,\\qquad P_0 = \\min\\!\\left(0.1\\,f'_c A_g,\\ 0.70\\,P_b\\right)"} ref_="E.060 9.3.2.2" />}
       <figure className="my-3">
         <div className="grid grid-cols-2 gap-2">
           <Fig w={330} h={300}><GraficoPMEje r={r} eje="M3" w={330} h={300} p={PM} /></Fig>
           <Fig w={330} h={300}><GraficoPMEje r={r} eje="M2" w={330} h={300} p={PM} /></Fig>
         </div>
-        <Pie n={++fig}>Diagramas en los planos principales, nominal (trazos) y reducido (continuo), con las componentes de cada demanda. La aceptación se decide biaxialmente.</Pie>
+        <Pie n={++fig}>Diagramas de interacción en los ejes principales y demandas.</Pie>
       </figure>
-      <TablaMem titulo={T("Demandas y relaciones demanda/capacidad (fuerzas en tonf, momentos en tonf·m)")}
-                cab={["Combinación", "Extremo", "Pu", "Mu3", "Mu2", "MR", "ψ (°)", "D/C P", "D/C e", "Estado"]} der={[2, 3, 4, 5, 6, 7, 8]}
-                filas={filas.map((f, i) => [i === gob ? <b>{f.combo}</b> : f.combo, extremo(f.ubicacion), n2(f.P), n2(f.M3), n2(f.M2), n2(f.MR ?? Math.hypot(f.M2, f.M3)),
-                  n1(f.psi ?? 0), n3(f.dc_p), i === gob ? <b>{n3(f.dc)}</b> : n3(f.dc), <Estado ok={f.dc <= 1} />])} />
-      <P>D/C máximo con excentricidad constante = <b>{n3(r.flexocompresion.dc)}</b> ({fg?.combo}, extremo {extremo(fg?.ubicacion ?? "")}): la sección <b>{r.flexocompresion.cumple ? "cumple" : "no cumple"}</b> a flexocompresión.</P>
+      <TablaMem titulo={T("Demanda y capacidad (tonf, tonf·m)")} cab={["Combinación", "Extremo", <Sub b="P" s="u" />, <Sub b="M" s="u3" />, <Sub b="M" s="u2" />, "D/C", "Estado"]}
+                filas={filas.map((f, i) => [i === gob ? <b>{f.combo}</b> : f.combo, extremo(f.ubicacion), n2(f.P), n2(f.M3), n2(f.M2),
+                  i === gob ? <b>{n3(f.dc)}</b> : n3(f.dc), <Estado ok={f.dc <= 1} />])} />
 
       {fg && (() => {
         const { MR, Ce } = puntosPlano(fg);
         return (
           <>
-            <H3>3.1. Desarrollo del estado crítico</H3>
-            <P>Combinación {fg.combo}, extremo {extremo(fg.ubicacion)}:</P>
-            <Ec f={`M_R = \\sqrt{${n2(fg.M3)}^2 + ${n2(fg.M2)}^2} = ${n2(MR)}\\ \\text{tonf·m} \\qquad \\psi = \\operatorname{atan2}(${n2(fg.M2)},\\ ${n2(fg.M3)}) = ${n2(fg.psi ?? 0)}^\\circ`} />
-            <Ec f={`M_{d,R}(P_u = ${n2(fg.P)}) = ${n2(fg.phiMn_P)}\\ \\text{tonf·m} \\qquad \\left(\\frac{D}{C}\\right)_P = \\frac{${n2(MR)}}{${n2(fg.phiMn_P)}} = ${n3(fg.dc_p)}`} />
-            {Ce && <Ec f={`(P_C,\\ M_C) = (${n2(Ce.P)},\\ ${n2(Ce.M)}) \\qquad t = ${n3(1 / fg.dc)} \\qquad \\left(\\frac{D}{C}\\right)_e = \\frac{1}{t} = ${n3(fg.dc)}`} />}
+            <H3>2.1. Estado crítico: {fg.combo}, extremo {extremo(fg.ubicacion)}</H3>
+            <Ec f={`M_R = \\sqrt{M_{u3}^2 + M_{u2}^2} = ${n2(MR)}\\ \\text{tonf·m} \\qquad \\psi = \\operatorname{atan2}(M_{u2},\\ M_{u3}) = ${n2(fg.psi ?? 0)}^\\circ`} />
+            {Ce && <Ec f={`(P_C,\\ M_C) = (${n2(Ce.P)},\\ ${n2(Ce.M)}) \\qquad t = ${n3(1 / fg.dc)} \\qquad \\frac{D}{C} = \\frac{1}{t} = ${n3(fg.dc)}`} />}
+            <Ec f={`\\left(\\frac{D}{C}\\right)_P = \\frac{M_R}{\\phi M_n(P_u)} = ${n3(fg.dc_p)} \\qquad \\phi M_n(P_u) = ${n2(fg.phiMn_P)}\\ \\text{tonf·m}`} />
             <figure className="my-3">
-              <Fig w={600} h={380}><GraficoPlanoPM f={fg} w={600} h={380} p={PM} /></Fig>
-              <Pie n={++fig}>Plano interpolado ψ = {n2(fg.psi ?? 0)}°: intersecciones a carga axial constante (Cp, cuadrado) y a excentricidad constante (Ce, rombo).</Pie>
+              <Fig w={600} h={380}><GraficoPlanoPM f={fg} w={600} h={380} p={PM} simple /></Fig>
+              <Pie n={++fig}>Plano del momento resultante del estado crítico.</Pie>
             </figure>
           </>
         );
       })()}
 
-      {/* 4 ------------------------------------------------------------------------------------------------ */}
-      <H2>4. Elementos de borde</H2>
-      <Ec f={`\\eta_u = \\max\\!\\left(${du ? `\\frac{${n2(du * 100)}}{${n2(hm * 100)}}` : "\\text{—}"},\\ 0.005\\right) = ${eta.toFixed(4)}`} />
-      {!planos.length && <P>No hay combinaciones sísmicas con momento en los ejes del muro: no se evalúan elementos de borde.</P>}
+      {/* 3 ------------------------------------------------------------------------------------------------ */}
+      <H2>3. Elementos de borde</H2>
+      {/* El mínimo 0.005 y el factor del ACI ya se leen en la fórmula: la nota solo cita las cláusulas */}
+      <Ec f={`\\begin{gathered} \\eta_u = \\max\\!\\left(\\frac{\\delta_u}{h_m},\\ 0.005\\right) \\qquad ${porDir.map((pl) => `\\eta_{u,${pl.direccion}} = ${(pl.delta_hm ?? r.bordes.delta_hm).toFixed(4)}`).join("\\qquad ")} \\\\ c \\ge c_{\\text{lím}} = \\frac{l_m}{600\\,${k !== 1 ? `(${k})\\,` : ""}\\eta_u} \\;\\Rightarrow\\; \\text{confinar} \\end{gathered}`}
+          ref_={k !== 1 ? `E.060 21.9.7.4(a); factor ${k} del ACI 318-19 18.10.6.2(a)` : "E.060 21.9.7.4(a)"} />
+      <Ec f={"l_c = \\max\\!\\left(c - 0.1\\,l_m,\\ \\frac{c}{2},\\ t_{ala} + 30\\right) \\quad\\ h_{conf} = \\max\\!\\left(l_m,\\ \\frac{|M_u|}{4\\,|V_u|}\\right) \\quad\\ \\sigma = \\frac{P_u}{A_g} + \\frac{M_u\\,y}{I}"}
+          ref_="E.060 21.9.7.6, 21.9.7.4(b) y 21.9.7.5" />
+      {/* c y εs se definen una vez aquí; cada caso solo dice qué combinación gobierna */}
+      <P><TexT f="c" />: profundidad del eje neutro con <TexT f={"\\varepsilon_c = 0.003"} /> en la fibra extrema comprimida, del diagrama momento-curvatura (concreto de Mander, acero con endurecimiento) a la carga axial de cada combinación sísmica, en los cuatro sentidos de compresión; <TexT f={"\\varepsilon_s"} />: deformación de la barra más traccionada.</P>
+      {!planos.length && <P>No hay combinaciones sísmicas con momento en los ejes de la placa: no se evalúan elementos de borde.</P>}
       {planos.length > 0 && (
-        <TablaMem titulo={T("Casos de compresión: combinación crítica y extensión del confinamiento (c, Lc en cm)")}
-                  cab={["Caso", "Combinación", "Pu", "Mu", "c", "c lím", "¿Borde?", "Lc", "Zona modelada", "h conf (m)"]} der={[2, 3, 4, 5, 7, 8, 9]}
-                  filas={planos.map((pl) => [<span className="whitespace-nowrap">{pl.lado} · {pl.theta}°</span>, pl.critico.combo, n2(pl.critico.P), n2(pl.critico.M), n2(pl.critico.c), n2(pl.c_lim),
-                    pl.requiere ? <b>Sí</b> : "No", pl.requiere ? n1(pl.l_conf) : "—", pl.requiere ? `${n1(pl.lb_actual)} ${pl.lb_cumple === false ? "(insuficiente)" : ""}` : "—",
-                    pl.h_conf ? n2(pl.h_conf / 100) : "—"])} />
+        <TablaMem titulo={T("Casos de compresión (cm)")} cab={["Caso", "Combinación", "c", <Sub b="c" s="lím" />, <Sub b="L" s="c" />, "Borde", "Estado"]}
+                  filas={planos.map((pl, i) => [<span className="whitespace-nowrap">{i + 1} · {pl.lado}</span>, pl.critico.combo, n2(pl.critico.c), n2(pl.c_lim),
+                    pl.requiere ? n1(pl.l_conf) : "—", pl.requiere ? n1(pl.lb_actual) : "—",
+                    pl.requiere ? <Estado ok={pl.lb_cumple !== false} /> : <span className="whitespace-nowrap">No requiere</span>])} />
       )}
-      {planos.map((pl, i) => <CasoMemoria key={pl.theta} pl={pl} i={i} r={r} k={k} eta={eta} fc={fc} n={++fig} />)}
-      {planos.length > 0 && (
-        <figure className="my-3">
-          <div className="grid grid-cols-2 gap-1">
-            {planos.map((pl) => <Fig key={pl.theta} w={330} h={250}><CasoBorde r={r} pl={pl} w={330} h={250} p={PM} deformaciones={false} /></Fig>)}
-          </div>
-          <Pie n={++fig}>Zonas comprimidas c (gris claro) y longitud de confinamiento Lc (gris oscuro) de los cuatro casos.</Pie>
-        </figure>
-      )}
+      {planos.map((pl, i) => <CasoMemoria key={pl.theta} pl={pl} i={i} r={r} k={k} eta={pl.delta_hm ?? r.bordes.delta_hm} fc={fc} n={++fig} />)}
 
-      <H3>4.{planos.length + 1}. Detallado transversal de los bordes</H3>
+      <H3>3.{planos.length + 1}. Refuerzo transversal de los bordes</H3>
       {tb.length ? (
         <>
-          <TablaMem titulo={T("Refuerzo transversal colocado en las zonas de borde")} cab={["Zona", "b × L (cm)", "Colocado", "s máx", "hx / máx", "Ash ⊥L req. / col.", "Ash ⊥b req. / col.", "Estado"]} der={[3]}
-                    filas={tb.map((z) => {
-                      const c = (n: string) => z.checks.find((q) => q.nombre.startsWith(n));
-                      const a = (n: string) => { const q = c(n); return q ? `${n2(q.limite)} / ${n2(q.valor)}` : "—"; };
-                      return [z.zona, `${n1(z.b)} × ${n1(z.L)}`, `${z.n_estribos_cerrados} estr.${z.grapas ? ` + ${z.grapas} grapa(s)` : ""} Ø${z.estribo} @ ${n1(z.s_prov)}`,
-                        n1(z.s_max), `${n1(z.hx)} / ${n1(z.hx_max)}`, a("Ash ⊥ L"), a("Ash ⊥ b"), <Estado ok={z.cumple} />];
-                    })} />
-          <TablaMem titulo={T("Comprobaciones del detallado por zona")} cab={["Zona", "Comprobación", "Valor", "", "Límite", "Estado"]} der={[2, 4]}
-                    filas={tb.flatMap((z) => z.checks.map((q, j) => [j === 0 ? z.zona : "", q.nombre, n2(q.valor), q.cond, n2(q.limite), <Estado ok={q.cumple} />]))} />
+          {tb[0].requerido === false
+            ? <Ec f={"s \\le \\min\\!\\left(16\\,d_b,\\ 48\\,d_e,\\ b,\\ 25\\ \\text{cm}\\right),\\quad h_x \\le 35\\ \\text{cm}"} ref_="E.060 21.9.7.7(a), sin bordes requeridos" />
+            : <>
+              <Ec f={"A_{sh} \\ge \\max\\!\\left(0.3\\left(\\frac{A_g}{A_{ch}} - 1\\right),\\ 0.09\\right)\\frac{s\\,b_c\\,f'_c}{f_{yt}}"} ref_="E.060 21.9.7.6 y ACI 318-19 18.10.6.4" />
+              <Ec f={`s \\le \\min\\!\\left(${Number(op.factor_db ?? 8)}\\,d_b,\\ b,\\ 25\\ \\text{cm}\\right),\\quad b \\ge 15\\ \\text{cm},\\quad h_x \\le \\min\\!\\left(35,\\ \\frac{2b}{3}\\right)`} />
+            </>}
+          {/* Colocado: el rótulo del plano, con la misma cuenta de estribos y grapas que el dibujo y la app */}
+          <TablaMem titulo={T("Refuerzo transversal colocado")} cab={["Zona", "b × L (cm)", "Colocado"]}
+                    filas={tb.map((z) => { const zona = sec.zonas.find((q) => q.id === z.zona);
+                      return [z.zona, `${n1(z.b)} × ${n1(z.L)}`, zona ? rotuloBordeTexto([zona], sec)[1] : "—"]; })} />
+          <TablaMem titulo={T("Comprobaciones por zona")} cab={["Zona", "Comprobación", "Valor", "", "Límite", "Estado"]} izq={[1]}
+                    filas={tb.flatMap((z) => z.checks.map((q, j) => [j === 0 ? z.zona : "", comprobacion(q.nombre), n2(q.valor), q.cond, n2(q.limite), <Estado ok={q.cumple} />]))} />
+          {r.resumen.requiere_bordes && (r.anclaje_horizontal ?? []).length > 0 && (
+            <TablaMem titulo={T("Gancho de la malla horizontal en el núcleo (cm)")} cab={["Zona", "Malla", <Sub b="l" s="dh" />, "Disponible", "Estado"]}
+                      filas={(r.anclaje_horizontal ?? []).map((a) => [a.zona, `Ø${a.d}`, n1(a.ldh), n1(a.disponible), <Estado ok={a.cumple} />])} />
+          )}
         </>
-      ) : <P>El muro no tiene zonas de borde modeladas.</P>}
+      ) : <P>La placa no tiene zonas de borde modeladas.</P>}
 
-      {/* 5 ------------------------------------------------------------------------------------------------ */}
-      <H2>5. Cortante por capacidad</H2>
+      {/* 4 ------------------------------------------------------------------------------------------------ */}
+      <H2>4. Cortante por capacidad</H2>
+      {/* Lo que la nota decía en palabras («por encima de h, Vu = Vua») va en la fórmula */}
+      <Ec f={`\\chi = \\frac{M_n(P_u)}{|M_{ua}|}\\ \\text{(base)} \\qquad V_u = \\min\\!\\left(\\max(\\chi,\\ ${ampMin}),\\ \\frac{R}{2}\\right) V_{ua}`} />
+      <Ec f={"\\text{hasta}\\ \\ h = \\max\\!\\left(l_m,\\ \\frac{M_u}{4V_u},\\ 2\\ \\text{pisos}\\right);\\quad \\text{por encima},\\ \\ V_u = V_{ua}"} ref_="E.060 21.9.5.3" />
+      <Ec f={"d = 0.8\\,l_w \\qquad A_{cv} = t\\,d"} />
+      <Ec f={"V_c = \\alpha_c\\sqrt{f'_c}\\,A_{cv},\\quad \\alpha_c = \\begin{cases} 0.80 & h_m/l_m \\le 1.5\\\\ 0.53 & h_m/l_m \\ge 2.0\\\\ \\text{lineal} & \\text{entre ambos} \\end{cases}"} ref_="E.060 11.10.5 (kgf, cm)" />
+      <Ec f={"V_s = \\rho_h\\,f_y\\,A_{cv} \\qquad V_n = \\min\\!\\left(V_c + V_s,\\ 2.6\\sqrt{f'_c}\\,A_{cv}\\right)"} ref_="E.060 11.10.10 y 11.10.4" />
       {Object.entries(r.corte).map(([eje, c], i) => {
         const g = c.gobernante !== null && c.gobernante !== undefined ? c.filas[c.gobernante] : undefined;
         return (
           <div key={eje}>
-            <H3>5.{i + 1}. Corte en la {nombreDir(eje)}</H3>
-            <TablaMem titulo={T(`Paños que resisten V${eje} (hm = ${n2(hm)} m)`)} cab={["Paño", "lw (cm)", "t (cm)", "d (cm)", "hm/lw", "αc", "ρh", "Vc (tonf)", "Vs (tonf)", "ϕVn (tonf)"]} der={[1, 2, 3, 4, 5, 6, 7, 8, 9]}
-                      filas={c.paneles.map((q) => [q.panel, n1(q.lw), n1(q.t), n1(q.d), n2((hm * 100) / q.lw), n3(q.alfa_c), pct(q.rho_h), n2(q.Vc), n2(q.Vs), n2(q.phiVn)])} />
-            <Ec f={`V_c = \\textstyle\\sum V_{c,i} = ${n2(c.Vc)} \\qquad V_s = \\textstyle\\sum V_{s,i} = ${n2(c.Vs)} \\qquad 2.6\\sqrt{f'_c}\\,A_{cv} = ${n2(c.Vn_max)}\\ \\text{tonf}`} />
-            <Ec f={`\\phi V_n = ${phiV.toFixed(2)}\\,\\min(${n2(c.Vc)} + ${n2(c.Vs)},\\ ${n2(c.Vn_max)}) = ${n2(c.phiVn)}\\ \\text{tonf}`} />
-            <TablaMem titulo={T(`Amplificación por capacidad en la ${nombreDir(eje)} (tonf, tonf·m)`)} cab={["Combinación", "Extremo", "Pu", "Vua", "Mua", "Mn", "Mn/Mua", "Factor", "Vu", "D/C"]} der={[2, 3, 4, 5, 6, 7, 8, 9]}
-                      filas={c.filas.map((f, j) => [j === c.gobernante ? <b>{f.combo}</b> : f.combo, extremo(f.ubicacion), n2(f.P), n2(f.Vua), n2(f.Mua), f.Mn !== null ? n2(f.Mn) : "—",
-                        f.chi ? n2(f.chi) : "—", n2(f.factor), n2(f.Vu), j === c.gobernante ? <b>{n3(f.dc)}</b> : n3(f.dc)])} />
-            {g && <DesarrolloCorte r={r} eje={eje} f={g} phiV={phiV} phiVn={c.phiVn} ampMin={ampMin} R={R} n={++fig} T={T} />}
+            <H3>4.{i + 1}. Dirección {eje} (V{eje}, con M{eje === "2" ? 3 : 2})</H3>
+            <TablaMem titulo={T(`Paños que resisten V${eje} (cm, tonf; ρ en %)`)}
+                      cab={["Paño", <Sub b="l" s="w" />, <Sub b="l" s="m" />, "t", <><Sub b="A" s="cv" /> (m²)</>, <><Sub b="h" s="m" />/<Sub b="l" s="m" /></>, <Sub b="α" s="c" />, <Sub b="ρ" s="h" />, "Vc", "Vs", "ϕVn"]}
+                      filas={c.paneles.map((q) => [numeroPano(sec, q.panel), n1(q.lw), n1(q.lm ?? q.lw), n1(q.t), n3((q.t * q.d) / 1e4), n2((hm * 100) / (q.lm ?? q.lw)), n3(q.alfa_c), pct(q.rho_h), n2(q.Vc), n2(q.Vs), n2(q.phiVn)])} />
+            <Ec f={`\\begin{aligned} \\phi V_n &= ${phiV.toFixed(2)}\\,\\min\\!\\left(\\textstyle\\sum V_c + \\sum V_s,\\ 2.6\\sqrt{f'_c}\\,A_{cv}\\right) \\\\ &= ${phiV.toFixed(2)}\\,\\min(${n2(c.Vc)} + ${n2(c.Vs)},\\ ${n2(c.Vn_max)}) = ${n2(c.phiVn)}\\ \\text{tonf} \\end{aligned}`} />
+            <TablaMem titulo={T(`Amplificación de V${eje} (tonf, tonf·m; h = ${n2(c.h_critica ?? 0)} m)`)} cab={["Combinación", "Extremo", <Sub b="V" s="ua" />, <Sub b="M" s="ua" />, "Mn", "Factor", "Vu", "D/C"]}
+                      filas={c.filas.map((f, j) => [j === c.gobernante ? <b>{f.combo}</b> : f.combo, extremo(f.ubicacion), n2(f.Vua), n2(f.Mua), f.Mn !== null ? n2(f.Mn) : "—",
+                        n2(f.factor), n2(f.Vu), j === c.gobernante ? <b>{n3(f.dc)}</b> : n3(f.dc)])} />
+            {g && <DesarrolloCorte r={r} eje={eje} f={g} phiV={phiV} phiVn={c.phiVn} ampMin={ampMin} R={Number(c.tope ?? R / 2)}
+                                   tabla={g.interseccion ? T("Puntos vecinos de la curva nominal") : ""} n={g.Mn !== null ? ++fig : 0} />}
           </div>
         );
       })}
-      {Object.keys(r.corte).length > 0 && (
-        <>
-          <figure className="my-3">
-            <div className="grid grid-cols-2 gap-2">
-              {Object.keys(r.corte).map((eje) => <Fig key={eje} w={330} h={280}><SeccionAreasCorte r={r} eje={eje} w={330} h={280} p={PM} /></Fig>)}
-            </div>
-            <Pie n={++fig}>Áreas efectivas de corte adoptadas en cada dirección: Acv = Σ t·d con d = 0.8 lw.</Pie>
-          </figure>
-        </>
+      {r.friccion && Object.keys(r.friccion).length > 0 && (<>
+        <H3>4.{ejesCorte.length + 1}. Corte por fricción en la junta</H3>
+        <Ec f={"\\phi V_n = 0.85\\,\\mu\\left(N_u + A_v f_y\\right),\\quad \\mu = 0.6,\\quad N_u = 0.9\\,P_{CM}"} ref_="E.060 21.9.8; Av: malla vertical del alma" />
+        <TablaMem titulo={T("Corte por fricción (tonf)")} cab={["Dirección", "Combinación", "Extremo", <Sub b="N" s="u" />, "Vu", "ϕVn", "D/C", "Estado"]}
+                  filas={Object.entries(r.friccion).map(([eje, q]) => { const f = q.filas.reduce((m, x) => (x.dc > m.dc ? x : m), q.filas[0]);
+                    return [`V${eje}`, f.combo, extremo(f.ubicacion), n2(f.Nu), n2(f.Vu), n2(f.phiVn), n3(f.dc), <Estado ok={f.dc <= 1} />]; })} />
+      </>)}
+      {Object.entries(r.corte_fuera_plano ?? {}).map(([eje, q]) => { const f = q.gobernante !== null ? q.filas[q.gobernante] : undefined;
+        return (<div key={`fp${eje}`}>
+          <H3>4.{ejesCorte.length + (r.friccion && Object.keys(r.friccion).length > 0 ? 2 : 1)}. Corte fuera del plano (V{eje})</H3>
+          {/* Barras dobles, como las demás: en un template literal «\t» de \textstyle sería un tabulador (M-01) */}
+          <Ec f={`\\phi V_c = ${phiV.toFixed(2)} \\cdot 0.53\\sqrt{f'_c}\\,\\textstyle\\sum b\\,d = ${n2(q.phiVc)}\\ \\text{tonf}`} ref_="E.060 11.12.1.1; b: largo del paño, d: hasta la malla vertical" />
+          <TablaMem titulo={T(`Corte fuera del plano V${eje} (cm, tonf)`)} cab={["Paño", "b", "d", "ϕVc", "Combinación", "Vu", "D/C", "Estado"]}
+                    filas={q.paneles.map((p, j) => [numeroPano(sec, p.panel), n1(p.b), n1(p.d), n2(p.phiVc), j === 0 && f ? f.combo : "", j === 0 && f ? n2(f.Vu) : "",
+                      j === 0 ? n3(q.dc) : "", j === 0 ? <Estado ok={q.cumple} /> : ""])} />
+        </div>); })}
+
+      {(r.zona_vigas ?? []).length > 0 && (<>
+        <H3>4.{ejesCorte.length + (r.friccion && Object.keys(r.friccion).length > 0 ? 1 : 0) + Object.keys(r.corte_fuera_plano ?? {}).length + 1}. Zona bajo vigas perpendiculares</H3>
+        <Ec f={"b_{ef} = b + 2t\\ \\text{a cada lado},\\qquad \\phi M_n = 0.9\\,A_s f_y\\left(d - \\frac{a}{2}\\right),\\quad a = \\frac{A_s f_y}{0.85 f'_c\\,b_{ef}}"} ref_="E.060 21.9.3.5; As: malla vertical de una cara en el ancho efectivo" />
+        <TablaMem titulo={T("Zona bajo vigas perpendiculares (cm, cm², tonf·m)")} cab={["Viga", "Paño", "b", <Sub b="b" s="ef" />, "As", "d", "Mu", "ϕMn", "D/C", "Estado"]}
+                  filas={(r.zona_vigas ?? []).map((z) => [z.viga, numeroPano(sec, z.panel), n1(z.b), n1(z.b_ef), n2(z.As), n1(z.d), n2(z.Mu), n2(z.phiMn), n3(z.dc), <Estado ok={z.cumple} />])} />
+      </>)}
+
+      {/* 5 ------------------------------------------------------------------------------------------------ */}
+      <H2>5. Cuantías del alma</H2>
+      <Ec f={"\\begin{gathered} \\rho_h \\ge 0.0025 \\qquad \\rho_v \\ge 0.0025 + 0.5\\left(2.5 - \\frac{h_m}{l_m}\\right)(\\rho_h - 0.0025) \\ge 0.0025 \\\\ s \\le \\min(3t,\\ 40\\ \\text{cm}) \\end{gathered}"} ref_="E.060 11.10.7 y 11.10.10" />
+      {/* Antes un párrafo con las reglas en palabras; ahora fórmulas, con la cláusula al pie (en 21.9.4.3, Acv = t·lm) */}
+      <Ec f={"\\rho_v \\ge \\rho_h\\ \\ \\text{si}\\ \\frac{h_m}{l_m} \\le 2 \\qquad t \\ge \\max\\!\\left(\\frac{h_u}{25},\\ 15\\ \\text{cm}\\right)"} ref_="E.060 21.9.5.2 y 21.9.3.2" />
+      <Ec f={"\\text{dos capas si}\\ \\ t \\ge 20\\ \\text{cm}\\ \\ \\text{o}\\ \\ V_u > 0.53\\sqrt{f'_c}\\,t\\,l_m"} ref_="E.060 21.9.4.3" />
+      <TablaMem titulo={T("Refuerzo distribuido por paño (ρ en %, s en cm)")} cab={["Paño", "Horizontal", <Sub b="ρ" s="h" />, "Vertical", <Sub b="ρ" s="v" />, <Sub b="ρ" s="v,mín" />, <Sub b="s" s="máx" />, "Estado"]}
+                filas={r.cuantias.filas.map((f) => f.es_borde
+                  ? [numeroPano(sec, f.panel), <i>elemento de borde</i>, "—", `ver 3.${planos.length + 1}`, "—", "—", "—", "No aplica"]
+                  : [numeroPano(sec, f.panel), armado(f.cortinas ?? 2, f.d_h ?? "—", f.s_h), pct(f.rho_h), <>{armado(f.cortinas ?? 2, f.d_v ?? "—", f.s_v)}{f.grapas && f.grapas !== "ninguna" ? ` + grapas Ø3/8"@${n1(f.s_grapas ?? 0)}${f.grapas === "alternadas" ? " alt." : ""}` : ""}</>,
+                    pct(f.rho_v), pct(f.rho_v_min), n1(f.s_max), <Estado ok={f.cumple} />])} />
+      {(r.empalmes ?? []).length > 0 && (
+        <TablaMem titulo={T("Empalme del refuerzo vertical (cm)")} cab={["Barra", <Sub b="L" s="s" />, <><Sub b="L" s="s" /> en h crítica</>]}
+                  filas={(r.empalmes ?? []).map((e) => [`Ø${e.d}`, e.Ls != null ? n1(e.Ls) : "mecánico", e.Ls_critica != null ? n1(e.Ls_critica) : "mecánico"])} />
       )}
+      {/* Solo las fallas, con su valor y cláusula: las reglas ya están en las fórmulas de arriba */}
+      {(() => {
+        const capas = r.cuantias.filas.filter((f) => f.cumple_capas === false), grapas = r.cuantias.filas.filter((f) => f.cumple_grapas === false);
+        const espesor = r.cuantias.filas.filter((f) => f.cumple_espesor === false);
+        return capas.length + grapas.length + espesor.length > 0 && (
+          <P>
+            {capas.length > 0 && <b>Paños con una sola capa que requieren dos (21.9.4.3): {capas.map((f) => numeroPano(sec, f.panel)).join(", ")}. </b>}
+            {grapas.length > 0 && <b>Paños con <TexT f={"\\rho_v > 1\\,\\%"} /> sin grapas en el alma (11.10.9): {grapas.map((f) => numeroPano(sec, f.panel)).join(", ")}. </b>}
+            {espesor.length > 0 && <b>Espesor del alma menor que el mínimo (21.9.3.2): {espesor.map((f, j) => (
+              <Fragment key={f.panel}>{j ? ", " : ""}{numeroPano(sec, f.panel)} <span className="whitespace-nowrap">(<TexT f={`t = ${n1(f.t)} < ${n1(f.t_min)}\\ \\text{cm}`} />)</span></Fragment>))}.</b>}
+          </P>
+        );
+      })()}
 
       {/* 6 ------------------------------------------------------------------------------------------------ */}
-      <H2>6. Cuantías y espaciamientos del alma</H2>
-      <TablaMem titulo={T("Refuerzo distribuido por paño (E.060 11.10)")} cab={["Paño", "t (cm)", "Horizontal", "ρh", "Vertical", "ρv", "ρv mín", "s máx (cm)", "Estado"]} der={[1, 3, 5, 6, 7]}
-                filas={r.cuantias.filas.map((f) => f.es_borde
-                  ? [f.panel, n1(f.t), <i>todo el paño es elemento de borde</i>, "—", "ver 4.5", "—", "—", "—", "No aplica"]
-                  : [f.panel, n1(f.t), `${f.cortinas ?? 2} × Ø${f.d_h ?? "—"} @ ${n1(f.s_h)}`, pct(f.rho_h), `${f.cortinas ?? 2} × Ø${f.d_v ?? "—"} @ ${n1(f.s_v)}`,
-                    pct(f.rho_v), pct(f.rho_v_min), n1(f.s_max), <Estado ok={f.cumple} />])} />
-
-      {/* 7 ------------------------------------------------------------------------------------------------ */}
-      <H2>7. Resumen de resultados</H2>
-      <TablaMem cab={["Verificación", "Ratio / valor", "Estado"]} der={[1]} filas={[
-        ["Flexocompresión biaxial (excentricidad constante)", n3(r.flexocompresion.dc), <Estado ok={r.flexocompresion.cumple} />],
+      <H2>6. Resumen</H2>
+      <TablaMem cab={["Verificación", "Valor", "Estado"]} filas={[
+        ["Flexocompresión biaxial", n3(r.flexocompresion.dc), <Estado ok={r.flexocompresion.cumple} />],
         ...Object.entries(r.corte).map(([eje, c]) => [`Cortante por capacidad V${eje}`, n3(c.dc), <Estado ok={c.cumple} />]),
+        ...Object.entries(r.friccion ?? {}).map(([eje, q]) => [`Corte por fricción V${eje}`, n3(q.dc), <Estado ok={q.cumple} />]),
+        ...Object.entries(r.corte_fuera_plano ?? {}).map(([eje, q]) => [`Corte fuera del plano V${eje}`, n3(q.dc), <Estado ok={q.cumple} />]),
+        ...((r.zona_vigas ?? []).length ? [["Zona bajo vigas perpendiculares", n3(Math.max(...(r.zona_vigas ?? []).map((z) => z.dc))), <Estado ok={(r.zona_vigas ?? []).every((z) => z.cumple)} />]] : []),
         ["Elementos de borde", r.resumen.requiere_bordes ? "requeridos" : "no requeridos", <Estado ok={cumpleBordes} />],
         ["Refuerzo transversal de bordes", `${tb.filter((z) => z.cumple).length} de ${tb.length} zonas`, <Estado ok={tb.every((z) => z.cumple)} />],
-        ["Cuantías y espaciamientos del alma", `${r.cuantias.filas.filter((f) => f.cumple && !f.es_borde).length} de ${r.cuantias.filas.filter((f) => !f.es_borde).length} almas`, <Estado ok={r.cuantias.cumple} />],
+        ["Cuantías del alma", `${r.cuantias.filas.filter((f) => f.cumple && !f.es_borde).length} de ${r.cuantias.filas.filter((f) => !f.es_borde).length} almas`, <Estado ok={r.cuantias.cumple} />],
       ]} />
-      <p className="mt-2 text-[12.5px]">Resultado: el muro <b>{r.resumen.cumple ? "cumple" : "no cumple"}</b> con D/C de flexocompresión = {n2(r.resumen.dc_flexion)} y D/C de cortante = {n2(r.resumen.dc_corte)}{r.resumen.requiere_bordes ? "; requiere elementos de borde" : ""}.</p>
+      <P>Resultado: la placa <b>{r.resumen.cumple ? "cumple" : "no cumple"}</b>.</P>
 
-      <H3>7.1. Cómputo de acero por metro de altura</H3>
-      <TablaMem titulo={T("Acero del muro por metro de altura (sin traslapes ni anclajes)")} cab={["Refuerzo", "Detalle", "As (cm²)", "kg/m"]} der={[2, 3]} filas={[
-        ...acero.longitudinal.map((q) => ["Longitudinal", `${q.n} Ø${q.d}`, n2(q.As), n2(q.kg)]),
-        ...acero.horizontal.map((q) => [`Malla horizontal ${q.panel}`, q.texto, "", n2(q.kg)]),
+      <H3>6.1. Acero por metro de altura</H3>
+      <TablaMem titulo={T("Acero por metro de altura, sin traslapes ni anclajes")} cab={["Refuerzo", "Detalle", "As (cm²)", "kg/m"]} filas={[
+        ...acero.longitudinal.map((q) => ["Longitudinal", `${q.n}Ø${q.d}`, n2(q.As), n2(q.kg)]),
+        ...acero.horizontal.map((q) => [`Malla horizontal, paño ${q.panel}`, q.texto, "", n2(q.kg)]),
         ...acero.transversal.map((q) => [`Estribos y grapas ${q.zona}`, q.texto, "", n2(q.kg)]),
         [<b>Total</b>, "", <b>{n2(acero.longitudinal.reduce((s, q) => s + q.As, 0))}</b>, <b>{n2(acero.kgL + acero.kgH + acero.kgT)}</b>],
       ]} />
 
       {/* Anexo -------------------------------------------------------------------------------------------- */}
-      <H2>Anexo A. Plano de refuerzo de la sección</H2>
-      <figure className="my-3">
-        <Fig w={640} h={460}><SeccionEjes sec={sec} w={640} h={460} p={PM} piezas /></Fig>
-        <Pie n={++fig}>Sección {sec.nombre}: refuerzo longitudinal, zonas de borde ({sec.zonas.map((z) => {
-          const t = tb.find((q) => q.zona === z.id);
-          return `${z.id}: Ø${z.d_estribo ?? '3/8"'} @ ${n1(z.s_estribo ?? t?.s_prov)} cm`;
-        }).join("; ")}) y mallas del alma ({r.cuantias.filas.map((f) => `${f.panel}: ${f.cortinas ?? 2} × Ø${f.d_h} @ ${n1(f.s_h)} cm`).join("; ")}).</Pie>
-      </figure>
+      <H2>Anexo A. Plano de refuerzo</H2>
+      <FigPlano sec={sec} label={label} nivel={nivel} fc={fc} fy={fy} n={++fig} />
     </>
   );
 }
@@ -331,45 +349,79 @@ function CasoMemoria({ pl, i, r, k, eta, fc, n }: { pl: PlanoBorde; i: number; r
   const c = pl.critico;
   const kTxt = k !== 1 ? `(${k})\\,` : "";
   const mv = c.V ? (100 * Math.abs(c.M)) / (4 * Math.abs(c.V)) : null;
+  // Caja del gráfico: la sección y, debajo o a la derecha según el eje de compresión, la franja de deformaciones
+  const horizontal = pl.theta === 0 || pl.theta === 180;
+  // Extra: banda de cotas (c, c lím y Lc si se confina) y deformaciones (CasoBorde, graficosMuro.tsx); sin título, que
+  // repetiría el H3 del caso
+  const h = altoSeccion(r.seccion, horizontal ? 552 : 320, horizontal ? 200 + (pl.requiere ? 18 : 0) : 48, 250, 440);
   return (
     <div>
-      <H3>4.{i + 1}. Caso {i + 1}: {NOMBRE_CASO_BORDE[pl.theta]?.toLowerCase() ?? `θ = ${pl.theta}°`}</H3>
-      <P>Combinación crítica {c.combo} (extremo {extremo(c.ubicacion)}): Pu = {n2(c.P)} tonf, Mu = {n2(c.M)} tonf·m{c.V !== undefined ? `, Vu = ${n2(c.V)} tonf` : ""}; εs = {c.es.toFixed(4)} en la barra más traccionada.</P>
-      <Ec f={`c_{\\text{lím}} = \\frac{${n1(pl.lm)}}{600\\,${kTxt}(${eta.toFixed(4)})} = ${n2(pl.c_lim)}\\ \\text{cm} \\qquad c = ${n2(c.c)}\\ \\text{cm} ${c.c >= pl.c_lim ? "\\ge" : "<"} c_{\\text{lím}} \\;\\Rightarrow\\; \\text{${pl.requiere ? "requiere borde" : "no requiere borde"}}`} />
-      {pl.requiere && <Ec f={`l_c = \\max(${n2(c.c)} - 0.1 \\cdot ${n1(pl.lm)},\\ ${n2(c.c)}/2) = \\max(${n2(pl.c_menos_01lw)},\\ ${n2(pl.c_medio)}) = ${n2(pl.l_conf_exacto)} \\to ${n1(pl.l_conf)}\\ \\text{cm}`} />}
-      {pl.requiere && pl.h_conf !== undefined && <Ec f={`h_{conf} = \\max\\!\\left(${n2(pl.lm / 100)},\\ ${mv !== null ? n2(mv / 100) : "\\text{—}"}\\right) = ${n2(pl.h_conf / 100)}\\ \\text{m}`} />}
+      <H3>3.{i + 1}. Caso {i + 1}: {NOMBRE_CASO_BORDE[pl.theta]?.toLowerCase() ?? `θ = ${pl.theta}°`}</H3>
+      {/* Las fuerzas del caso como fórmula, no en un párrafo; εs (definida en la entrada de 3) con los decimales de la figura */}
+      <P>Gobierna <b>{c.combo}</b>, extremo {extremo(c.ubicacion)}.</P>
+      <Ec f={`P_u = ${n2(c.P)}\\ \\text{tonf} \\quad\\ M_u = ${n2(c.M)}\\ \\text{tonf·m}${c.V !== undefined ? ` \\quad\\ V_u = ${n2(c.V)}\\ \\text{tonf}` : ""} \\quad\\ \\varepsilon_s = ${c.es.toFixed(5)}`} />
+      {r.bordes.metodo === "esfuerzos"
+        ? <Ec f={`\\sigma_u = ${n2(r.bordes.sigma_manual ?? pl.sigma_max ?? 0)}\\ \\text{kgf/cm}^2 \\;${(r.bordes.sigma_manual ?? pl.sigma_max ?? 0) >= 0.2 * fc ? "\\ge" : "<"}\\; 0.2 f'_c = ${n1(0.2 * fc)} \\;\\Rightarrow\\; \\text{${pl.requiere ? "requiere borde" : "no requiere borde"}} \\qquad (\\text{se descontinúa con } \\sigma < 0.15 f'_c = ${n1(r.bordes.sigma_descontinuar ?? 0.15 * fc)})`} ref_="Método de esfuerzos, E.060 21.9.7.5" />
+        : <Ec f={`c_{\\text{lím}} = \\frac{${n1(pl.lm)}}{600\\,${kTxt}(${eta.toFixed(4)})} = ${n2(pl.c_lim)}\\ \\text{cm} \\qquad c = ${n2(c.c)}\\ \\text{cm} ${c.c >= pl.c_lim ? "\\ge" : "<"} c_{\\text{lím}} \\;\\Rightarrow\\; \\text{${pl.requiere ? "requiere borde" : "no requiere borde"}}`} />}
+      {pl.requiere && <Ec f={`l_c = \\max(${n2(pl.c_menos_01lw)},\\ ${n2(pl.c_medio)}${pl.ala_mas_30 ? `,\\ ${n2(pl.ala_mas_30)}` : ""}) =${n2(pl.l_conf_exacto)} \\to ${n1(pl.l_conf)}\\ \\text{cm}${pl.h_conf !== undefined ? ` \\quad\\ h_{conf} = \\max\\!\\left(${n2(pl.lm / 100)},\\ ${mv !== null ? n2(mv / 100) : "\\text{—}"}\\right) = ${n2(pl.h_conf / 100)}\\ \\text{m}` : ""}`} />}
       <Ec f={`\\sigma_{\\text{máx}} = ${n2(pl.sigma_max ?? c.sigma)}\\ \\text{kgf/cm}^2 \\;${(pl.sigma_max ?? c.sigma) >= 0.2 * fc ? "\\ge" : "<"}\\; 0.2 f'_c = ${n1(pl.sigma_lim)}\\ \\text{kgf/cm}^2`} />
       <figure className="my-3">
-        <Fig w={600} h={420}><CasoBorde r={r} pl={pl} w={600} h={420} p={PM} /></Fig>
-        <Pie n={n}>{NOMBRE_CASO_BORDE[pl.theta]} (θ = {pl.theta}°): eje neutro EN, c límite y distribución lineal de deformaciones con εcu = 0.003 en la fibra extrema comprimida.</Pie>
+        {/* Sin subtítulo: c, c lím y Lc van en las cotas de la figura y en la fórmula de encima */}
+        <Fig w={600} h={h}><CasoBorde r={r} pl={pl} w={600} h={h} p={PM} subtitulo={false} titulo={false} /></Fig>
+        <Pie n={n}>Eje neutro y deformaciones del caso {i + 1}.</Pie>
       </figure>
     </div>
   );
 }
 
-/** Desarrollo de la combinación de corte que gobierna: intersección con la curva nominal y amplificación. */
-function DesarrolloCorte({ r, eje, f, phiV, phiVn, ampMin, R, n, T }: { r: ResultadoMuro; eje: string; f: FilaCorte; phiV: number; phiVn: number; ampMin: number; R: number; n: number; T: (t: string) => string }) {
+/** Desarrollo de la combinación de corte que gobierna: intersección con la curva nominal y amplificación. `tabla` y `n`:
+ *  título de su tabla y número de su figura, que la memoria numera en orden de lectura. */
+function DesarrolloCorte({ r, eje, f, phiV, phiVn, ampMin, R, tabla, n }: { r: ResultadoMuro; eje: string; f: FilaCorte; phiV: number; phiVn: number; ampMin: number; R: number; tabla: string; n: number }) {
   const it = f.interseccion;
   return (
     <>
-      <P>Combinación que gobierna: <b>{f.combo}</b> (extremo {extremo(f.ubicacion)}), Pu = {n2(f.P)} tonf, Vua = {n2(f.Vua)} tonf, Mua = {n2(f.Mua)} tonf·m.</P>
+      {/* Como en los casos de borde: el párrafo dice qué gobierna y la carga axial va en fórmula; solo hace falta donde
+          se lee Mn a esa Pu (sin Mn, Vu = Vua) */}
+      <P>Gobierna <b>{f.combo}</b>, extremo {extremo(f.ubicacion)}.</P>
+      {f.Mn !== null && <Ec f={`P_u = ${n2(f.P)}\\ \\text{tonf}`} />}
       {it && (
         <>
-          <TablaMem titulo={T("Intersección nominal a carga axial constante")} cab={["Extremo", "Pn (tonf)", "Mn (tonf·m)"]} der={[1, 2]}
+          <TablaMem titulo={tabla} cab={["Punto", <><Sub b="P" s="n" /> (tonf)</>, "Mn (tonf·m)"]}
                     filas={[["1", n3(it.P1), n3(it.M1)], ["2", n3(it.P2), n3(it.M2)]]} />
-          <Ec f={`\\alpha_P = \\frac{P_u - P_{n1}}{P_{n2} - P_{n1}} = \\frac{${n3(f.P)} - ${n3(it.P1)}}{${n3(it.P2)} - ${n3(it.P1)}} = ${it.alfa.toFixed(4)}`} />
-          <Ec f={`M_n = M_{n1} + \\alpha_P(M_{n2} - M_{n1}) = ${n3(it.M1)} + ${it.alfa.toFixed(4)}\\,(${n3(it.M2)} - ${n3(it.M1)}) = ${n3(it.M)}\\ \\text{tonf·m}`} />
+          <Ec f={`\\begin{aligned} M_n &= M_{n1} + \\frac{P_u - P_{n1}}{P_{n2} - P_{n1}}\\,(M_{n2} - M_{n1}) \\\\ &= ${n3(it.M1)} + ${it.alfa.toFixed(4)}\\,(${n3(it.M2)} - ${n3(it.M1)}) = ${n3(it.M)}\\ \\text{tonf·m} \\end{aligned}`} />
         </>
       )}
-      {f.Mn !== null && <Ec f={`\\chi = \\frac{${n2(f.Mn)}}{${n2(Math.abs(f.Mua))}} = ${n2(f.chi)} \\qquad \\text{factor} = \\min(\\max(${n2(f.chi)},\\ ${ampMin}),\\ ${R}) = ${n2(f.factor)}${f.Mpr ? `\\qquad M_{pr}\\,(1.25 f_y) = ${n2(f.Mpr)}\\ \\text{tonf·m}` : ""}`} />}
-      <Ec f={`V_u = ${n2(f.factor)} \\times ${n2(f.Vua)} = ${n2(f.Vu)}\\ \\text{tonf} \\qquad \\frac{D}{C} = \\frac{${n2(f.Vu)}}{${n2(phiVn)}} = ${n3(f.dc)} \\;${f.dc <= 1 ? "\\le" : ">"}\\; 1 \\qquad (\\phi_v = ${phiV.toFixed(2)})`} />
+      {/* Mpr (informativo) en su propia línea, con su curva en la fórmula y no en una nota; la cláusula de la tracción, al pie */}
+      {f.Mn !== null && <Ec f={`\\chi = \\frac{${n2(f.Mn)}}{${n2(Math.abs(f.Mua))}} = ${n2(f.chi)} \\qquad \\text{factor} = \\min(\\max(\\chi,\\ ${ampMin}),\\ ${R}) = ${n2(f.factor)}`} />}
+      {f.Mn !== null && f.Mpr ? <Ec f={`M_{pr} = ${n2(f.Mpr)}\\ \\text{tonf·m} \\qquad (1.25\\,f_y,\\ \\phi = 1,\\ \\text{informativo})`} /> : null}
+      {(f.fac_traccion ?? 1) < 1 && <Ec f={`V_c\\left(1 - \\frac{N_u}{35\\,A_g}\\right) = ${n2(f.Vc)}\\ \\text{tonf} \\qquad \\phi V_n = ${n2(f.phiVn)}\\ \\text{tonf}`} ref_="E.060 11.10.6, con tracción axial" />}
+      <Ec f={`V_u = ${n2(f.factor)} \\times ${n2(f.Vua)} = ${n2(f.Vu)}\\ \\text{tonf} \\qquad \\frac{D}{C} = \\frac{${n2(f.Vu)}}{${n2(f.phiVn ?? phiVn)}} = ${n3(f.dc)} \\;${f.dc <= 1 ? "\\le" : ">"}\\; 1 \\qquad (\\phi_v = ${phiV.toFixed(2)})`} />
       {f.Mn !== null && (
         <figure className="my-3">
-          <Fig w={600} h={360}><GraficoInterseccionCorte r={r} eje={eje} f={f} w={600} h={360} p={PM} /></Fig>
-          <Pie n={n}>Intersección de P = Pu con la curva nominal (Mn), momento probable con 1.25 fy (Mpr) y momento del análisis (Mua).</Pie>
+          <Fig w={600} h={360}><GraficoInterseccionCorte r={r} eje={eje} f={f} w={600} h={360} p={PM} simple /></Fig>
+          <Pie n={n}>Momento nominal a la carga <Sub b="P" s="u" />.</Pie>
         </figure>
       )}
     </>
+  );
+}
+
+/** Ancho útil de la hoja y alto máximo del plano (px); escala máxima (px/m) para que una placa corta no salga enorme. */
+const ANCHO_PLANO = 588, ALTO_PLANO = 620, ESCALA_PLANO = 200, MARGEN_PLANO = 6;
+
+/** Plano de la placa: el mismo de la vista AUTOCAD (lib/planoMuro.ts + VistaPlanoMuro), encuadrado en la hoja. */
+function FigPlano({ sec, label, nivel, fc, fy, n }: { sec: SeccionMuro; label: string; nivel: string; fc: number; fy: number; n: number }) {
+  const plano = useMemo(() => planoMuro(sec, { label, nivel }, fc, fy), [sec, label, nivel, fc, fy]);
+  const [x0, y0, x1, y1] = plano.caja;
+  const km = Math.min((ANCHO_PLANO - 2 * MARGEN_PLANO) / (x1 - x0), (ALTO_PLANO - 2 * MARGEN_PLANO) / (y1 - y0), ESCALA_PLANO);
+  const W = (x1 - x0) * km + 2 * MARGEN_PLANO, H = (y1 - y0) * km + 2 * MARGEN_PLANO;
+  return (
+    <figure className="my-3" style={TINTA_HOJA}>
+      <Fig w={W} h={H}>
+        <VistaPlanoMuro plano={plano} X={(xc) => MARGEN_PLANO + (xc / 100 - x0) * km} Y={(yc) => H - MARGEN_PLANO - (yc / 100 - y0) * km} k={km / 100} minTexto={5.5} />
+      </Fig>
+      <Pie n={n}>Armado de {label} - {nivel}.</Pie>
+    </figure>
   );
 }
 
@@ -378,36 +430,28 @@ const ANCHO_HOJA = 700;
 export function ModalMemoriaMuro() {
   const cerrar = useBeamStore((s) => s.cerrarModal);
   const ms = useMuroStore();
-  const { zoom, setZoom, visor, ajustarAncho } = useZoomMemoria(ANCHO_HOJA);
-  const [copiado, setCopiado] = useState(false);
+  const zm = useZoomMemoria(ANCHO_HOJA), { zoom, visor } = zm;
   const hoja = useRef<HTMLDivElement>(null);
   const id = ms.muroActivo;
   const r = id ? ms.resultados[id] : undefined;
   if (!id || !r) {
     return (
-      <VentanaModal titulo="Memoria de cálculo de muro" ancho={420} onCerrar={cerrar}>
-        <p className="px-4 py-6 text-center text-[11px] text-[var(--sb-text-dim)]">Abra un muro (Diseño: Placas, clic en un muro de la planta) y calcúlelo para generar su memoria de cálculo.</p>
+      <VentanaModal titulo="Memoria de cálculo" ancho={420} onCerrar={cerrar}>
+        <p className="px-4 py-6 text-center text-[11px] text-[var(--sb-text-dim)]">Abra una placa (clic en una placa de la planta) y calcúlela para generar su memoria de cálculo.</p>
       </VentanaModal>
     );
   }
   const [nivel, label] = id.split("|");
   const barra = (
-    <div className="flex h-[28px] shrink-0 items-center gap-2 border-y border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 text-[10.5px] text-[var(--sb-text-dim)]">
-      <button type="button" title="Exportar a PDF" onClick={() => window.print()}><Save size={13} /></button>
-      <button type="button" title="Imprimir" onClick={() => window.print()}><Printer size={13} /></button>
-      <button type="button" title={copiado ? "¡Copiado!" : "Copiar texto"} className={copiado ? "text-[var(--sb-ok)]" : ""}
-              onClick={() => { if (hoja.current) { void navigator.clipboard.writeText(hoja.current.innerText); setCopiado(true); setTimeout(() => setCopiado(false), 1500); } }}>
-        <Copy size={12} />
-      </button>
-      <span className="text-[var(--sb-text)]">Muro {label} · {nivel}</span>
-      {ms.pendiente[id] && <span className="text-[var(--sb-label-orange)]">resultados desactualizados: pulse «Calcular» en el muro</span>}
-      {modoBackend() !== "electron" && <span>(diseño de muros: app de escritorio)</span>}
-      <div className="flex-1" />
-      <ControlesZoom zoom={zoom} setZoom={setZoom} ajustarAncho={ajustarAncho} />
-    </div>
+    <BarraMemoria hoja={hoja} nombre={`Placa ${label}`} zoom={zm}>
+      <span className="text-[var(--sb-text)]">Placa {label} · {nivel}</span>
+      {ms.pendiente[id] && <span className="text-[var(--sb-label-orange)]">resultados desactualizados: pulse «Calcular» en la placa</span>}
+      {modoBackend() !== "electron" && <span>(diseño de placas: app de escritorio)</span>}
+    </BarraMemoria>
   );
   return (
-    <VentanaModal titulo={`Memoria de cálculo: Muro ${label} (${nivel})`} ancho={900} alto={660} onCerrar={cerrar} barra={barra} redimensionable>
+    // El elemento ya va en la barra: el título de la ventana no lo repite (M-19)
+    <VentanaModal titulo="Memoria de cálculo" ancho={900} alto={660} onCerrar={cerrar} barra={barra} redimensionable>
       <div ref={visor} className="min-h-full w-fit min-w-full bg-[#e5e7eb] p-4 dark:bg-[#2a2f36]">
         <div ref={hoja} className="sb-imprimible mx-auto select-text bg-white px-14 py-12 font-serif text-[13px] leading-[1.45] text-black shadow-md" style={{ zoom, width: ANCHO_HOJA }}>
           <MemoriaMuro r={r} id={id} fuente={ms.fuenteCargas[id]} />

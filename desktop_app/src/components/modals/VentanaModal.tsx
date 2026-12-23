@@ -4,6 +4,15 @@ import { IconoApp } from "../layout/TitleBar";
 
 /** Ventanas abiertas, la última encima: Esc cierra solo la de arriba. */
 const pilaVentanas: symbol[] = [];
+
+/** ¿La tecla es para la vista de atrás? No con el foco en un campo, una lista o un texto editable, ni con una ventana
+ *  modal abierta (la usan los atajos de la app y de las vistas: Ctrl+Z/Y, Supr, Retroceso y Esc). */
+export function teclaParaVista(e: KeyboardEvent): boolean {
+  const el = e.target as HTMLElement | null;
+  const tag = el?.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || el?.isContentEditable) return false;
+  return pilaVentanas.length === 0;
+}
 const ANCHO_MIN = 320, ALTO_MIN = 200, BORDE = 5;
 /** Bordes y esquinas de redimensionado: lados que mueve (n, s, e, o), posición y cursor. */
 const ASAS: { lados: string; clase: string; cursor: string }[] = [
@@ -64,7 +73,8 @@ export function VentanaModal({ titulo, ancho, alto, children, pie, onCerrar, max
   const estilo = max ? { left: 0, top: 0, width: "100%", height: "100%" }
     : caja ? { left: caja.x, top: caja.y, width: caja.w, height: caja.h }
     : pos ? { left: pos.x, top: pos.y, width: ancho, height: alto }
-    : { left: `calc(50% - ${ancho / 2}px)`, top: alto ? `max(8px, calc(50% - ${alto / 2}px))` : "12%", width: ancho, height: alto };
+    // Centrada en toda la ventana, a lo alto y a lo ancho, con 8 px de aire: nunca más abajo ni cortada
+    : { left: `calc(50% - ${ancho / 2}px)`, top: "50%", transform: "translateY(-50%)", width: ancho, height: alto, maxHeight: "calc(100% - 16px)" };
 
   return (
     <div className="fixed inset-0 z-40">

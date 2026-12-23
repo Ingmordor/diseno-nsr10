@@ -22,3 +22,22 @@ export function sinAutoscroll(el: Element): () => void {
 export function extensionZoom(this: SVGSVGElement): [[number, number], [number, number]] {
   return [[0, 0], [Math.max(1, this.clientWidth), Math.max(1, this.clientHeight)]];
 }
+
+/**
+ * Mantiene centrada una planta cuando cambia el tamaño de su ventana (se abre otra al lado, se cierra un panel): si el
+ * usuario no ha movido la vista se vuelve a encuadrar; si la movió, conserva su escala y el punto que tenía al centro.
+ * `encuadrar` debe poner `movida.current = false`; el zoom del usuario (con `sourceEvent`), `true`.
+ */
+export function seguirCentro(svg: SVGSVGElement, movida: { current: boolean }, encuadrar: () => void,
+                             desplazar: (dx: number, dy: number) => void): () => void {
+  let w = svg.clientWidth, h = svg.clientHeight;
+  const ro = new ResizeObserver(() => {
+    const w2 = svg.clientWidth, h2 = svg.clientHeight;
+    if (w2 < 10 || h2 < 10) return;
+    if (!movida.current || w < 10 || h < 10) encuadrar();
+    else if (w2 !== w || h2 !== h) desplazar((w2 - w) / 2, (h2 - h) / 2);
+    w = w2; h = h2;
+  });
+  ro.observe(svg);
+  return () => ro.disconnect();
+}

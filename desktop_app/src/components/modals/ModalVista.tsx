@@ -1,5 +1,5 @@
-import { VISUALIZACION_INICIAL } from "../../lib/anotaciones";
 import { coloresPlano, NOMBRES_ELEMENTO, NOMBRES_PALETA, paletasDisponibles, paletaVigente, type NumeroPaleta } from "../../lib/colores";
+import { FUNCIONES } from "../../lib/funciones";
 import { useBeamStore } from "../../store/useBeamStore";
 import { PanelFiltro } from "../ui/PanelFiltro";
 import { Seccion, VentanaModal } from "./VentanaModal";
@@ -24,49 +24,6 @@ function Muestras({ paleta }: { paleta: NumeroPaleta }) {
         <span key={k} title={nombre} className="h-[12px] w-[16px] rounded-[2px] border border-[var(--sb-border-strong)]" style={{ background: c[k] }} />
       ))}
     </span>
-  );
-}
-
-const ESCALAS_TEXTO = [0.75, 0.9, 1, 1.15, 1.3, 1.5];
-
-/** Opciones > Visualización: tamaño de las anotaciones de planta y elevación y su tamaño mínimo en pantalla. */
-export function ModalVisualizacion() {
-  const cerrar = useBeamStore((s) => s.cerrarModal);
-  const v = useBeamStore((s) => s.visualizacion);
-  const setV = useBeamStore((s) => s.setVisualizacion);
-  const cm = (m: number) => `${Math.round(m * v.escalaTexto * 100)} cm`;
-  return (
-    <VentanaModal titulo="Visualización" ancho={360} onCerrar={cerrar} maximizable={false} minimizable={false}
-                  pie={<>
-                    <button type="button" className="sb-btn" onClick={() => setV(VISUALIZACION_INICIAL)}>Restablecer</button>
-                    <div className="flex-1" />
-                    <button type="button" className="sb-btn w-[76px]" onClick={cerrar}>Cerrar</button>
-                  </>}>
-      <div className="px-3 pt-2 text-[11px]">
-        <Seccion titulo="Texto de anotaciones (planta y elevación)">
-          <label className="flex h-[24px] items-center gap-2">
-            <span className="flex-1">Tamaño del texto</span>
-            <select className="sb-input h-[20px] w-[84px]" value={v.escalaTexto} onChange={(e) => setV({ escalaTexto: Number(e.target.value) })}>
-              {ESCALAS_TEXTO.map((f) => <option key={f} value={f}>{Math.round(f * 100)} %</option>)}
-            </select>
-          </label>
-          <p className="mb-1 text-[10.5px] text-[var(--sb-text-dim)]">
-            Altura en el modelo: cotas {cm(0.16)}, nombres {cm(0.15)}, ejes {cm(0.26)}. Se dibujan a escala, como en el plano.
-          </p>
-          <label className="flex h-[24px] cursor-pointer items-center gap-1.5">
-            <input type="checkbox" className="sb-check" checked={v.minimo} onChange={(e) => setV({ minimo: e.target.checked })} />
-            <span className="flex-1">Mantener un tamaño mínimo en pantalla</span>
-            <input type="number" min={5} max={16} step={1} disabled={!v.minimo} aria-label="Tamaño mínimo en píxeles"
-                   className="sb-input h-[20px] w-[44px] px-1 text-center" value={v.minimoPx}
-                   onChange={(e) => { const n = parseInt(e.target.value, 10); if (n >= 5 && n <= 16) setV({ minimoPx: n }); }} />
-            <span className="text-[var(--sb-text-dim)]">px</span>
-          </label>
-          <p className="mb-1 text-[10.5px] text-[var(--sb-text-dim)]">
-            Al alejar la vista los textos no bajan de este tamaño; al acercarla crecen con el dibujo.
-          </p>
-        </Seccion>
-      </div>
-    </VentanaModal>
   );
 }
 
@@ -105,12 +62,12 @@ export function ModalColores() {
             </label>
           ))}
         </Seccion>
-        <Seccion titulo="Mostrar los muros como" className="mb-1">
+        {FUNCIONES.albanileria && <Seccion titulo="Mostrar los muros como" className="mb-1">
           <div className="flex gap-4">
             <label className="flex cursor-pointer items-center gap-1.5"><input type="radio" className="sb-check" name="muro" checked={colorArea === "albanileria"} onChange={() => setColorArea("albanileria")} />Albañilería</label>
             <label className="flex cursor-pointer items-center gap-1.5"><input type="radio" className="sb-check" name="muro" checked={colorArea === "concreto"} onChange={() => setColorArea("concreto")} />Concreto</label>
           </div>
-        </Seccion>
+        </Seccion>}
       </div>
     </VentanaModal>
   );

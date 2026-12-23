@@ -231,7 +231,7 @@ export function extremosFuerza(f: FuerzasElemento | null | undefined, campo: str
 
 /** Ficha de una columna con sus fuerzas de ETABS (tooltip de planta y 3D). */
 export function fichaColumna(c: Columna): string {
-  const l = [`${c.label}${c.seccion ? ` · ${c.seccion}` : ` (${c.bx.toFixed(2)}x${c.by.toFixed(2)})`}`];
+  const l = [`${c.label}${c.seccion ? ` · ${c.seccion}` : ` (${seccionTxt(c.bx, c.by)})`}`];
   l.push(...lineasFuerzas(c.fuerzas));
   return l.join("\n");
 }
@@ -251,12 +251,37 @@ export function formatoCota(v: number): string {
   return s.startsWith("0.") ? s.slice(1) : s.startsWith("-0.") ? `-${s.slice(2)}` : s;
 }
 
+/** Nombre de combinación como en toda la app, sin espacios alrededor de los signos: «1.25(CM+CV)+SX», «CM+CV+0.8SX». */
+export const nombreCombo = (t: string): string => t.replace(/\s*([+\-±])\s*/g, "$1");
+
+/** Sección con la notación de los planos: «.30x.60» (b y h en m). */
+export const seccionTxt = (b: number, h: number): string => `${formatoCota(b)}x${formatoCota(h)}`;
+
+/** Nombre de una viga con su sección en notación de plano: «VIGA Eje C (0.30x0.60) (T1)» → «VIGA Eje C (.30x.60) (T1)». */
+export const nombreViga = (nombre: string): string =>
+  nombre.replace(/\((\d*\.?\d+)x(\d*\.?\d+)\)/, (_, b: string, h: string) => `(${seccionTxt(Number(b), Number(h))})`);
+
+/** Número escrito por el usuario: acepta coma o punto decimal; vacío, no numérico o fuera de [min, max] → `previo`. */
+export function leerNumero(texto: string, previo: number, rango: { min?: number; max?: number } = {}): number {
+  const s = texto.trim().replace(",", ".");
+  const v = Number(s);
+  if (s === "" || !Number.isFinite(v)) return previo;
+  if ((rango.min !== undefined && v < rango.min) || (rango.max !== undefined && v > rango.max)) return previo;
+  return v;
+}
+
 export const fmt2 = (v: number): string => (Math.abs(v) < 0.005 ? "0.00" : v.toFixed(2));
 
-/** Diámetro con símbolo ø como en los planos: 2ø5/8". */
-export const txtBarra = (n: number, d: string): string => `${n}ø${d}`;
+/** Diámetro con símbolo Ø como en los planos: 2Ø5/8". */
+export const txtBarra = (n: number, d: string): string => `${n}Ø${d}`;
 
 export type CajaTexto = [number, number, number, number];
+
+/** Ancho aproximado (px) de un texto de pantalla (Segoe UI) de tamaño `size`: el punto, la coma y los dos puntos miden
+ *  ~0.4 de una cifra y la arroba ~1.7 (una cota «.55» no ocupa tres cifras); un subíndice «Δ_{CV}», ¾ de su largo. */
+export const anchoTexto = (s: string, size: number): number =>
+  [...s.replace(/_\{([^}]*)\}/g, (_, q: string) => q.slice(0, Math.ceil(q.length * 0.75)))]
+    .reduce((w, c) => w + (".,:;".includes(c) ? 0.4 : c === "@" ? 1.7 : 1), 0) * size * 0.56;
 
 /**
  * Abscisa (px) de una etiqueta sobre una barra, donde no tape otra ya colocada: prueba posiciones a lo largo de cada
@@ -450,7 +475,7 @@ export function vigasCruzadas(ed: Edificio, v: VigaEdificio, tramos: { x_inicio:
     const s = sDe(x1 + ((x2 - x1) * so) / Lo, y1 + ((y2 - y1) * so) / Lo);
     if (!tramos.some((t) => s > t.x_inicio && s < t.x_fin)) return;
     const q = seccion(so);
-    cruces.push({ s, ancho: q.b / 100 / seno, h: q.h / 100, etiqueta: `${nombre} (${Math.round(q.b)}×${Math.round(q.h)})` });
+    cruces.push({ s, ancho: q.b / 100 / seno, h: q.h / 100, etiqueta: `${nombre} (${seccionTxt(q.b / 100, q.h / 100)})` });
   };
   ed.vigas.filter((o) => o.id_viga !== v.id_viga && o.nivel === v.nivel).forEach((o) => {
     const tps = tramosEnPlanta(o);
@@ -537,4 +562,29 @@ export function puntoViga(v: VigaEdificio, s: number, n = 0): [number, number] {
   const ux = (v.x2 - v.x1) / L;
   const uy = (v.y2 - v.y1) / L;
   return [v.x1 + ux * s - uy * n, v.y1 + uy * s + ux * n];
+}
+
+/** Trazo SVG de muros unidos (`unirMuros`): todos sus contornos con el mismo sentido, para rellenarlos como una sola
+ *  figura con `fill-rule="nonzero"`, sin las costuras ni diagonales de los encuentros. Igual en todas las plantas. */
+export function trazoMurosUnidos(contornos: P2[][], P: (q: P2) => string): string {
+  return contornos.filter((c) => c.length > 2).map((c) => {
+    const area = c.reduce((s, a, k) => { const b = c[(k + 1) % c.length]; return s + a[0] * b[1] - b[0] * a[1]; }, 0);
+    return `M${(area < 0 ? [...c].reverse() : c).map(P).join("L")}Z`;
+  }).join("");
+}
+
+/** Cada borde exterior de los muros unidos, con el muro (paño) cuyo eje está más cerca de su punto medio. */
+export function repartirBordes<T extends { x1: number; y1: number; x2: number; y2: number }>(bordes: [P2, P2][], muros: T[]): Map<T, [P2, P2][]> {
+  const r = new Map<T, [P2, P2][]>();
+  if (!muros.length) return r;
+  const dist = (q: T, m: P2) => {
+    const dx = q.x2 - q.x1, dy = q.y2 - q.y1, l2 = dx * dx + dy * dy || 1;
+    const u = Math.max(0, Math.min(1, ((m[0] - q.x1) * dx + (m[1] - q.y1) * dy) / l2));
+    return Math.hypot(m[0] - q.x1 - u * dx, m[1] - q.y1 - u * dy);
+  };
+  bordes.forEach(([a, b]) => {
+    const m: P2 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], q = muros.reduce((s, t) => (dist(t, m) < dist(s, m) ? t : s));
+    r.set(q, [...(r.get(q) ?? []), [a, b]]);
+  });
+  return r;
 }

@@ -26,6 +26,24 @@ NOMBRE_ENVOLVENTE_PROPIA = "Envolvente propia (E.060)"
 # (factor CM, factor CV, factor sismo): 1.4CM+1.7CV; 1.25(CM+CV)±S; 0.9CM±S
 COMBINACIONES_E060 = ((1.4, 1.7, 0.0), (1.25, 1.25, 1.0), (0.9, 0.0, 1.0))
 
+PATRON_OTRO = 8
+_PALABRAS_CV = ("LIVE", "VIVA", "SOBRECARGA", "S/C")
+
+
+def caso_gravedad(nombre: str, tipo_etabs: int) -> Optional[str]:
+    """«CM» o «CV» de un patrón de carga de gravedad; None si no lo es (sismo, viento, temperatura…).
+
+    Rige el tipo del patrón; uno de tipo «Other» se toma como carga viva si su nombre lo dice y, si no, como muerta."""
+    if tipo_etabs in PATRONES_CM:
+        return "CM"
+    if tipo_etabs in PATRONES_CV:
+        return "CV"
+    if tipo_etabs != PATRON_OTRO:
+        return None
+    n = nombre.upper().strip()
+    return "CV" if n in NOMBRES_CV or any(k in n for k in _PALABRAS_CV) else "CM"
+
+
 # (M3_max, M3_min, V2_max, V2_min) de un caso alineados a las estaciones, o None si no se leyó
 LectorCaso = Callable[[str], Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]
 # (máximo, mínimo) de una fuerza de un caso alineados a las estaciones, o None si no se leyó
@@ -66,8 +84,19 @@ def _es_sismico(nombre: str, cargas: CargasModelo, pila: Tuple[str, ...] = ()) -
 
 
 def casos_espectrales(cargas: CargasModelo) -> Set[str]:
-    """Casos de espectro de respuesta: ETABS entrega solo valores absolutos."""
-    return {c.nombre for c in cargas.casos if c.tipo_etabs == CASO_ESPECTRO}
+    """Casos de espectro de respuesta y combinaciones hechas solo de ellos (p. ej. «SXSEV» = 1.12·SXDIN, el espectral
+    escalado al 80 o 90 % del estático, o la envolvente de las excentricidades): ETABS entrega solo valores absolutos y
+    hay que firmarlos."""
+    esp = {c.nombre for c in cargas.casos if c.tipo_etabs == CASO_ESPECTRO}
+    combos = {c.nombre: c for c in cargas.combinaciones}
+    cambio = True
+    while cambio:                     # combinaciones de combinaciones espectrales
+        cambio = False
+        for c in combos.values():
+            if c.nombre not in esp and c.tipo in ("lineal", "envolvente", "srss", "absoluta") and c.items and all(i.nombre in esp for i in c.items):
+                esp.add(c.nombre)
+                cambio = True
+    return esp
 
 
 def clasificar_casos_memoria(cargas: CargasModelo, combo_env: Optional[str],
@@ -92,8 +121,9 @@ def clasificar_casos_memoria(cargas: CargasModelo, combo_env: Optional[str],
                       if c.tipo_etabs == 1 and not c.nombre.startswith("~") and patrones.get(c.nombre) in tipos]
         return por_patron or [n for n in casos if n.strip().upper() in candidatos]
 
+    # SZ (sismo vertical) solo si se asignó al importar, como en columnas, placas y cimentación
     res: Dict[str, List[str]] = {"CM": gravedad(NOMBRES_CM, PATRONES_CM), "CV": gravedad(NOMBRES_CV, PATRONES_CV),
-                                 "SX": [], "SY": []}
+                                 "SX": [], "SY": [], "SZ": []}
 
     def recorrer(nombre: str, pila: Tuple[str, ...] = ()) -> None:
         if nombre in pila:
@@ -172,7 +202,8 @@ def envolvente_de_campo(clasificados: Dict[str, List[str]], leer_gravedad: Lecto
                         leer_sismo: LectorCampo) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """
     (máximo, mínimo) de una fuerza con las combinaciones E.060, armadas con CM, CV y el sismo de cada dirección
-    por separado. CM y CV suman sus nombres; el sismo vale ± su mayor valor absoluto. None si no hay CM.
+    por separado. CM y CV suman sus nombres; el sismo vale ± su mayor valor absoluto. Con sismo vertical asignado (SZ),
+    cada combinación con sismo lo suma y lo resta, como columnas (cargas.combinaciones). None si no hay CM.
     """
     def sumar(clave: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         leidos = [v for v in (leer_gravedad(n) for n in clasificados.get(clave, [])) if v is not None]
@@ -188,11 +219,14 @@ def envolvente_de_campo(clasificados: Dict[str, List[str]], leer_gravedad: Lecto
         leidos = [v for v in (leer_sismo(n) for n in clasificados.get(clave, [])) if v is not None]
         if leidos:
             sismos.append(np.max([np.maximum(np.abs(hi), np.abs(lo)) for hi, lo in leidos], axis=0))
+    verticales = [v for v in (leer_sismo(n) for n in clasificados.get("SZ", [])) if v is not None]
+    sz = np.max([np.maximum(np.abs(hi), np.abs(lo)) for hi, lo in verticales], axis=0) if verticales else 0.0
     altos, bajos = [], []
     for f_cm, f_cv, f_s in COMBINACIONES_E060:
         for s in (sismos if f_s and sismos else [np.zeros_like(cm[0])]):
-            altos.append(f_cm * cm[0] + f_cv * cv[0] + f_s * s)
-            bajos.append(f_cm * cm[1] + f_cv * cv[1] - f_s * s)
+            s = f_s * s + (sz if f_s else 0.0)
+            altos.append(f_cm * cm[0] + f_cv * cv[0] + s)
+            bajos.append(f_cm * cm[1] + f_cv * cv[1] - s)
     return np.max(altos, axis=0), np.min(bajos, axis=0)
 
 
@@ -233,3 +267,30 @@ def lector_filas(stas: np.ndarray, casos: Sequence[str], m3: np.ndarray, v2: np.
         return (np.array([m3[f].max() for f in filas]), np.array([m3[f].min() for f in filas]),
                 np.array([v2[f].max() for f in filas]), np.array([v2[f].min() for f in filas]))
     return leer
+
+
+def sin_sismo_vacio(asignados: Optional[Dict[str, Any]], cargas: CargasModelo, combo_env: Optional[str],
+                    advertencias: List[str]) -> Optional[Dict[str, Any]]:
+    """SX y SY asignados a una combinación sin casos en ETABS (p. ej. «SX DISEÑO» creada y dejada vacía) dan sismo cero
+    en columnas, memorias y cimentación sin ningún error de ETABS: se reemplazan por la combinación de diseño sugerida
+    de esa dirección (o se quitan) y se avisa. Acepta {clave: [nombres]} o {clave: "nombre"}."""
+    if not asignados:
+        return asignados
+    vacias = {c.nombre for c in cargas.combinaciones if not c.items}
+    sugeridos: Optional[Dict[str, List[str]]] = None
+    out = dict(asignados)
+    for clave in ("SX", "SY"):
+        v = out.get(clave)
+        nombres = [v] if isinstance(v, str) else list(v or [])
+        if not any(n in vacias for n in nombres):
+            continue
+        quedan = [n for n in nombres if n not in vacias]
+        if not quedan:
+            if sugeridos is None:
+                sugeridos = sugerir_casos_asignados(cargas, combo_env)
+            quedan = [n for n in sugeridos.get(clave, []) if n not in vacias]
+        malas = ", ".join(f"«{n}»" for n in nombres if n in vacias)
+        cambio = f"se usó {', '.join(f'«{n}»' for n in quedan)}" if quedan else "queda sin sismo"
+        advertencias.append(f"{clave}: la combinación {malas} no tiene casos en ETABS; {cambio}.")
+        out[clave] = (quedan[0] if quedan else "") if isinstance(v, str) else quedan
+    return out

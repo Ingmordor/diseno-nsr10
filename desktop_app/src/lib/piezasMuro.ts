@@ -1,11 +1,45 @@
 // Estribos y grapas de las zonas de borde de un muro: la misma geometría en el visor, el plano y la memoria de cálculo.
 import { DIAM_CM, tramoContinuo } from "../store/useMuroStore";
-import type { SeccionMuro, ZonaBordeMuro } from "../types/muroDTO";
+import type { PanelMuro, SeccionMuro, ZonaBordeMuro } from "../types/muroDTO";
 import { estriboCerrado, grapa, type P2, type PiezaDibujo } from "./piezasTransversales";
 
-/** Barras apoyadas a través del espesor a ≤ 35 cm (E.060 21.6.4.2; motor: diseno.HX_ESPESOR). */
+/** Barras apoyadas a través del espesor a ≤ 35 cm (E.060 21.6.4.3; motor: diseno.HX_ESPESOR). */
 export const HX_ESPESOR = 35;
 export const diametroCm = (d: string): number => DIAM_CM[d] ?? 1.905;
+
+/** Grapa del alma (criterio fijo; motor: diseno.D_GRAPA_ALMA). */
+export const D_GRAPA_ALMA = '3/8"';
+
+/** s (cm) de las grapas del alma, como los estribos de columnas (7.10.5.2): ≤ 16 db vertical, 48 de y el espesor, al
+ *  múltiplo inferior de 2.5 cm (motor: diseno.s_grapas_alma). */
+export const sGrapasAlma = (p: PanelMuro): number =>
+  Math.floor(Math.min(16 * diametroCm(p.d_malla_v ?? '3/8"'), 48 * diametroCm(D_GRAPA_ALMA), p.t) / 2.5 + 1e-9) * 2.5;
+
+/** Grapas del alma de cada paño (11.10.9): unen las dos barras de la malla vertical que se enfrentan a través del espesor;
+ *  «alternadas», una pareja sí y otra no desde la primera (7.10.5.3); «continuas», todas. Se llaman «P1-GA{n}». */
+export function piezasAlma(sec: SeccionMuro): PiezaDibujo[] {
+  const out: PiezaDibujo[] = [];
+  const de = diametroCm(D_GRAPA_ALMA);
+  sec.paneles.forEach((p) => {
+    const modo = p.grapas_alma ?? "ninguna";
+    if (modo === "ninguna" || (p.cortinas ?? 2) < 2) return;
+    const L = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) || 1, ux = (p.x2 - p.x1) / L, uy = (p.y2 - p.y1) / L;
+    const caras: Record<string, { u: number; x: number; y: number; db: number }[]> = { a: [], b: [] };
+    sec.barras.forEach((b) => {
+      if (b.zona !== "malla") return;
+      const u = (b.x - p.x1) * ux + (b.y - p.y1) * uy, w = -(b.x - p.x1) * uy + (b.y - p.y1) * ux;
+      if (u < -1 || u > L + 1 || Math.abs(w) > p.t / 2 || Math.abs(w) < 1e-6) return;
+      caras[w > 0 ? "a" : "b"].push({ u, x: b.x, y: b.y, db: diametroCm(b.d) });
+    });
+    const pares = caras.a.map((a) => [a, caras.b.find((b) => Math.abs(b.u - a.u) < 1)] as const)
+      .filter((q): q is [typeof q[0], NonNullable<typeof q[1]>] => !!q[1]).sort((q, r) => q[0].u - r[0].u);
+    pares.forEach(([a, b], i) => {
+      if (modo === "alternadas" && i % 2) return;
+      out.push(grapa(`${p.id}-GA${i + 1}`, [a.x, a.y], a.db, [b.x, b.y], b.db, de));
+    });
+  });
+  return out;
+}
 
 /** n estribos encadenados de la primera a la última columna, cada uno traslapado un vano con el siguiente
  *  (diseno.tramos_estribos). */

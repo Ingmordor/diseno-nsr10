@@ -1,4 +1,5 @@
-import { ChevronLeft, ChevronRight, DraftingCompass, FileText, MoveHorizontal, Redo2, RotateCcw, Trash2, Undo2, Wand2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Redo2, Undo2 } from "lucide-react";
+import { IcoArmadoAuto, IcoCotas, IcoRedisenar, IcoRestablecer } from "../ui/Iconos";
 import { useMemo } from "react";
 import { modoBackend } from "../../api/backend";
 import { useBeamStore } from "../../store/useBeamStore";
@@ -31,7 +32,6 @@ export function BarraColumna() {
     const sig = lista[(i + d + lista.length) % lista.length];
     if (sig) void s.abrirColumna(sig.id);
   };
-  const pendiente = !!id && !!cs.pendiente[id];
   // Sin ediciones el motor propone el longitudinal (la menor cuantía que resiste) y, sobre él, estribos y grapas
   const automatica = () => void cs.restablecer().then(() => cs.calcular())
     .then((m) => s.setMensaje(`Armado automático · ${m}`)).catch((e: unknown) => s.setMensaje(e instanceof Error ? e.message : String(e)));
@@ -46,22 +46,18 @@ export function BarraColumna() {
       <Separador />
       {!cad && (
         <BotonHerramienta titulo="Armado automático: longitudinal, estribos complementarios y grapas (descarta ediciones)" onClick={automatica} deshabilitado={!r || !editable}>
-          <Wand2 size={12} />
+          <IcoArmadoAuto size={13} />
         </BotonHerramienta>
       )}
       <BotonHerramienta titulo="Deshacer (Ctrl+Z)" onClick={() => void cs.deshacer()} deshabilitado={!h?.pasado.length}><Undo2 size={12} /></BotonHerramienta>
       <BotonHerramienta titulo="Rehacer (Ctrl+Y)" onClick={() => void cs.rehacer()} deshabilitado={!h?.futuro.length}><Redo2 size={12} /></BotonHerramienta>
-      <BotonHerramienta titulo="Restablecer el armado editado" onClick={() => void cs.restablecer()} deshabilitado={!g || !cs.ediciones[g]}><Trash2 size={12} /></BotonHerramienta>
-      <BotonHerramienta titulo="Memoria de cálculo de la columna" onClick={() => s.abrirModal("memoria_columna")} deshabilitado={!r || pendiente}><FileText size={12} /></BotonHerramienta>
-      <BotonHerramienta titulo="Plano de columnas en AutoCAD (sección, alzado, despiece y cuadro del nivel)" onClick={() => s.abrirModal("dxf")} deshabilitado={!r || pendiente}>
-        <DraftingCompass size={12} />
-      </BotonHerramienta>
+      <BotonHerramienta titulo="Restablecer el armado editado" onClick={() => void cs.restablecer()} deshabilitado={!g || !cs.ediciones[g]}><IcoRestablecer size={13} /></BotonHerramienta>
       {!cad && (
         <>
           <Separador />
-          <BotonHerramienta titulo="Rediseñar con la configuración actual" onClick={() => id && void cs.aplicarConfig(cs.config)} deshabilitado={!id}><RotateCcw size={12} /></BotonHerramienta>
+          <BotonHerramienta titulo="Diseñar este elemento" onClick={() => id && void cs.redisenarActiva()} deshabilitado={!id}><IcoRedisenar size={13} /></BotonHerramienta>
           <BotonHerramienta titulo="Cotas entre barras" activo={cs.verSeparacion} onClick={cs.toggleSeparacion} deshabilitado={!r}>
-            <MoveHorizontal size={12} />
+            <IcoCotas size={12} />
           </BotonHerramienta>
         </>
       )}

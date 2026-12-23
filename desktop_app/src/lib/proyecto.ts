@@ -5,11 +5,16 @@ import { backend } from "../api/backend";
 import {
   filtrarEdificioPorSecciones, useBeamStore, VISIBLE_INICIAL, type FiltroElementos, type Visibilidad, type Vista,
 } from "../store/useBeamStore";
-import { useColumnStore } from "../store/useColumnStore";
+import { configColumnasVigente, useColumnStore } from "../store/useColumnStore";
 import { useCimentacionStore, type ModeloCimentacion } from "../store/useCimentacionStore";
 import { useMuroStore } from "../store/useMuroStore";
+import { useLosaStore } from "../store/useLosaStore";
+import { useAlbanileriaStore } from "../store/useAlbanileriaStore";
+import { useEscaleraStore } from "../store/useEscaleraStore";
 import { escritorio } from "../store/vistaPanel";
-import { modoDisponible } from "./funciones";
+import { ARMADO_APAGADO, FUNCIONES, modoDisponible } from "./funciones";
+import { modoDelSistema, sistemasColumna } from "./sistemaProyecto";
+import { gruposPisosVigentes } from "./pisosEtabs";
 import type { ModoDiseno } from "../types/beamDTO";
 
 const VERSION = 1;
@@ -18,7 +23,7 @@ const FILTRO = { nombre: "Proyecto de STRUCTURAL DESIGN", extensiones: ["sdproj"
 
 /** Lo que define el proyecto en cada store. */
 const CLAVES_VIGAS = [
-  "config", "gruposPisos", "gruposEjes", "ediciones", "edicionesEstribos", "armadoFijo", "ignoradas", "casosDeflexion", "offsetsApoyos", "seccionesExcluidas",
+  "config", "gruposPisos", "gruposEjes", "ediciones", "edicionesEstribos", "montajeApagado", "armadoFijo", "ignoradas", "casosDeflexion", "offsetsApoyos", "seccionesExcluidas",
   "resumen", "modoDiseno", "filtroNiveles", "vistaDetalle", "vistas", "vistaActiva",
   "nivel", "ejeElevacion", "visible",
 ] as const;
@@ -37,10 +42,14 @@ function contenido(): string {
   return JSON.stringify({
     tipo: TIPO, version: VERSION, guardado: new Date().toISOString(),
     edificio: b.edificioOriginal,
-    vigas: elegir(b, CLAVES_VIGAS),
+    // En escaleras solo está abierto su detallador: se guardan las vistas que había antes de entrar
+    vigas: { ...elegir(b, CLAVES_VIGAS), ...(b.modoDiseno === "escaleras" && !b.vistas.length ? { vistas: b.vistasGuardadas } : {}) },
     columnas: elegir(c, CLAVES_COLUMNAS),
     muros: elegir(m, CLAVES_MUROS),
-    cimentacion: (({ zapatas, vigas, seccionesZapata, seccionesViga, config }) => ({ zapatas, vigas, seccionesZapata, seccionesViga, config }))(useCimentacionStore.getState()),
+    cimentacion: (({ zapatas, vigas, seccionesZapata, seccionesViga, config, edificioCim }) => ({ zapatas, vigas, seccionesZapata, seccionesViga, config, edificioCim }))(useCimentacionStore.getState()),
+    losas: (({ niveles, secciones, config, tipicos }) => ({ niveles, secciones, config, tipicos }))(useLosaStore.getState()),
+    albanileria: (({ config, ajustes, areas, linderos, clases }) => ({ config, ajustes, areas, linderos, clases }))(useAlbanileriaStore.getState()),
+    escaleras: (({ escaleras, config, plano }) => ({ escaleras, config, plano }))(useEscaleraStore.getState()),
     abierto: { viga: b.detalladoAbierto ? b.vigaActiva : null, columna: b.columnaAbierta ? c.columnaActiva : null, muro: m.muroActivo, pestana: b.pestanaIzq },
     ventanas: escritorio.guardar(),
   });
@@ -67,6 +76,9 @@ export async function restaurarProyecto(texto: string, ruta: string): Promise<vo
     tipo?: string; version?: number; edificio?: ReturnType<typeof useBeamStore.getState>["edificioOriginal"];
     vigas?: Record<string, unknown>; columnas?: Record<string, unknown>; muros?: Record<string, unknown>;
     cimentacion?: Partial<ModeloCimentacion>;
+    losas?: Parameters<ReturnType<typeof useLosaStore.getState>["cargar"]>[0];
+    albanileria?: Parameters<ReturnType<typeof useAlbanileriaStore.getState>["cargar"]>[0];
+    escaleras?: Parameters<ReturnType<typeof useEscaleraStore.getState>["cargar"]>[0];
     abierto?: { viga: string | null; columna: string | null; muro?: string | null; pestana: string }; ventanas?: unknown;
   };
   try { d = JSON.parse(texto) as typeof d; } catch { throw new Error("el archivo no es un proyecto válido"); }
@@ -78,9 +90,9 @@ export async function restaurarProyecto(texto: string, ruta: string): Promise<vo
     const col = useColumnStore.getState();
     col.reiniciar();
     useColumnStore.setState({ ...d.columnas, disenos: {}, columnaActiva: null } as Partial<typeof col>);
-    if (d.muros) {
-      useMuroStore.setState({ ...d.muros, resultados: {}, pendiente: {}, errores: {}, historial: {} } as Partial<ReturnType<typeof useMuroStore.getState>>);
-    }
+    useColumnStore.setState((s) => ({ config: configColumnasVigente({ ...s.config }) }));
+    useMuroStore.getState().reiniciar();
+    if (d.muros) useMuroStore.setState({ ...d.muros } as Partial<ReturnType<typeof useMuroStore.getState>>);
     const excluidas = (d.vigas.seccionesExcluidas as string[] | undefined) ?? [];
     const { filtroElementos, transparencia3D, armado3D, ...vigas } = d.vigas as Record<string, unknown> & {
       filtroElementos?: FiltroElementos; transparencia3D?: boolean; armado3D?: { vigas: boolean; columnas: boolean };
@@ -90,48 +102,68 @@ export async function restaurarProyecto(texto: string, ruta: string): Promise<vo
       ...(armado3D ? { armadoVigas: armado3D.vigas, armadoColumnas: armado3D.columnas } : {}),
     };
     if (Array.isArray(vigas.vistas)) {
-      vigas.vistas = (vigas.vistas as Vista[]).map((v) => ({ ...v, visible: { ...VISIBLE_INICIAL, ...viejo, ...v.visible } }));
+      vigas.vistas = (vigas.vistas as Vista[]).map((v) => ({ ...v, visible: { ...VISIBLE_INICIAL, ...viejo, ...v.visible, ...ARMADO_APAGADO } }));
     }
-    // Un proyecto guardado en un modo en desarrollo apagado se abre en vigas
-    if (typeof vigas.modoDiseno === "string" && !modoDisponible(vigas.modoDiseno as ModoDiseno)) vigas.modoDiseno = "vigas";
+    // Un proyecto guardado en un módulo apagado se abre en vigas, sin las ventanas de ese módulo
+    const modoApagado = typeof vigas.modoDiseno === "string" && !modoDisponible(vigas.modoDiseno as ModoDiseno);
+    const sistemas = (vigas.config ?? useBeamStore.getState().config) as Parameters<typeof modoDelSistema>[1];
+    useColumnStore.setState((s) => ({ config: { ...s.config, ...sistemasColumna(sistemas) } }));
+    if (typeof vigas.modoDiseno === "string" && (!modoDisponible(vigas.modoDiseno as ModoDiseno) || !modoDelSistema(vigas.modoDiseno as ModoDiseno, sistemas))) vigas.modoDiseno = "vigas";
+    // Sin «Proyecto E.060 (2026)»: un proyecto guardado con él se abre con la E.060 (2009)
+    const cfg = vigas.config as { armado?: { norma_e060?: string } } | undefined;
+    if (!FUNCIONES.proyectoE060 && cfg?.armado?.norma_e060 === "2019") cfg.armado.norma_e060 = "2009";
+    const enEscaleras = vigas.modoDiseno === "escaleras";      // se entra al final, con las vistas ya puestas
+    if (enEscaleras) vigas.modoDiseno = "vigas";
     useBeamStore.setState({
-      casosDeflexion: {}, armadoFijo: {},
+      casosDeflexion: {}, armadoFijo: {}, montajeApagado: {},
       ...vigas,
       edificioOriginal: d.edificio, edificio: filtrarEdificioPorSecciones(d.edificio, new Set(excluidas)),
+      // Proyectos sin pisos típicos elegidos: los de ETABS
+      gruposPisos: gruposPisosVigentes(d.edificio, (vigas.gruposPisos as Record<string, string> | undefined) ?? {}),
       disenos: {}, historial: {}, vigaActiva: null, vigaHover: null, detalladoAbierto: false, columnaAbierta: false, pestanaIzq: "planta",
       elementoActivo: null, columnaMovil: null, modal: null,
       proyecto: { ruta: window.structuralBeam ? ruta : null, nombre: nombreDeRuta(ruta), cambios: false },
       mensaje: `Proyecto abierto: ${nombreDeRuta(ruta)}`,
     } as Partial<ReturnType<typeof useBeamStore.getState>>);
-    if (d.ventanas) escritorio.restaurar(d.ventanas);
+    if (d.ventanas && !enEscaleras && !modoApagado) escritorio.restaurar(d.ventanas);
     useCimentacionStore.getState().cargar(d.cimentacion);
+    useLosaStore.getState().cargar(d.losas);
+    useAlbanileriaStore.getState().cargar(d.albanileria);
+    useEscaleraStore.getState().cargar(d.escaleras);
+    if (enEscaleras) useBeamStore.getState().aplicarModoDiseno("escaleras");
   } finally {
     restaurando = false;
   }
   if (d.abierto?.viga) await useBeamStore.getState().seleccionarViga(d.abierto.viga);
-  if (d.abierto?.columna) await useBeamStore.getState().abrirColumna(d.abierto.columna);
-  if (d.abierto?.muro) await useMuroStore.getState().seleccionar(d.abierto.muro);
+  if (FUNCIONES.columnas && d.abierto?.columna) await useBeamStore.getState().abrirColumna(d.abierto.columna);
+  if (FUNCIONES.placas && d.abierto?.muro) await useMuroStore.getState().seleccionar(d.abierto.muro);
   useBeamStore.setState((s) => ({ proyecto: { ...s.proyecto, cambios: false } }));
 }
 
+/** Antes de reemplazar el proyecto (abrir otro, importar, cargar el ejemplo): si hay cambios sin guardar, se confirma. */
+export const confirmarDescartar = (accion: string): boolean =>
+  !useBeamStore.getState().proyecto.cambios || window.confirm(`Hay cambios sin guardar en este proyecto. ¿${accion} y perderlos?`);
+
 export async function abrirProyecto(): Promise<void> {
-  const b = useBeamStore.getState();
-  if (b.proyecto.cambios && !window.confirm("Hay cambios sin guardar en este proyecto. ¿Abrir otro y perderlos?")) return;
+  if (!confirmarDescartar("Abrir otro")) return;
   try {
     const a = await backend.abrirArchivo(FILTRO);
     if (a) await restaurarProyecto(a.contenido, a.ruta);
   } catch (e) {
-    b.setMensaje(`No se pudo abrir el proyecto: ${e instanceof Error ? e.message : String(e)}`);
+    useBeamStore.getState().setMensaje(`No se pudo abrir el proyecto: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
 // Cualquier cambio de lo que se guarda deja el proyecto «sin guardar»
 const marcar = () => { if (!restaurando && !useBeamStore.getState().proyecto.cambios) useBeamStore.setState((s) => ({ proyecto: { ...s.proyecto, cambios: true } })); };
 useBeamStore.subscribe((s, p) => {
-  if (s.ediciones !== p.ediciones || s.edicionesEstribos !== p.edicionesEstribos || s.armadoFijo !== p.armadoFijo || s.ignoradas !== p.ignoradas || s.casosDeflexion !== p.casosDeflexion || s.offsetsApoyos !== p.offsetsApoyos
+  if (s.ediciones !== p.ediciones || s.edicionesEstribos !== p.edicionesEstribos || s.montajeApagado !== p.montajeApagado || s.armadoFijo !== p.armadoFijo || s.ignoradas !== p.ignoradas || s.casosDeflexion !== p.casosDeflexion || s.offsetsApoyos !== p.offsetsApoyos
     || s.config !== p.config || s.gruposPisos !== p.gruposPisos || s.gruposEjes !== p.gruposEjes || s.seccionesExcluidas !== p.seccionesExcluidas) marcar();
 });
 useColumnStore.subscribe((s, p) => { if (s.ediciones !== p.ediciones || s.ignoradas !== p.ignoradas || s.config !== p.config) marcar(); });
 useMuroStore.subscribe((s, p) => { if (s.secciones !== p.secciones || s.cargas !== p.cargas || s.opciones !== p.opciones || s.materiales !== p.materiales) marcar(); });
 useCimentacionStore.subscribe((s, p) => { if (s.zapatas !== p.zapatas || s.vigas !== p.vigas || s.seccionesZapata !== p.seccionesZapata || s.seccionesViga !== p.seccionesViga || s.config !== p.config) marcar(); });
-useBeamStore.subscribe((s, p) => { if (!restaurando && s.edificioOriginal !== p.edificioOriginal) useCimentacionStore.getState().reiniciar(); });
+useLosaStore.subscribe((s, p) => { if (s.niveles !== p.niveles || s.secciones !== p.secciones || s.config !== p.config || s.tipicos !== p.tipicos) marcar(); });
+useAlbanileriaStore.subscribe((s, p) => { if (s.config !== p.config || s.ajustes !== p.ajustes || s.areas !== p.areas || s.linderos !== p.linderos || s.clases !== p.clases) marcar(); });
+useEscaleraStore.subscribe((s, p) => { if (s.escaleras !== p.escaleras || s.config !== p.config || s.plano !== p.plano) marcar(); });
+useBeamStore.subscribe((s, p) => { if (!restaurando && s.edificioOriginal !== p.edificioOriginal) { useCimentacionStore.getState().reiniciar(); useLosaStore.getState().reiniciar(); useAlbanileriaStore.getState().reiniciar(); useMuroStore.getState().reiniciar(); } });

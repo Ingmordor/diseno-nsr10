@@ -5,45 +5,82 @@
 // Mismo estilo que el cuadro de columnas: título, acero y concreto arriba, centrados; la sección con su concreto,
 // límites de los elementos de borde, estribos, grapas, acero horizontal del alma y barras; cotas de las longitudes
 // (parciales y total) abajo y a la derecha; el armado de cada elemento de borde y la malla de cada paño con la notación
-// de los planos de detalle: el borde con sus barras y sus estribos (□) y grapas (⊐) con su distribución, la malla
-// vertical señalada con círculos en sus barras y la horizontal con una flecha. Sin cotas de separación ni ayudas de la vista.
+// de los planos de detalle: el borde con sus barras y sus estribos (□) y grapas (◁) con su distribución (compositor
+// común, lib/rotuloArmado.ts), la malla vertical señalada con círculos en sus barras y la horizontal con una flecha, el
+// texto al lado del final de su guía. Ningún rótulo se monta sobre otro texto, una cota o una guía (anchos reales de
+// ROMANS). Sin cotas de separación ni ayudas de la vista.
 import { formatoCota } from "./geometria";
 import { mallaHorizontal } from "./mallaHorizontalMuro";
-import { diametroCm, piezasDeZona } from "./piezasMuro";
+import { D_GRAPA_ALMA, diametroCm, piezasAlma, piezasDeZona, sGrapasAlma } from "./piezasMuro";
 import type { P2 } from "./piezasTransversales";
+import type { AchuradoPlano } from "./patronesAchurado";
 import type { PanelMuro, SeccionMuro, ZonaBordeMuro } from "../types/muroDTO";
 import { NIVEL_DIBUJO, recMallaVertical, tramosMalla } from "../store/useMuroStore";
+import { anchoRomans } from "./fuenteRomans";
+import { anchoRotulo, componerRotulo, partesEstribos, rotuloEnPlano, type CajaRotulo, type ParteRotulo } from "./rotuloArmado";
 
-/** Capas lógicas del plano: las mismas claves del diálogo «Exportar a AutoCAD» (motor: CLAVES_CAPA). */
-export type CapaPlano = "concreto" | "acero" | "cotas" | "rotulos" | "titulos";
+/** Capas lógicas del plano: las mismas claves del diálogo «Exportar a AutoCAD» (lib/estiloAutocad.ts; motor: CLAVES_CAPA).
+ *  Cada cosa va en su capa y toma de ella su color, tipo de línea y grosor. */
+/** Material de un relleno de la vista app (sin él, el de su capa). */
+export type MaterialRelleno = "concreto" | "ladrillo" | "sobrecimiento" | "cimiento";
+export type CapaPlano = "concreto" | "acero" | "cotas" | "texto_cotas" | "rotulos" | "titulos" | "estribos" | "eje" | "terreno" | "cuadro"
+  | "ejes_planta" | "columnas_planta" | "vigas_planta" | "nombres_vigas" | "nervaduras" | "zapatas" | "vigas_cimentacion" | "texto_cimentacion"
+  | "albanileria" | "acero_planta";
 /** Qué es cada trazo: solo la vista lo usa para dar el color de las secciones de la app; el plano va por capas. */
 export type RolTrazo = "contorno" | "limite" | "estribo" | "estriboComp" | "grapa" | "horizontal" | "guia" | "simbolo" | "barra";
 
-/** Color propio de un trazo, barra o texto (si no, el de su capa): barras por diámetro, acero inferior / superior. */
+/** Color propio de un trazo, barra o texto (si no, el de su capa): el césped del pórtico, y en la vista «Armado» de
+ *  losas el acero superior (rojo) e inferior (azul). */
 export type ColorPlano = "rojo" | "azul" | "verde" | "magenta";
 /** Índice ACI de AutoCAD y token de la vista de cada color. */
 export const COLORES_PLANO: Record<ColorPlano, { aci: number; css: string }> = {
   rojo: { aci: 1, css: "var(--sb-acero-rojo)" }, azul: { aci: 5, css: "var(--sb-acero-azul)" },
   verde: { aci: 3, css: "var(--sb-acero-verde)" }, magenta: { aci: 6, css: "var(--sb-acero-magenta)" },
 };
-/** Color de una barra por su diámetro, como en los planos de detalle: 1/2" verde, 5/8" rojo, 3/4" azul, 1" magenta. */
-export function colorDiametro(d: string): ColorPlano | undefined {
-  return ({ '1/2"': "verde", '5/8"': "rojo", '3/4"': "azul", '1"': "magenta" } as Record<string, ColorPlano>)[d.replace(/^Ø/, "").trim()];
-}
 
 /** `grosor`: diámetro de la barra (m) en los trazos de acero; solo lo usa la vista (en el plano, el grosor es el de la capa). */
 export interface TrazoPlano { capa: CapaPlano; rol: RolTrazo; puntos: P2[]; cerrado: boolean; segmentado: boolean; grosor?: number; color?: ColorPlano }
 export interface BarraPlano { c: P2; r: number; color?: ColorPlano }
 /** «centro»: x al centro e y al medio del texto; «izq» / «der»: x al borde izquierdo / derecho e y en la línea base. */
 export interface TextoPlano {
-  capa: CapaPlano; texto: string; p: P2; altura: "titulo" | "texto"; alinear: "centro" | "izq" | "der"; giro?: number; color?: ColorPlano;
+  capa: CapaPlano; texto: string; p: P2; altura: "titulo" | "subtitulo" | "texto" | "acero"; alinear: "centro" | "izq" | "der"; giro?: number; color?: ColorPlano;
+  /** Subrayado (%%U en AutoCAD): títulos de vigas y «SECCIÓN-A». */
+  subrayado?: boolean;
   /** Título, acero total o f'c de la pieza: en el cuadro de placas no se dibuja (lo dan la fila NIVEL, la columna f'c y
    *  los rótulos de cada borde). */
   encabezado?: boolean;
+  /** Dato que se cambia en el dibujo (vista app): su valor va en azul y al pulsarlo se edita. */
+  edita?: EditaPlano;
 }
+/** Un dato del elemento que se edita sobre su cota o su texto: `clave` lo identifica (la vista sabe qué cambiar) y
+ *  `valor` es lo que mide o marca hoy (m). AutoCAD no lo usa. */
+export interface EditaPlano { clave: string; valor: number }
 /** Cota nativa: horizontal (mide a→b en x, línea en y = pos) o vertical (mide a→b en y, línea en x = pos); `ref`: la
- *  coordenada del objeto acotado (de ese lado salen las líneas auxiliares). El texto va por fuera: abajo o a la derecha. */
-export interface CotaPlano { vertical: boolean; a: number; b: number; pos: number; ref: number; texto: string }
+ *  coordenada del objeto acotado (de ese lado salen las líneas auxiliares). El texto va por fuera: abajo o a la derecha;
+ *  `arriba`: el texto de una horizontal sobre su línea (cotas de bastones superiores, como el plano de vigas).
+ *  Alineada (escaleras: garganta y anclajes en la rampa): mide de `p1` a `p2`, con su línea a `sep` m del segmento, a la
+ *  izquierda de p1→p2 (negativo: a la derecha; 0: sobre él); el texto, sobre la línea o, con `tp`, centrado en ese punto de
+ *  su prolongación (una medida corta dentro del concreto, como la garganta). Lo demás no se usa. */
+export interface CotaPlano {
+  vertical: boolean; a: number; b: number; pos: number; ref: number; texto: string; arriba?: boolean; p1?: P2; p2?: P2; sep?: number; tp?: P2;
+  /** Cota de un elemento o de su acero (sección, zapata, bastones): texto a H_ACERO. Sin ella, la de la planta (ejes). */
+  detalle?: boolean;
+  /** Dato que se cambia en el dibujo (vista app): el texto de la cota va en azul y al pulsarlo se edita. */
+  edita?: EditaPlano;
+}
+
+/** Línea de una cota alineada: sus extremos, el vector a lo largo (u), su normal (n, hacia donde va el texto) y el ángulo
+ *  del texto (°). Siempre se lee de izquierda a derecha (de abajo arriba si es vertical). Motor: cota_alineada_cad. */
+export function lineaCotaAlineada(c: CotaPlano): { a: P2; b: P2; u: P2; n: P2; giro: number; lado: number } {
+  const [p1, p2] = [c.p1!, c.p2!], L = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) || 1;
+  const u0: P2 = [(p2[0] - p1[0]) / L, (p2[1] - p1[1]) / L], n0: P2 = [-u0[1], u0[0]], s = c.sep ?? 0;
+  const a: P2 = [p1[0] + n0[0] * s, p1[1] + n0[1] * s], b: P2 = [p2[0] + n0[0] * s, p2[1] + n0[1] * s];
+  const invertir = u0[0] < -1e-9 || (Math.abs(u0[0]) <= 1e-9 && u0[1] < 0);
+  const u: P2 = invertir ? [-u0[0], -u0[1]] : u0, n: P2 = [-u[1], u[0]];
+  // `lado`: de qué lado de la línea (según n) queda lo acotado: hacia allí van las líneas auxiliares
+  const lado = s === 0 ? -1 : Math.sign(-(n0[0] * s) * n[0] - (n0[1] * s) * n[1]) || -1;
+  return { a: invertir ? b : a, b: invertir ? a : b, u, n, giro: (Math.atan2(u[1], u[0]) * 180) / Math.PI, lado };
+}
 
 export interface PlanoMuro {
   nombre: string;
@@ -51,6 +88,10 @@ export interface PlanoMuro {
   barras: BarraPlano[];
   textos: TextoPlano[];
   cotas: CotaPlano[];
+  /** Zonas achuradas con patrones de AutoCAD (terreno, solado, rellenos, concreto cortado): lib/patronesAchurado.ts. */
+  achurados?: AchuradoPlano[];
+  /** Solo la vista app: el relleno de un muro unido (sus paños juntos, una sola figura, sin borde); AutoCAD no lo dibuja. */
+  rellenos?: { capa: CapaPlano; contornos: P2[][]; material?: MaterialRelleno }[];
   /** Caja que ocupa todo el plano (m): x0, y0, x1, y1. */
   caja: [number, number, number, number];
   /** Factor de textos y cotas respecto de los de una sección de muro (1:25); una zapata (1:50) usa 2. */
@@ -61,12 +102,22 @@ export interface PlanoMuro {
 
 /** Alturas de texto por defecto del plano (m), las del motor (H_TXT_TITULO, H_TXT_GEN, H_TXT_DIM). */
 export const H_TITULO = 0.095, H_TEXTO = 0.045, H_COTA = 0.045;
+/** «SECCIÓN-A» de los cortes de vigas: 1.4 veces el texto (motor: H_TXT_GEN * 1.4). */
+export const H_SUBTITULO = 0.063;
+/** Rótulos de acero y estribos, datos de diseño (zapatas) y cotas de los elementos: 3/4 del texto (motor: H_TXT_ACERO). */
+export const H_ACERO = 0.034;
+/** Altura de cada tipo de texto (m, a escala 1). */
+export const ALTURA_TEXTO: Record<TextoPlano["altura"], number> = { titulo: H_TITULO, subtitulo: H_SUBTITULO, texto: H_TEXTO, acero: H_ACERO };
+/** Altura del texto de una cota (m, a escala 1). */
+export const alturaCota = (c: Pick<CotaPlano, "detalle">): number => (c.detalle ? H_ACERO : H_COTA);
 /** Marca oblicua de las cotas (m): ArrowheadSize del motor. */
 export const MARCA_COTA = 0.025;
 /** Líneas auxiliares de las cotas (m): hacia el objeto desde la línea de cota y hacia afuera (motor: 0.040 y 0.025). */
 export const AUX_ADENTRO = 0.04, AUX_AFUERA = 0.025;
 /** Trazo segmentado (HIDDEN a escala 0.15 en el motor): trazo y espacio (m). */
 export const TRAZO_SEGMENTADO: [number, number] = [0.0953, 0.0476];
+/** Eje de la viga (DASHED a escala 0.40 en el motor, como dibujar_eje_viga): trazo y espacio (m). */
+export const TRAZO_EJE: [number, number] = [0.508, 0.1016];
 
 const SEP_COTA = 0.12;          // de la sección a la primera fila de cotas (como cotas_seccion del motor)
 const FILA_COTA = 0.15;         // entre filas de cotas
@@ -74,10 +125,14 @@ const FILA_COTA = 0.15;         // entre filas de cotas
 export const SEP_COTA_PLANO = SEP_COTA, FILA_COTA_PLANO = FILA_COTA;
 const INTERLINEA = 0.15;        // entre las líneas del título (como el cuadro de columnas)
 const INTERLINEA_ROTULO = 0.075;
-const ANCHO_CAR = 0.62;         // ancho medio de un carácter respecto de su altura (estimación del motor)
-const R_BARRA_MIN = 0.006;      // radio mínimo de una barra dibujada (motor: circulo_cad)
+// Rótulos de las mallas (m): la guía sale CERCA de la cara de un hueco, el texto empieza a SEP_GUIA del final de su guía
+// y, si choca, se aleja de a PASO_FILA. Aire alrededor de cada texto (entre textos) y de una guía ajena (no se confunde)
+const CERCA = 0.07, SEP_GUIA = 0.02, PASO_FILA = 0.09, AIRE_TEXTO = 0.015, AIRE_GUIA = 0.04;
+/** Texto de una cota: a esta distancia de su línea (TextPosition del motor; la vista: TEXTO_COTA). */
+const TEXTO_COTA = 0.035;
+export const R_BARRA_MIN = 0.006;      // radio mínimo de una barra dibujada (motor: circulo_cad)
 
-const ancho = (t: string, h = H_TEXTO) => t.length * h * ANCHO_CAR;
+const ancho = (t: string, h = H_TEXTO) => anchoRomans(t, h);
 /** Texto con los caracteres que tienen las fuentes SHX de AutoCAD (romans.shx no trae «·» ni «²»). */
 const textoCad = (t: string) => t.replace(/ · /g, " - ").replace(/²/g, "2");
 const m = (v: number) => v / 100;
@@ -101,12 +156,10 @@ export function gruposBorde(sec: SeccionMuro): ZonaBordeMuro[][] {
   return [...out.values()];
 }
 
-/** Parte de una línea de rótulo: texto, un símbolo dibujado (la fuente del plano no los tiene: ▢ estribo cerrado,
- *  ◁ grapa, como el cuadro de columnas) o el punto del color de un diámetro. */
-export type ParteRotulo = string | { simbolo: "estribo" | "grapa" } | { punto: ColorPlano | undefined };
+export type { ParteRotulo } from "./rotuloArmado";
 
-/** Armado de un elemento de borde (una o varias zonas) en tres líneas, como los planos de detalle:
- *  «•10Ø3/4" + •6Ø5/8"» · «4▢+1◁ Ø3/8": 1@.05; R@.15» · «r = 4 cm». */
+/** Armado de un elemento de borde (una o varias zonas) en dos líneas, como los planos de detalle:
+ *  «10Ø3/4" + 6Ø5/8"» (un solo texto) · «4□+1◁Ø3/8":1@.05,rto@.15 c/ext.» (compositor común, lib/rotuloArmado.ts). */
 export function rotuloBorde(zs: ZonaBordeMuro[], sec: SeccionMuro): ParteRotulo[][] {
   const ids = new Set(zs.map((z) => z.id));
   const porD = new Map<string, number>();
@@ -114,20 +167,25 @@ export function rotuloBorde(zs: ZonaBordeMuro[], sec: SeccionMuro): ParteRotulo[
   const pz = zs.flatMap((z) => piezasDeZona(z, sec));
   const nE = pz.filter((q) => q.tipo === "E").length, nG = pz.filter((q) => q.tipo === "G").length;
   const z0 = zs[0], d = z0.d_estribo ?? '3/8"';
-  const l1: ParteRotulo[] = [...porD.entries()].sort((a, b) => diametroCm(b[0]) - diametroCm(a[0]))
-    .flatMap(([dd, n], k) => [...(k ? [" + "] : []), { punto: colorDiametro(dd) }, `${n}Ø${dd}`]);
-  const l2: ParteRotulo[] = [`${nE}`, { simbolo: "estribo" }];
-  if (nG) l2.push(`+${nG}`, { simbolo: "grapa" });
-  l2.push(` Ø${d}: 1@.05; R${sep(Math.min(...zs.map((z) => z.s_estribo ?? 12.5)))}`);
-  return [l1.length ? l1 : [`Ø${z0.d}`], l2];
+  const l1 = [...porD.entries()].sort((a, b) => diametroCm(b[0]) - diametroCm(a[0])).map(([dd, n]) => `${n}Ø${dd}`).join(" + ");
+  const l2 = partesEstribos(nE, nG, `Ø${d}:1@.05,rto${sep(Math.min(...zs.map((z) => z.s_estribo ?? 12.5)))} c/ext.`);
+  return [[l1 || `Ø${z0.d}`], l2];
 }
 
 type Lado = "arriba" | "abajo" | "izq" | "der";
 /** Lo que señala un rótulo: un punto dentro del elemento de borde, las barras verticales de la malla (con círculos) o el
  *  acero horizontal (con una flecha). */
 export type ObjetivoRotulo = { tipo: "punto"; p: P2 } | { tipo: "circulos"; ps: P2[]; r: number } | { tipo: "flecha"; p: P2 };
-/** `cerca`: el rótulo va junto a su paño, en el hueco de la sección (malla de un alma con un lado libre hacia adentro). */
-export interface RotuloArmado { lado: Lado; ancla: P2; lineas: ParteRotulo[][]; objetivo: ObjetivoRotulo; cerca?: boolean }
+/** Dónde puede señalar el rótulo de una malla: el punto de la cara del paño de donde sale su guía y lo que señala;
+ *  `lado`: sale por la otra cara (si en la suya no hay lugar). */
+export interface OpcionRotulo { ancla: P2; objetivo: ObjetivoRotulo; lado?: Lado }
+/** `cerca`: el rótulo va junto a su paño, en el hueco de la sección (malla de un alma con un lado libre hacia adentro).
+ *  `opciones` (mallas): otras barras del mismo tramo, de la preferida a la menos, para que su texto y su guía no choquen;
+ *  `tramo`: las dos mallas de un tramo se acomodan juntas. */
+export interface RotuloArmado { lado: Lado; ancla: P2; lineas: ParteRotulo[][]; objetivo: ObjetivoRotulo; cerca?: boolean; opciones?: OpcionRotulo[]; tramo?: string }
+
+// Fracción del tramo donde se prefiere señalar la malla vertical y la horizontal, y las demás en orden
+const FRAC_V = [0.38, 0.28, 0.48, 0.18, 0.58, 0.68, 0.12, 0.78, 0.88], FRAC_H = [0.66, 0.76, 0.56, 0.86, 0.46, 0.36, 0.9, 0.26, 0.14];
 
 /** Rótulos del armado de la sección (cm): cada elemento de borde y, en cada tramo del alma, la malla vertical y la
  *  horizontal, con el lado de la sección por donde salen. */
@@ -151,7 +209,14 @@ export function rotulosArmado(sec: SeccionMuro, fc: number, fy: number): RotuloA
     const cx = z.poligono.reduce((a, q) => a + q[0], 0) / z.poligono.length, cy = z.poligono.reduce((a, q) => a + q[1], 0) / z.poligono.length;
     const xs = zs.flatMap((q) => q.poligono.map((r) => r[0])), ys = zs.flatMap((q) => q.poligono.map((r) => r[1]));
     const gx = (Math.min(...xs) + Math.max(...xs)) / 2, gy = (Math.min(...ys) + Math.max(...ys)) / 2;
-    out.push({ lado: ladoDe(horiz(pan), gx, gy), ancla: [gx, gy], lineas: rotuloBorde(zs, sec), objetivo: { tipo: "punto", p: [cx, cy] } });
+    // El lado más cercano por donde el borde sale de la sección (desde su zona) sin atravesar otro muro: el extremo libre
+    // de un alma sale por su punta, no por el costado de toda la sección; a igual distancia, el de su paño
+    const lejos = 1e4, libre = (b: P2) => sec.poligonos.reduce((n, pg) => n + pg.filter((q, i) => segmentosSeCruzan([cx, cy], b, q as P2, pg[(i + 1) % pg.length] as P2)).length, 0) <= 1;
+    const salidas: [Lado, number, P2][] = [["arriba", y1S - Math.max(...ys), [cx, lejos]], ["abajo", Math.min(...ys) - y0S, [cx, -lejos]],
+      ["izq", Math.min(...xs) - x0S, [-lejos, cy]], ["der", x1S - Math.max(...xs), [lejos, cy]]];
+    const propio = ladoDe(horiz(pan), gx, gy);
+    const lado = salidas.filter(([, , b]) => libre(b)).sort((p, q) => Math.round(p[1]) - Math.round(q[1]) || Number(q[0] === propio) - Number(p[0] === propio))[0]?.[0] ?? propio;
+    out.push({ lado, ancla: [gx, gy], lineas: rotuloBorde(zs, sec), objetivo: { tipo: "punto", p: [cx, cy] } });
   });
   const mh = mallaHorizontal(sec, fc, fy);
   sec.paneles.forEach((p) => {
@@ -170,28 +235,46 @@ export function rotulosArmado(sec: SeccionMuro, fc: number, fy: number): RotuloA
       // Malla vertical: una barra en cada cara, con su separación real; su rótulo sale por el lado opuesto al de la
       // horizontal, como los planos de detalle
       const opuesto: Record<Lado, Lado> = { arriba: "abajo", abajo: "arriba", izq: "der", der: "izq" };
-      const sV = t.pos.reduce((m, q) => (Math.abs(q - (t.u + 0.38 * (t.v - t.u))) < Math.abs(m - (t.u + 0.38 * (t.v - t.u))) ? q : m), t.pos[0]);
       const real = t.pos.length > 1 ? (t.pos[t.pos.length - 1] - t.pos[0]) / (t.pos.length - 1) : p.s_malla_v ?? 20;
-      out.push({
-        lado: cerca ? lado : opuesto[lado], ancla: xy(sV, (cerca ? sgn : -sgn) * p.t / 2), cerca, lineas: [[`Ø${p.d_malla_v ?? '3/8"'}${sep(Math.round(real * 2) / 2)}`]],
-        objetivo: { tipo: "circulos", ps: (cort >= 2 ? [oV, -oV] : [0]).map((o) => xy(sV, o)), r: diametroCm(p.d_malla_v ?? '3/8"') / 2 + 2 },
-      });
+      const rV = diametroCm(p.d_malla_v ?? '3/8"') / 2 + 2;
+      const barraV = (f: number) => t.pos.reduce((m, q) => (Math.abs(q - (t.u + f * (t.v - t.u))) < Math.abs(m - (t.u + f * (t.v - t.u))) ? q : m), t.pos[0]);
+      // Opciones: las barras del tramo por su cara y, si no está en un hueco, por la otra (el plano decide)
+      const caras = cerca ? [1] : [1, -1];
+      const opV: OpcionRotulo[] = caras.flatMap((c) => [...new Set(FRAC_V.map(barraV))].map((sV): OpcionRotulo => ({
+        ancla: xy(sV, c * (cerca ? sgn : -sgn) * p.t / 2), objetivo: { tipo: "circulos", ps: (cort >= 2 ? [oV, -oV] : [0]).map((o) => xy(sV, o)), r: rV },
+        ...(c < 0 ? { lado } : {}),
+      })));
+      const tramo = `${p.id}:${Math.round(t.u)}`;
+      out.push({ lado: cerca ? lado : opuesto[lado], ...opV[0], cerca, lineas: [[`Ø${p.d_malla_v ?? '3/8"'}${sep(Math.round(real * 2) / 2)}`]], opciones: opV, tramo });
       // Malla horizontal: la barra de la cara del rótulo, señalada con una flecha
-      const sH = t.u + 0.66 * (t.v - t.u);
       const barras = mh.filter((b) => b.panel === p.id).map((b) => b.puntos.map(([x, y]) => [(x - p.x1) * ux + (y - p.y1) * uy, (x - p.x1) * nx + (y - p.y1) * ny] as P2));
-      let oH: number | null = null;
-      for (const b of barras) {
-        for (let k = 0; k + 1 < b.length; k++) {
-          const [s1, o1] = b[k], [s2, o2] = b[k + 1];
-          if ((s1 - sH) * (s2 - sH) > 0 || Math.abs(s2 - s1) < 1e-6) continue;
-          const o = o1 + ((o2 - o1) * (sH - s1)) / (s2 - s1);
-          if (oH === null || o * sgn > oH * sgn) oH = o;
+      const barraH = (sH: number, sgn: number): number | null => {
+        let oH: number | null = null;
+        for (const b of barras) {
+          for (let k = 0; k + 1 < b.length; k++) {
+            const [s1, o1] = b[k], [s2, o2] = b[k + 1];
+            if ((s1 - sH) * (s2 - sH) > 0 || Math.abs(s2 - s1) < 1e-6) continue;
+            const o = o1 + ((o2 - o1) * (sH - s1)) / (s2 - s1);
+            if (oH === null || o * sgn > oH * sgn) oH = o;
+          }
         }
+        return oH;
+      };
+      const opH: OpcionRotulo[] = caras.flatMap((c) => FRAC_H.map((f): OpcionRotulo => {
+        const sH = t.u + f * (t.v - t.u);
+        return { ancla: xy(sH, c * sgn * p.t / 2), objetivo: { tipo: "flecha", p: xy(sH, barraH(sH, c * sgn) ?? 0) }, ...(c < 0 ? { lado: opuesto[lado] } : {}) };
+      }));
+      out.push({ lado, ...opH[0], cerca, lineas: [[`Ø${p.d_malla_h ?? '3/8"'}${sep(p.s_malla_h ?? 20)}`]], opciones: opH, tramo });
+      // Grapas del alma (11.10.9): su propio rótulo, con flecha a una grapa del tramo, del mismo lado que la horizontal
+      const gA = p.grapas_alma ?? "ninguna", conGrapa = (i: number) => gA === "continuas" || i % 2 === 0;
+      const sGs = gA !== "ninguna" && cort >= 2 ? t.pos.filter((_, i) => conGrapa(i)) : [];
+      if (sGs.length) {
+        const cerca1 = (s: number) => sGs.reduce((m, q) => (Math.abs(q - s) < Math.abs(m - s) ? q : m), sGs[0]);
+        const opG: OpcionRotulo[] = caras.flatMap((c) => [...new Set(FRAC_H.map((f) => cerca1(t.u + f * (t.v - t.u))))].map((sG): OpcionRotulo => ({
+          ancla: xy(sG, c * sgn * p.t / 2), objetivo: { tipo: "flecha", p: xy(sG, 0) }, ...(c < 0 ? { lado: opuesto[lado] } : {}),
+        })));
+        out.push({ lado, ...opG[0], cerca, lineas: [[`grapas Ø${D_GRAPA_ALMA}${sep(sGrapasAlma(p))}${gA === "alternadas" ? " alternadas" : ""}`]], opciones: opG, tramo });
       }
-      out.push({
-        lado, ancla: xy(sH, sgn * p.t / 2), cerca, lineas: [[`Ø${p.d_malla_h ?? '3/8"'}${sep(p.s_malla_h ?? 20)}`]],
-        objetivo: { tipo: "flecha", p: xy(sH, oH ?? 0) },
-      });
     });
   });
   return out;
@@ -226,6 +309,37 @@ function dentroPoligono(pg: number[][], x: number, y: number): boolean {
     if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) d = !d;
   }
   return d;
+}
+
+// Geometría de los rótulos (m): cajas x0, y0, x1, y1 y segmentos
+const inflar = (c: CajaRotulo, a: number): CajaRotulo => [c[0] - a, c[1] - a, c[2] + a, c[3] + a];
+const solapan = (a: CajaRotulo, b: CajaRotulo) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+const orient = (a: P2, b: P2, c: P2) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+/** ¿Se cruzan los segmentos ab y cd (sin contar los que solo se tocan en un extremo)? */
+function segmentosSeCruzan(a: P2, b: P2, c: P2, d: P2): boolean {
+  return orient(a, b, c) * orient(a, b, d) < 0 && orient(c, d, a) * orient(c, d, b) < 0;
+}
+/** Distancia entre los segmentos ab y cd (0 si se cruzan). */
+function distanciaSegmentos(a: P2, b: P2, c: P2, d: P2): number {
+  if (segmentosSeCruzan(a, b, c, d)) return 0;
+  const aSeg = (p: P2, q: P2, r: P2) => {
+    const dx = r[0] - q[0], dy = r[1] - q[1], l2 = dx * dx + dy * dy;
+    const t = l2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((p[0] - q[0]) * dx + (p[1] - q[1]) * dy) / l2));
+    return Math.hypot(p[0] - q[0] - t * dx, p[1] - q[1] - t * dy);
+  };
+  return Math.min(aSeg(a, c, d), aSeg(b, c, d), aSeg(c, a, b), aSeg(d, a, b));
+}
+/** ¿El segmento ab pasa por la caja? */
+function segmentoCortaCaja(a: P2, b: P2, c: CajaRotulo): boolean {
+  const dentro = (p: P2) => p[0] > c[0] && p[0] < c[2] && p[1] > c[1] && p[1] < c[3];
+  if (dentro(a) || dentro(b)) return true;
+  const q: P2[] = [[c[0], c[1]], [c[2], c[1]], [c[2], c[3]], [c[0], c[3]]];
+  return q.some((p, i) => segmentosSeCruzan(a, b, p, q[(i + 1) % 4]));
+}
+/** ¿La caja toca el polígono (un lado la cruza o un punto de ella cae dentro)? */
+function cajaCortaPoligono(c: CajaRotulo, pg: P2[]): boolean {
+  if (pg.some((p, i) => segmentoCortaCaja(p, pg[(i + 1) % pg.length], c))) return true;
+  return ([[c[0], c[1]], [c[2], c[3]], [(c[0] + c[2]) / 2, (c[1] + c[3]) / 2]] as P2[]).some(([x, y]) => dentroPoligono(pg, x, y));
 }
 
 /** Distancia (cm) de un punto al contorno del concreto. */
@@ -271,8 +385,9 @@ export function planoMuro(sec: SeccionMuro, nombre: { label: string; nivel: stri
     capa: "acero", rol: p.tipo === "G" ? "grapa" : p.principal ? "estribo" : "estriboComp", puntos: p.puntos.map(aM), cerrado: false, segmentado: false,
     grosor: m(p.db),
   })));
+  piezasAlma(sec).forEach((p) => trazos.push({ capa: "acero", rol: "grapa", puntos: p.puntos.map(aM), cerrado: false, segmentado: false, grosor: m(p.db) }));
   mallaHorizontal(sec, fc, fy).forEach((b) => trazos.push({ capa: "acero", rol: "horizontal", puntos: b.puntos.map(aM), cerrado: false, segmentado: false, grosor: m(b.db) }));
-  sec.barras.forEach((b) => barras.push({ c: aM([b.x, b.y]), r: Math.max(R_BARRA_MIN, diametroCm(b.d) / 200), color: colorDiametro(b.d) }));
+  sec.barras.forEach((b) => barras.push({ c: aM([b.x, b.y]), r: Math.max(R_BARRA_MIN, diametroCm(b.d) / 200) }));
 
   // Cotas: longitudes parciales (elementos de borde y alma) y totales, abajo y a la derecha
   const horiz = (p: PanelMuro) => Math.abs(p.x2 - p.x1) >= Math.abs(p.y2 - p.y1);
@@ -286,129 +401,174 @@ export function planoMuro(sec: SeccionMuro, nombre: { label: string; nivel: stri
   const uy = unicos(cortesY.filter((v) => v >= ymin - 0.5 && v <= ymax + 0.5));
   const filaH = ux.length > 2 ? 1 : 0, filaV = uy.length > 2 ? 1 : 0;
   const yC = m(ymin) - SEP_COTA, xC = m(xmax) + SEP_COTA;
-  if (filaH) ux.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: m(x), b: m(ux[i + 1]), pos: yC, ref: m(ymin), texto: formatoCota(m(ux[i + 1] - x)) }));
-  cotas.push({ vertical: false, a: m(xmin), b: m(xmax), pos: yC - filaH * FILA_COTA, ref: m(ymin), texto: formatoCota(m(xmax - xmin)) });
-  if (filaV) uy.slice(0, -1).forEach((y, i) => cotas.push({ vertical: true, a: m(y), b: m(uy[i + 1]), pos: xC, ref: m(xmax), texto: formatoCota(m(uy[i + 1] - y)) }));
-  cotas.push({ vertical: true, a: m(ymin), b: m(ymax), pos: xC + filaV * FILA_COTA, ref: m(xmax), texto: formatoCota(m(ymax - ymin)) });
+  if (filaH) ux.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: m(x), b: m(ux[i + 1]), pos: yC, ref: m(ymin), texto: formatoCota(m(ux[i + 1] - x)), detalle: true }));
+  cotas.push({ vertical: false, a: m(xmin), b: m(xmax), pos: yC - filaH * FILA_COTA, ref: m(ymin), texto: formatoCota(m(xmax - xmin)), detalle: true });
+  if (filaV) uy.slice(0, -1).forEach((y, i) => cotas.push({ vertical: true, a: m(y), b: m(uy[i + 1]), pos: xC, ref: m(xmax), texto: formatoCota(m(uy[i + 1] - y)), detalle: true }));
+  cotas.push({ vertical: true, a: m(ymin), b: m(ymax), pos: xC + filaV * FILA_COTA, ref: m(xmax), texto: formatoCota(m(ymax - ymin)), detalle: true });
   const yCT = m(ymax) + SEP_COTA;                                           // arriba: total y, bajo él, las zonas
   if (filaH) {
-    ux.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: m(x), b: m(ux[i + 1]), pos: yCT, ref: m(ymax), texto: formatoCota(m(ux[i + 1] - x)) }));
-    cotas.push({ vertical: false, a: m(xmin), b: m(xmax), pos: yCT + FILA_COTA, ref: m(ymax), texto: formatoCota(m(xmax - xmin)) });
+    ux.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: m(x), b: m(ux[i + 1]), pos: yCT, ref: m(ymax), texto: formatoCota(m(ux[i + 1] - x)), detalle: true }));
+    cotas.push({ vertical: false, a: m(xmin), b: m(xmax), pos: yCT + FILA_COTA, ref: m(ymax), texto: formatoCota(m(xmax - xmin)), detalle: true });
   }
   const ySobreCotas = filaH ? yCT + FILA_COTA : m(ymax);
-  const yBajoCotas = yC - filaH * FILA_COTA - 0.035 - H_COTA / 2;          // borde inferior del texto de la última fila
-  const xDerCotas = xC + filaV * FILA_COTA + 0.035 + H_COTA / 2;
+  const yBajoCotas = yC - filaH * FILA_COTA - 0.035 - H_ACERO / 2;          // borde inferior del texto de la última fila
+  const xDerCotas = xC + filaV * FILA_COTA + 0.035 + H_ACERO / 2;
 
-  // Rótulos: cada elemento de borde y la malla de cada tramo, del lado de la sección más cercano a lo que señalan
+  // Rótulos: cada elemento de borde y la malla de cada tramo, del lado de la sección más cercano a lo que señalan. Nada se
+  // encima: cada rótulo se ubica donde su texto no toca otro texto (rótulos y cotas) ni el concreto, y donde su guía no
+  // cruza ningún texto; el texto va al lado del final de su guía, sin cruzarla
   const cxS = m((xmin + xmax) / 2);
-  const rotulos = rotulosArmado(sec, fc, fy).map((r) => ({
-    ...r, ancla: [m(r.ancla[0]), m(r.ancla[1])] as P2,
-    objetivo: r.objetivo.tipo === "circulos" ? { ...r.objetivo, ps: r.objetivo.ps.map((q) => [m(q[0]), m(q[1])] as P2), r: m(r.objetivo.r) }
-      : { ...r.objetivo, p: [m(r.objetivo.p[0]), m(r.objetivo.p[1])] as P2 },
-  } as RotuloArmado));
-  const W_SIM = 0.8 * H_TEXTO, GAP_SIM = 0.15 * H_TEXTO;
-  const anchoParte = (q: ParteRotulo) => (typeof q === "string" ? ancho(textoCad(q)) : "punto" in q ? 0.7 * W_SIM + GAP_SIM : W_SIM + 2 * GAP_SIM);
-  const anchoLinea = (l: ParteRotulo[]) => l.reduce((a, q) => a + anchoParte(q), 0);
-  const anchoR = (r: RotuloArmado) => Math.max(...r.lineas.map(anchoLinea));
-  const altoR = (r: RotuloArmado) => r.lineas.length * INTERLINEA_ROTULO + 0.03;
+  const aMetros = (o: ObjetivoRotulo): ObjetivoRotulo => (o.tipo === "circulos" ? { ...o, ps: o.ps.map((q) => [m(q[0]), m(q[1])] as P2), r: m(o.r) }
+    : { ...o, p: [m(o.p[0]), m(o.p[1])] as P2 });
+  const rotulos = rotulosArmado(sec, fc, fy).map((r): RotuloArmado => ({
+    ...r, ancla: [m(r.ancla[0]), m(r.ancla[1])], objetivo: aMetros(r.objetivo),
+    opciones: r.opciones?.map((o) => ({ ...o, ancla: [m(o.ancla[0]), m(o.ancla[1])] as P2, objetivo: aMetros(o.objetivo) })),
+  }));
+  const H = H_ACERO, pl = { textos, trazos };
+  const cad = (l: ParteRotulo[]) => l.map((q) => (typeof q === "string" ? textoCad(q) : q));
+  const anchoR = (r: RotuloArmado) => Math.max(...r.lineas.map((l) => anchoRotulo(cad(l), H)));
+  // Lo ocupado: textos (con su aire) y guías ya dibujadas; el texto de cada cota, desde el comienzo
+  const ocupadas: CajaRotulo[] = [], guias: [P2, P2][] = [], cajasRotulos: CajaRotulo[] = [];
+  cotas.forEach((c) => {
+    const w = ancho(c.texto, H_ACERO) / 2, med = (c.a + c.b) / 2, d = c.pos + (c.vertical || c.arriba ? TEXTO_COTA : -TEXTO_COTA);
+    ocupadas.push(inflar(c.vertical ? [d - H_ACERO / 2, med - w, d + H_ACERO / 2, med + w] : [med - w, d - H_ACERO / 2, med + w, d + H_ACERO / 2], AIRE_TEXTO));
+  });
   const guia = (puntos: P2[], cerrado = false) => trazos.push({ capa: "rotulos", rol: "guia", puntos, cerrado, segmentado: false });
-  /** Una línea en su línea base y: textos alineados a la izquierda y los símbolos dibujados entre ellos. */
   const escribir = (l: ParteRotulo[], x: number, y: number, alinear: "centro" | "izq" | "der") => {
-    const w = anchoLinea(l);
-    let x0 = alinear === "centro" ? x - w / 2 : alinear === "izq" ? x : x - w;
-    for (const q of l) {
-      if (typeof q === "string") {
-        textos.push({ capa: "rotulos", texto: textoCad(q), p: [x0, y], altura: "texto", alinear: "izq" });
-      } else if ("punto" in q) {
-        barras.push({ c: [x0 + 0.35 * W_SIM, y + 0.39 * H_TEXTO], r: 0.3 * W_SIM, color: q.punto });
-      } else {
-        const a = x0 + GAP_SIM, h = 0.78 * H_TEXTO, sw = W_SIM;
-        const simb = (puntos: P2[], cerrado = false) => trazos.push({ capa: "rotulos", rol: "simbolo", puntos, cerrado, segmentado: false });
-        if (q.simbolo === "estribo") {
-          simb([[a, y], [a + sw, y], [a + sw, y + h], [a, y + h]], true);
-          simb([[a + 0.18 * sw, y + h], [a + 0.5 * sw, y + h - 0.32 * sw]]);
-        } else {
-          simb([[a + sw, y], [a, y + h / 2], [a + sw, y + h]]);                  // ◁ grapa
-        }
-      }
-      x0 += anchoParte(q);
-    }
+    const c = rotuloEnPlano(pl, cad(l), x, y, H, alinear).caja;
+    ocupadas.push(inflar(c, AIRE_TEXTO)); cajasRotulos.push(c);
   };
   /** Bloque de líneas: `y` es la línea base de la primera (la de arriba). */
   const bloque = (r: RotuloArmado, x: number, yPrimera: number, alinear: "centro" | "izq" | "der") =>
     r.lineas.forEach((l, k) => escribir(l, x, yPrimera - k * INTERLINEA_ROTULO, alinear));
-  /** Guía del rótulo hasta lo que señala, desde el punto `desde` (junto al texto). */
+  /** Barras señaladas por círculos, de la más cercana a `desde` a la más lejana. */
+  const porCercania = (ps: P2[], desde: P2) => [...ps].sort((a, b) => Math.hypot(a[0] - desde[0], a[1] - desde[1]) - Math.hypot(b[0] - desde[0], b[1] - desde[1]));
+  /** Tramo de la guía que llega desde `desde` (junto al texto) hasta lo que señala, sin entrar en los círculos. */
+  const tramoGuia = (o: ObjetivoRotulo, desde: P2): [P2, P2] => {
+    if (o.tipo !== "circulos") return [desde, o.p];
+    const c = porCercania(o.ps, desde)[0], dx = c[0] - desde[0], dy = c[1] - desde[1], L = Math.hypot(dx, dy) || 1;
+    return [desde, [c[0] - (dx / L) * o.r, c[1] - (dy / L) * o.r]];
+  };
+  /** Guía del rótulo hasta lo que señala, desde el punto `desde` (junto al texto). La de los círculos llega al más cercano
+   *  y sigue de círculo en círculo, sin entrar en ellos. */
   const senalar = (r: RotuloArmado, desde: P2) => {
     const o = r.objetivo;
     if (o.tipo === "punto") {                                // borde: el rótulo va sobre él; guía solo si tuvo que correrse
-      if (Math.abs(desde[0] - r.ancla[0]) > 0.25 || r.lado === "izq" || r.lado === "der") guia([desde, o.p]);
+      if (Math.abs(desde[0] - r.ancla[0]) > 0.25 || r.lado === "izq" || r.lado === "der") { guia([desde, o.p]); guias.push([desde, o.p]); }
       return;
     }
+    const t = tramoGuia(o, desde);
+    guia(t); guias.push(t);
     if (o.tipo === "flecha") {
       const dx = o.p[0] - desde[0], dy = o.p[1] - desde[1], L = Math.hypot(dx, dy) || 1, ex = dx / L, ey = dy / L;
       const lf = 0.028, af = 0.009;
-      guia([desde, o.p]);
       guia([o.p, [o.p[0] - ex * lf - ey * af, o.p[1] - ey * lf + ex * af], [o.p[0] - ex * lf + ey * af, o.p[1] - ey * lf - ex * af]], true);
       return;
     }
-    o.ps.forEach((c) => {
-      const dx = c[0] - desde[0], dy = c[1] - desde[1], L = Math.hypot(dx, dy) || 1;
-      guia([desde, [c[0] - (dx / L) * o.r, c[1] - (dy / L) * o.r]]);
-      guia(Array.from({ length: 16 }, (_, k) => [c[0] + o.r * Math.cos((k * Math.PI) / 8), c[1] + o.r * Math.sin((k * Math.PI) / 8)] as P2), true);
+    const cs = porCercania(o.ps, desde);
+    cs.slice(1).forEach((c, i) => {
+      const a = cs[i], dx = c[0] - a[0], dy = c[1] - a[1], L = Math.hypot(dx, dy);
+      if (L > 2 * o.r) guia([[a[0] + (dx / L) * o.r, a[1] + (dy / L) * o.r], [c[0] - (dx / L) * o.r, c[1] - (dy / L) * o.r]]);
     });
+    cs.forEach((c) => guia(Array.from({ length: 16 }, (_, k) => [c[0] + o.r * Math.cos((k * Math.PI) / 8), c[1] + o.r * Math.sin((k * Math.PI) / 8)] as P2), true));
   };
-  // Malla de un paño que da a un hueco: el rótulo junto a la cara del paño, repartido con los de esa misma cara
-  const CERCA = 0.07;
-  const cercanos = rotulos.filter((r) => r.cerca);
-  const caras = new Map<string, RotuloArmado[]>();
-  cercanos.forEach((r) => {
-    const k = `${r.lado}|${Math.round((r.lado === "arriba" || r.lado === "abajo" ? r.ancla[1] : r.ancla[0]) * 100)}`;
-    caras.set(k, [...(caras.get(k) ?? []), r]);
-  });
-  caras.forEach((rs) => {
-    const h = rs[0].lado === "arriba" || rs[0].lado === "abajo";
-    const pos = repartir(rs.map((r) => r.ancla[h ? 0 : 1]), rs.map(h ? anchoR : altoR), -1e9, 1e9, h ? 0.06 : 0.03);
-    rs.forEach((r, i) => {
-      const [ax, ay] = r.ancla;
-      if (r.lado === "arriba") { bloque(r, pos[i], ay + CERCA, "centro"); senalar(r, [pos[i], ay + CERCA - 0.015]); }
-      else if (r.lado === "abajo") { bloque(r, pos[i], ay - CERCA - H_TEXTO, "centro"); senalar(r, [pos[i], ay - CERCA + 0.015]); }
-      else if (r.lado === "izq") { bloque(r, ax - CERCA, pos[i] - H_TEXTO / 2, "der"); senalar(r, [ax - CERCA + 0.02, pos[i]]); }
-      else { bloque(r, ax + CERCA, pos[i] - H_TEXTO / 2, "izq"); senalar(r, [ax + CERCA - 0.02, pos[i]]); }
-    });
-  });
-  const grupo = (l: Lado) => rotulos.filter((r) => r.lado === l && !r.cerca);
-  // Arriba: sobre las cotas de arriba; abajo: bajo las de abajo
-  const yArriba = ySobreCotas + 0.12;
+
+  // Elementos de borde: arriba, sobre las cotas de arriba; abajo, bajo las de abajo; a los lados, el texto alineado
+  // hacia la sección y su guía desde el borde del texto
+  const grupo = (l: Lado) => rotulos.filter((r) => r.lado === l && r.objetivo.tipo === "punto");
+  const yArriba = ySobreCotas + 0.12, yAbajo = yBajoCotas - 0.10, xIzq = m(xmin) - 0.12, xDer = xDerCotas + 0.10;
   const arriba = grupo("arriba"), xsA = repartir(arriba.map((r) => r.ancla[0]), arriba.map(anchoR), -1e9, 1e9, 0.10);
   arriba.forEach((r, i) => {
     bloque(r, xsA[i], yArriba + (r.lineas.length - 1) * INTERLINEA_ROTULO, "centro");
     senalar(r, [xsA[i], yArriba - 0.015]);
   });
-  const yAbajo = yBajoCotas - 0.10;
   const abajo = grupo("abajo"), xsB = repartir(abajo.map((r) => r.ancla[0]), abajo.map(anchoR), -1e9, 1e9, 0.10);
   abajo.forEach((r, i) => {
     bloque(r, xsB[i], yAbajo, "centro");
-    senalar(r, [xsB[i], yAbajo + H_TEXTO + 0.015]);
+    senalar(r, [xsB[i], yAbajo + H + 0.015]);
   });
-  // A los lados: el texto alineado hacia la sección y su guía desde el borde del texto
-  const xIzq = m(xmin) - 0.12;
-  const izq = grupo("izq"), ysI = repartir(izq.map((r) => r.ancla[1]), izq.map(altoR), -1e9, 1e9, 0.04);
-  izq.forEach((r, i) => {
-    bloque(r, xIzq, ysI[i] + ((r.lineas.length - 1) / 2) * INTERLINEA_ROTULO - H_TEXTO / 2, "der");
-    senalar(r, [xIzq + 0.02, ysI[i]]);
-  });
-  const xDer = xDerCotas + 0.10;
-  const der = grupo("der"), ysD = repartir(der.map((r) => r.ancla[1]), der.map(altoR), -1e9, 1e9, 0.04);
-  der.forEach((r, i) => {
-    bloque(r, xDer, ysD[i] + ((r.lineas.length - 1) / 2) * INTERLINEA_ROTULO - H_TEXTO / 2, "izq");
-    senalar(r, [xDer - 0.02, ysD[i]]);
+  // A los lados, a la altura de su borde o lo más cerca de ella donde ni el bloque ni su guía tocan otro texto (la guía
+  // cruza las cotas del costado: no su texto)
+  (["izq", "der"] as const).forEach((lado) => grupo(lado).sort((p, q) => q.ancla[1] - p.ancla[1]).forEach((r) => {
+    const x = lado === "izq" ? xIzq : xDer, xg = lado === "izq" ? xIzq + 0.02 : xDer - 0.02, alinear = lado === "izq" ? "der" : "izq";
+    const n = r.lineas.length, sube = ((n - 1) / 2) * INTERLINEA_ROTULO - H / 2;
+    let mejor: { costo: number; y: number } | null = null;
+    for (const d of [0, 0.05, -0.05, 0.1, -0.1, 0.15, -0.15, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4]) {
+      const y = r.ancla[1] + d;
+      const cajas = r.lineas.map((l, k) => inflar(componerRotulo(cad(l), x, y + sube - k * INTERLINEA_ROTULO, H, alinear).caja, AIRE_TEXTO));
+      const costo = 1000 * cajas.reduce((c, b) => c + ocupadas.filter((q) => solapan(b, q)).length + guias.filter(([u, v]) => segmentoCortaCaja(u, v, b)).length, 0)
+        + 1000 * ocupadas.filter((q) => segmentoCortaCaja([xg, y], r.objetivo.tipo === "punto" ? r.objetivo.p : r.ancla, inflar(q, AIRE_GUIA - AIRE_TEXTO))).length
+        + 100 * Math.abs(d);
+      if (!mejor || costo < mejor.costo) mejor = { costo, y };
+      if (costo < 1e-9) break;
+    }
+    const y = mejor ? mejor.y : r.ancla[1];
+    bloque(r, x, y + sube, alinear);
+    senalar(r, [xg, y]);
+  }));
+
+  // Mallas del alma (primero las del hueco, que tienen menos lugar): de sus barras posibles y de las filas alejándose de
+  // la cara, la primera donde nada choca. La guía sale perpendicular a la cara y el texto va a su lado. Las dos mallas
+  // de un tramo se prueban en los dos órdenes y queda el que menos choca
+  const conc = sec.poligonos.map((pg) => pg.map(aM));
+  const enConcreto = (c: CajaRotulo) => conc.some((pg) => cajaCortaPoligono(c, pg));
+  const cortesConcreto = (a: P2, b: P2) => conc.reduce((n, pg) => n + pg.filter((q, i) => segmentosSeCruzan(a, b, q, pg[(i + 1) % pg.length])).length, 0);
+  type Eleccion = { costo: number; x: number; y: number; alinear: "izq" | "der"; E: P2; o: OpcionRotulo; caja: CajaRotulo; g: [P2, P2] };
+  const elegir = (r: RotuloArmado): Eleccion | null => {
+    const linea = cad(r.lineas[0]);
+    let mejor: Eleccion | null = null;
+    for (const [io, o] of (r.opciones ?? [{ ancla: r.ancla, objetivo: r.objetivo }]).entries()) {
+      const lado = o.lado ?? r.lado, vertical = lado === "arriba" || lado === "abajo", dir = lado === "arriba" || lado === "der" ? 1 : -1;
+      for (let k = 0; k < 4; k++) {
+        for (const s of [1, -1]) {
+          if (!vertical && k === 0 && s < 0) continue;
+          // Final de la guía (a media altura del texto) y el texto a su lado
+          let E: P2, x: number, alinear: "izq" | "der";
+          if (vertical) {
+            const yM = r.cerca ? o.ancla[1] + dir * (CERCA + H / 2 + k * PASO_FILA) : lado === "arriba" ? yArriba + H / 2 + k * PASO_FILA : yAbajo + H / 2 - k * PASO_FILA;
+            E = [o.ancla[0], yM]; x = E[0] + s * SEP_GUIA; alinear = s > 0 ? "izq" : "der";
+          } else {
+            const xE = r.cerca ? o.ancla[0] + dir * CERCA : lado === "der" ? xDer - SEP_GUIA : xIzq + SEP_GUIA;
+            E = [xE, o.ancla[1] + s * k * PASO_FILA]; x = xE + dir * SEP_GUIA; alinear = dir > 0 ? "izq" : "der";
+          }
+          const caja = componerRotulo(linea, x, E[1] - H / 2, H, alinear).caja, conAire = inflar(caja, AIRE_TEXTO);
+          const g = tramoGuia(o.objetivo, E), lejos = inflar(caja, AIRE_GUIA);
+          let costo = (o.lado ? 150 + (io % (r.opciones!.length / 2)) * 15 : io * 15) + k * 60 + (s < 0 ? 8 : 0);
+          costo += 1000 * ocupadas.filter((q) => solapan(conAire, q)).length;
+          costo += 1000 * guias.filter(([a, b]) => segmentoCortaCaja(a, b, lejos)).length;
+          costo += 1000 * ocupadas.filter((q) => segmentoCortaCaja(g[0], g[1], inflar(q, AIRE_GUIA - AIRE_TEXTO))).length;
+          costo += 100 * guias.filter(([a, b]) => segmentosSeCruzan(a, b, g[0], g[1])).length;
+          costo += 300 * guias.filter(([a, b]) => distanciaSegmentos(a, b, g[0], g[1]) < AIRE_GUIA).length;   // dos guías juntas se confunden
+          if (r.cerca && enConcreto(conAire)) costo += 1000;
+          costo += 500 * Math.max(0, cortesConcreto(g[0], g[1]) - 1);       // la guía no atraviesa otro muro
+          if (!mejor || costo < mejor.costo) mejor = { costo, x, y: E[1] - H / 2, alinear, E, o, caja, g };
+        }
+      }
+    }
+    return mejor;
+  };
+  const fijar = (r: RotuloArmado, e: Eleccion) => { escribir(r.lineas[0], e.x, e.y, e.alinear); senalar({ ...r, ...e.o, lado: e.o.lado ?? r.lado }, e.E); };
+  /** Costo de colocar los rótulos en ese orden (cada uno con lo que dejaron los anteriores), sin dibujarlos. */
+  const probar = (rs: RotuloArmado[]): number => {
+    const n0 = ocupadas.length, g0 = guias.length;
+    let total = 0;
+    rs.forEach((r) => { const e = elegir(r); if (!e) return; total += e.costo; ocupadas.push(inflar(e.caja, AIRE_TEXTO)); guias.push(e.g); });
+    ocupadas.length = n0; guias.length = g0;
+    return total;
+  };
+  const mallas = rotulos.filter((r) => r.objetivo.tipo !== "punto").sort((a, b) => Number(!!b.cerca) - Number(!!a.cerca));
+  const tramos = new Map<string, RotuloArmado[]>();
+  mallas.forEach((r) => tramos.set(r.tramo ?? "", [...(tramos.get(r.tramo ?? "") ?? []), r]));
+  tramos.forEach((rs) => {
+    const orden = rs.length > 1 && probar([...rs].reverse()) < probar(rs) ? [...rs].reverse() : rs;
+    orden.forEach((r) => { const e = elegir(r); if (e) fijar(r, e); });
   });
 
   // Título, acero y concreto, centrados sobre la sección y por encima de sus rótulos (como el cuadro de columnas)
-  const yBase = (arriba.length ? yArriba + (Math.max(...arriba.map((r) => r.lineas.length)) - 1) * INTERLINEA_ROTULO + 0.22 : m(ymax) + 0.30);
-  const titulo = nombre.nivel && nombre.nivel !== NIVEL_DIBUJO ? `PLACA ${nombre.label} (${nombre.nivel})` : `PLACA ${nombre.label}`, acero = textoAceroMuro(sec), concreto = `f'c = ${Math.round(fc)} kgf/cm2`;
+  const yBase = Math.max(ySobreCotas + 0.30, ...cajasRotulos.map((c) => c[3] + 0.175));
+  const titulo = nombre.nivel && nombre.nivel !== NIVEL_DIBUJO ? `PLACA ${nombre.label} (${nombre.nivel})` : `PLACA ${nombre.label}`, acero = textoAceroMuro(sec), concreto = `f'c = ${Math.round(fc)} kgf/cm²`;
   textos.push({ capa: "rotulos", texto: concreto, p: [cxS, yBase], altura: "texto", alinear: "centro", encabezado: true });
-  textos.push({ capa: "rotulos", texto: acero, p: [cxS, yBase + INTERLINEA], altura: "texto", alinear: "centro", encabezado: true });
+  textos.push({ capa: "rotulos", texto: acero, p: [cxS, yBase + INTERLINEA], altura: "acero", alinear: "centro", encabezado: true });
   textos.push({ capa: "titulos", texto: titulo, p: [cxS, yBase + 2 * INTERLINEA], altura: "titulo", alinear: "centro", encabezado: true });
 
   // Caja de todo el plano (los textos, con su ancho estimado)
@@ -417,7 +577,7 @@ export function planoMuro(sec: SeccionMuro, nombre: { label: string; nivel: stri
     const cajaX: number[] = [m(xmin), m(xmax), xDerCotas], cajaY: number[] = [m(ymin), m(ymax), yBajoCotas];
     trazos.forEach((t) => t.puntos.forEach(([x, y]) => { cajaX.push(x); cajaY.push(y); }));
     textos.filter((t) => conEncabezado || !t.encabezado).forEach((t) => {
-      const h = t.altura === "titulo" ? H_TITULO : H_TEXTO, w = ancho(t.texto, h);
+      const h = ALTURA_TEXTO[t.altura], w = ancho(t.texto, h);
       const x0 = t.alinear === "centro" ? t.p[0] - w / 2 : t.alinear === "izq" ? t.p[0] : t.p[0] - w;
       const y0 = t.alinear === "centro" ? t.p[1] - h / 2 : t.p[1];
       cajaX.push(x0, x0 + w); cajaY.push(y0, y0 + h);

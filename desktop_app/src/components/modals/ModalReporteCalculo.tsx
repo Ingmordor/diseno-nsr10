@@ -1,524 +1,583 @@
-import katex from "katex";
-import { Copy, Maximize, Printer, Save, ZoomIn, ZoomOut } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { areaBarra, diamBarra } from "../../engine/aceros";
-import { analizarSeccionDoble, beta1, nombreCasoDeflexion, phiMnExacto, recalcularCapacidad, seccionesDePayload, separacionEstribo, verificarDeflexionViga, verificarGanchos } from "../../engine/capacidad";
-import { disenoTorsion, type ResultadoTorsion } from "../../engine/torsion";
-import { asMin, asMinExigido, asRequerido, mcr, rhoBalanceada, rhoMax, textoNorma } from "../../lib/norma";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { formatoCota, seccionTxt } from "../../lib/geometria";
+import { diamBarra } from "../../engine/aceros";
+import { ldE060, nombreCasoDeflexion, peralteEfectivo, recalcularCapacidad, seccionesDePayload, separacionEstribo, verificarDeflexionViga, verificarFisuracionViga, verificarGanchos, Z_MAXIMO, type Recalculo } from "../../engine/capacidad";
+import type { ResultadoTorsion } from "../../engine/torsion";
 import { useBeamStore, vigaDe, type DestinoMemoria } from "../../store/useBeamStore";
-import type { CasoMemoria, EdicionBarra, EdicionEstribo, PayloadDiseno, SistemaEstructural, TramoRender, VigaEdificio } from "../../types/beamDTO";
-import { FiguraDespiece, FiguraElevacion, FiguraMomento, FiguraRequisitosSismicos, FiguraSeccion, FiguraTorsor, FiguraTresSecciones } from "./FigurasMemoria";
-import { calcularBloquesTramo, NOMBRES_SISTEMA } from "./ModalDisenoFlexionCorte";
+import type { EdicionBarra, EdicionEstribo, PayloadDiseno, PielTramo, SistemaEstructural, VigaEdificio } from "../../types/beamDTO";
+import type { LineaVerif } from "../../engine/bloquesTramo";
+import { filaFlexion, indicesFlexion } from "../../engine/bloquesTramo";
+import { FiguraDespiece, FiguraElevacion, FiguraMomento, FiguraTorsor, FiguraTresSecciones, textoEstribos } from "./FigurasMemoria";
+import { calcularBloquesTramo } from "./ModalDisenoFlexionCorte";
+import { Ec, Encabezado, Estado, H2, H3, P, TablaMem, TablaParametros, Tex } from "./piezasMemoria";
 import { VentanaModal } from "./VentanaModal";
-import { sistemaDeViga } from "../../lib/sistemaViga";
-
-function Tex({ f, bloque = false }: { f: string; bloque?: boolean }) {
-  const html = useMemo(() => katex.renderToString(f, { throwOnError: false, displayMode: bloque }), [f, bloque]);
-  return <span dangerouslySetInnerHTML={{ __html: html }} />;
-}
-
-const interp = (xs: number[], ys: number[], x: number): number => {
-  if (x <= xs[0]) return ys[0];
-  for (let i = 1; i < xs.length; i++) if (x <= xs[i]) return ys[i - 1] + ((ys[i] - ys[i - 1]) * (x - xs[i - 1])) / (xs[i] - xs[i - 1]);
-  return ys[ys.length - 1];
-};
+import { BarraMemoria, useZoomMemoria } from "./VisorMemoria";
+import { sistemaDeViga, sistemaTramo } from "../../lib/sistemaViga";
 
 const n2 = (v: number) => (Number.isFinite(v) ? v.toFixed(2) : "—");
 const n1 = (v: number) => (Number.isFinite(v) ? v.toFixed(1) : "—");
 /** Estado del gancho: si no cabe es un aviso, no una falla. */
 const estadoGancho = (cumple: boolean): ReactNode => (cumple ? <b>Cumple</b> : <b className="text-[#b45309]">Aviso</b>);
 const estadoTexto = (t: string) => (t === "OK" ? "Cumple" : t === "NO" ? "No cumple" : t);
-const COMBINACIONES = "1.4CM+1.7CV; 1.25(CM+CV)+SX; 1.25(CM+CV)-SX; 1.25(CM+CV)+SY; 1.25(CM+CV)-SY; 0.9CM+SX; 0.9CM-SX; 0.9CM+SY; 0.9CM-SY";
+/** Segunda línea del encabezado de todas las memorias de vigas. */
+const ELEMENTO = "Vigas de concreto armado";
+/** Sistema estructural en pocas palabras para la tabla de datos. */
+const sistemaCorto = (s: SistemaEstructural, motivoTramo: string | null): string => (motivoTramo ? `${motivoTramo}, solo gravedad`
+  : ({ porticos: "Pórticos o dual tipo II", muros: "Muros o dual tipo I", albanileria: "Albañilería", no_sismica: "Solo gravedad" } as Record<string, string>)[s] ?? s);
+const SIN_TORSOR = "No disponible: el modelo se guardó sin el torsor. Diseñe de nuevo la viga.";
+
+/** Identificación de la viga como en las demás memorias, nombre · nivel · sección: «Viga Eje C · T1»; la de un tramo,
+ *  «Viga Eje C, tramo 1 · T1» (la sección se agrega en el encabezado). */
+const nombreVigaMem = (v: VigaEdificio): string => (v.eje ? `Viga Eje ${v.eje}` : `Viga ${v.label}`);
+const idViga = (v: VigaEdificio): string => [nombreVigaMem(v), v.nivel].filter(Boolean).join(" · ");
+const idTramo = (v: VigaEdificio, k: number): string => [`${nombreVigaMem(v)}, tramo ${k + 1}`, v.nivel].filter(Boolean).join(" · ");
+/** La viga entera con su sección si es la misma en todos los tramos («Viga Eje C · T1 · .30x.60»): igual en la memoria
+ *  de todos los tramos y en la de todas las vigas. */
+const idVigaSec = (v: VigaEdificio, p?: PayloadDiseno): string => {
+  const secs = p ? [...new Set(seccionesDePayload(p).map((s) => seccionTxt(s.b / 100, s.h / 100)))] : [];
+  return [idViga(v), ...(secs.length === 1 ? secs : [])].join(" · ");
+};
+
+/** Por qué un tramo de un pórtico de varios va solo por gravedad (null si no): voladizo, apoyado en vigas, chato o marcado. */
+function motivoTramoGravedad(p: PayloadDiseno, k: number, nTramos: number): string | null {
+  const t = p.tramos_render[k];
+  if (!t?.gravedad || nTramos <= 1) return null;
+  const tipos = [p.apoyos_render[k]?.tipo, p.apoyos_render[k + 1]?.tipo];
+  if (tipos.includes("libre")) return "Voladizo";
+  if (tipos.includes("viga")) return "Apoyado en vigas";
+  if (t.h_cm <= (p.viga.config?.h_max_viga_chata ?? 25) + 1e-9) return "Tramo chato";
+  return "Tramo marcado";
+}
 
 /** Payload con las ediciones manuales aplicadas (barras, estribos y curvas de capacidad recalculadas). */
-function payloadEditado(p: PayloadDiseno, edB: Record<string, EdicionBarra>, edE: Record<number, EdicionEstribo>): PayloadDiseno {
-  const rec = recalcularCapacidad(p, edB, edE);
+function payloadEditado(p: PayloadDiseno, edB: Record<string, EdicionBarra>, edE: Record<number, EdicionEstribo>, rec: Recalculo = recalcularCapacidad(p, edB, edE)): PayloadDiseno {
   return { ...p, barras_despiece: rec.barras, estribos_render: rec.estribos, curvas_analiticas: rec.curvas };
 }
 
-/** Estado sobrio en negrita (blanco y negro, estilo libro). */
-const Estado = ({ ok }: { ok: boolean }) => <b>{ok ? "Cumple" : "No cumple"}</b>;
+/** Estribos adoptados en un tramo, si el payload los trae. */
+const estribosDe = (p: PayloadDiseno, k: number): string | undefined => (p.estribos_render[k] ? textoEstribos(p.estribos_render[k]) : undefined);
 
-function TablaMem({ titulo, cab, filas }: { titulo?: string; cab: ReactNode; filas: ReactNode[][] }) {
-  return (
-    <div className="my-3">
-      {titulo && <div className="mb-1 text-[12.5px]"><b>{titulo.split(".")[0]}.</b>{titulo.slice(titulo.indexOf(".") + 1)}</div>}
-      <table className="w-full border-collapse text-[12px]">
-        <thead className="border-y-[1.5px] border-black">{cab}</thead>
-        <tbody>{filas.map((f, i) => <tr key={i} className={i === filas.length - 1 ? "border-b-[1.5px] border-black" : ""}>{f.map((c, j) => <td key={j} className="px-1.5 py-[2px] align-top">{c}</td>)}</tr>)}</tbody>
-      </table>
-    </div>
-  );
+/** Tabla con su título: numerada en las memorias («Tabla 3. …») o bajo un subtítulo en los reportes de todos los tramos. */
+function TablaTitulada({ n, titulo, ...t }: { n?: number; titulo: string; cab: string[] | ReactNode; filas: ReactNode[][]; izq?: number[]; centro?: number[] }) {
+  return n ? <TablaMem titulo={`Tabla ${n}. ${titulo}`} {...t} /> : <><H3>{titulo}</H3><TablaMem {...t} /></>;
 }
 
-const cabSimple = (cols: string[]) => <tr>{cols.map((c) => <th key={c} className="px-1.5 py-1 text-left font-semibold">{c}</th>)}</tr>;
-
-/** Cabecera de la tabla de flexión: SUPERIOR (M⁻) izq/der · INFERIOR (M⁺) izq/centro/der. */
+const TH = "px-3 font-semibold";
+/** Cabecera de la tabla de flexión: superior (M⁻) izquierda y derecha · inferior (M⁺) izquierda, centro y derecha. */
 const cabFlexion = (
   <>
-    <tr><th className="px-1.5 font-normal" /><th className="px-1.5 font-normal" />
-      <th colSpan={2} className="px-1.5 pt-1 text-center font-semibold">SUPERIOR (M⁻)</th><th colSpan={3} className="px-1.5 pt-1 text-center font-semibold">INFERIOR (M⁺)</th></tr>
-    <tr>{["CONCEPTO", "UNIDAD", "Izquierda", "Derecha", "Izquierda", "Centro", "Derecha"].map((c, i) =>
-      <th key={i} className={`px-1.5 pb-1 font-semibold ${i > 1 ? "text-center" : "text-left"}`}>{c}</th>)}</tr>
+    <tr><th className={TH} /><th className={TH} />
+      <th colSpan={2} className={`${TH} pt-1 text-center`}>Superior (M⁻)</th><th colSpan={3} className={`${TH} pt-1 text-center`}>Inferior (M⁺)</th></tr>
+    <tr>{["Concepto", "Unidad", "Izquierda", "Derecha", "Izquierda", "Centro", "Derecha"].map((c, i) =>
+      <th key={i} className={`${TH} pb-1 ${i ? "text-center" : "text-left"}`}>{c}</th>)}</tr>
   </>
 );
-const cabCorte = (
-  <>
-    <tr><th className="px-1.5 font-normal" /><th className="px-1.5 font-normal" />
-      <th className="px-1.5 pt-1 text-center font-semibold">SISMO IZQ. → DER.</th><th className="px-1.5 pt-1 text-center font-semibold">SISMO DER. → IZQ.</th></tr>
-    <tr>{["CONCEPTO", "UNIDAD", "extremo derecho", "extremo izquierdo"].map((c, i) =>
-      <th key={i} className={`px-1.5 pb-1 font-normal italic ${i > 1 ? "text-center" : "text-left"}`}>{c}</th>)}</tr>
-  </>
-);
+
+/** «15.44 (M+)» → «15.44 (M⁺)»: el signo del momento como en la tabla de flexión. */
+const signoM = (v: string): string => v.replace("(M+)", "(M⁺)").replace("(M−)", "(M⁻)");
 
 /** «Cumple» y «No cumple» resaltan en las tablas de diseño. */
 const celdaEstado = (c: string): ReactNode => (c === "Cumple" || c === "No cumple" ? <b>{c}</b> : c);
 
-const FILAS_FLEXION = ["Mu", "d", "As del análisis", "As requerido", "As mín", "As máx", "As diseño (colocado)", "Corrida", "Bastón", "a = β1·c", "ϕMn sin A's", "ϕMn con A's", "ϕMn ≥ Mu"];
+/** Peralte efectivo común a las cinco secciones de la tabla de flexión (null si cambia: una o dos capas). */
+const dComun = (bl: Bloque): number | null => {
+  const ds = bl.flex.cols.map((c) => c.d);
+  return ds.every((d) => Math.abs(d - ds[0]) < 0.05) ? ds[0] : null;
+};
 
-/** Tablas de flexión, corte y verificaciones de un tramo (reutiliza la lógica de «Diseño por flexión y corte»). */
-function TablasTramo({ bloque, conA, partes = "ambas", completa = false }: {
-  bloque: ReturnType<typeof calcularBloquesTramo>[number]; conA: boolean; partes?: "ambas" | "flexion" | "corte"; completa?: boolean;
+/** Filas de la tabla de flexión de la memoria (la regla, en engine/bloquesTramo: indicesFlexion). */
+const filasFlexion = (bl: Bloque, conD: boolean): string[][] =>
+  indicesFlexion(bl, conD).map((i) => filaFlexion(bl, i, bl.flex.tsv[i]) as string[]);
+
+/** Rótulos de las tablas que son fórmulas o símbolos, escritos en notación matemática (KaTeX), con el texto que los
+ *  acompaña antes (PREFIJO) o después (SUFIJO): una sola tipografía de fórmula en toda la memoria. Las tablas de la ventana
+ *  «Diseño por flexión y corte» conservan el texto plano. */
+const FORMULAS: Record<string, string> = {
+  // Flexión
+  "Mu": "M_u",
+  "d": "d",
+  "As del análisis": "A_s",
+  "As mín": "A_{s,mín}",
+  "As máx": "A_{s,máx}",
+  "As requerido": "A_s",
+  "As colocado": "A_s",
+  "Requiere A's": "A'_s",
+  "A's (compresión)": "A'_s",
+  "d'": "d'",
+  "c": "c",
+  "f's": "f'_s",
+  "A's fluye": "A'_s",
+  "ϕMn": "\\phi M_n",
+  "ϕMn ≥ Mu": "\\phi M_n \\ge M_u",
+  // Cortante por capacidad y estribos
+  "Mpr,i (cara izquierda)": "M_{pr,i}",
+  "Mpr,d (cara derecha)": "M_{pr,d}",
+  "Mn,i (cara izquierda)": "M_{n,i}",
+  "Mn,d (cara derecha)": "M_{n,d}",
+  "Ln (luz libre)": "L_n",
+  "L (luz del modelo)": "L",
+  "Vu del análisis (en la cara)": "V_{u,an}",
+  "Vu de diseño (el mayor)": "V_u",
+  "Vu de diseño (el mayor del análisis en las caras)": "V_u",
+  "ϕVc (fórmula detallada 11.3.2)": "\\phi V_c",
+  "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)": "\\phi V_c = 0",
+  "Av": "A_v",
+  "Criterio de s": "s",
+  "s requerido": "s",
+  "s máx. en confinamiento": "s_{máx}",
+  "s colocado (zona de confinamiento)": "s",
+  "Vu al terminar el confinamiento": "V_u",
+  "Vu en la sección crítica": "V_u",
+  "s colocado (transición)": "s",
+  "s colocado (resto)": "s",
+  // Criterio de la separación por corte (valor de la fila «Criterio de s»)
+  "Vu ≤ ϕVc/2 (ACI 318): s ≤ mín(16 db, 48 de, b)": "V_u \\le \\phi V_c/2:\\ s \\le \\min(16\\,d_b,\\ 48\\,d_e,\\ b)",
+  "ϕVc/2 < Vu ≤ ϕVc: estribos mínimos, s ≤ mín(d/2, 60)": "\\phi V_c/2 < V_u \\le \\phi V_c:\\ s \\le \\min(d/2,\\ 60)",
+  "Vu ≤ ϕVc/2: s ≤ mín(d/2, 60)": "V_u \\le \\phi V_c/2:\\ s \\le \\min(d/2,\\ 60)",
+  "Vs ≤ 1.1√f'c·b·d: s ≤ mín(d/2, 60)": "V_s \\le 1.1\\sqrt{f'_c}\\,b\\,d:\\ s \\le \\min(d/2,\\ 60)",
+  "1.1√f'c·b·d < Vs ≤ 2.1√f'c·b·d: s ≤ mín(d/4, 30)": "1.1\\sqrt{f'_c}\\,b\\,d < V_s \\le 2.1\\sqrt{f'_c}\\,b\\,d:\\ s \\le \\min(d/4,\\ 30)",
+  // Torsión
+  "Aoh, área al eje del estribo": "A_{oh}",
+  "Ph, perímetro al eje del estribo": "P_h",
+  "s colocado": "s",
+  "Al mínimo": "A_{l,mín}",
+  "Al de diseño": "A_l",
+  "(Mpr,i + Mpr,d) / L": "\\dfrac{M_{pr,i} + M_{pr,d}}{L}",
+  "(Mn,i + Mn,d) / L": "\\dfrac{M_{n,i} + M_{n,d}}{L}",
+  "Vg = 1.25·V(CM + CV) en la cara": "V_g = 1.25\\,V_{CM+CV}\\ \\text{(en la cara)}",
+  "(a) Ve = Vg + (Mpr,i + Mpr,d) / L": "(a)\\;\\; V_e = V_g + \\dfrac{M_{pr,i} + M_{pr,d}}{L}",
+  "(a) Ve = Vg + (Mn,i + Mn,d) / L": "(a)\\;\\; V_e = V_g + \\dfrac{M_{n,i} + M_{n,d}}{L}",
+  "(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS, 0.9CM ± 2.5CS": "(b)\\;\\; 1.25\\,(CM + CV) \\pm 2.5\\,S,\\;\\; 0.9\\,CM \\pm 2.5\\,S",
+  "(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS ± CSV, 0.9CM ± 2.5CS ± CSV": "(b)\\;\\; 1.25\\,(CM + CV) \\pm 2.5\\,S \\pm S_v,\\;\\; 0.9\\,CM \\pm 2.5\\,S \\pm S_v",
+  "Vu = máx(análisis, mín((a), (b)))": "V_u = \\max\\left(V_{u,an},\\ \\min\\left((a),\\ (b)\\right)\\right)",
+  "Vu = máx((a), análisis)": "V_u = \\max\\left((a),\\ V_{u,an}\\right)",
+  "ϕVc = ϕ·0.53√f'c·b·d": "\\phi V_c = \\phi\\,0.53\\sqrt{f'_c}\\,b\\,d",
+  "Vs = (Vu − ϕVc)/ϕ": "V_s = \\dfrac{V_u - \\phi V_c}{\\phi}",
+  "s por cálculo = Av·fy·d/Vs": "s = \\dfrac{A_v f_y\\, d}{V_s}",
+  "s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "s = \\dfrac{A_v f_y}{\\max(0.2\\sqrt{f'_c},\\ 3.5)\\, b}",
+  "ϕVn = ϕ(Vc + Vs)": "\\phi V_n = \\phi\\,(V_c + V_s)",
+  "ϕVn ≥ Vu": "\\phi V_n \\ge V_u",
+  "Acp = b·h": "A_{cp} = b\\,h",
+  "Pcp = 2(b + h)": "P_{cp} = 2\\,(b + h)",
+  "Ao = 0.85·Aoh": "A_o = 0.85\\,A_{oh}",
+  "At/s por rama = Tu/(2·ϕ·Ao·fy)": "A_t/s = \\dfrac{T_u}{2\\,\\phi A_o f_y}",
+  "Av/s = Vs/(fy·d)": "A_v/s = \\dfrac{V_s}{f_y\\, d}",
+  "s máx. por torsión = mín(Ph/8, 30)": "s_{máx} = \\min(P_h/8,\\ 30)",
+  "s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)": "s_{máx} = \\dfrac{2 A_b f_y}{\\max(0.2\\sqrt{f'_c},\\ 3.5)\\,b}",
+  "Al calculado = (At/s)·Ph": "A_l = (A_t/s)\\,P_h",
+  "Al neto = Al de diseño − excedente": "A_{l,neto} = A_{l} - \\text{excedente}",
+};
+/** Texto antes de las fórmulas que no se entienden solas («s por cálculo» → «Por cálculo: s = …»). */
+const PREFIJO: Record<string, string> = {
+  "s por cálculo = Av·fy·d/Vs": "Por cálculo: ",
+  "s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
+  "At/s por rama = Tu/(2·ϕ·Ao·fy)": "Por rama: ",
+  "s máx. por torsión = mín(Ph/8, 30)": "Por torsión: ",
+  "s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
+  "Vg = 1.25·V(CM + CV) en la cara": "",
+  "Requiere A's": "Requiere ",
+  "Criterio de s": "Criterio de ",
+  "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)": "En 2h: ",
+};
+/** Texto después del símbolo («A_s» + « del análisis»). */
+const SUFIJO: Record<string, string> = {
+  "As del análisis": " del análisis",
+  "As requerido": " requerido",
+  "As colocado": " colocado",
+  "A's (compresión)": " en compresión",
+  "A's fluye": " fluye",
+  "Mpr,i (cara izquierda)": " en la cara izquierda",
+  "Mpr,d (cara derecha)": " en la cara derecha",
+  "Mn,i (cara izquierda)": " en la cara izquierda",
+  "Mn,d (cara derecha)": " en la cara derecha",
+  "Ln (luz libre)": " (luz libre)",
+  "L (luz del modelo)": " (luz del modelo)",
+  "Vu del análisis (en la cara)": " en la cara",
+  "Vu de diseño (el mayor)": " de diseño (el mayor)",
+  "Vu de diseño (el mayor del análisis en las caras)": " de diseño (el mayor del análisis en las caras)",
+  "ϕVc (fórmula detallada 11.3.2)": " (fórmula detallada, 11.3.2)",
+  "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)": " (ACI 318 18.6.5.2)",
+  "s requerido": " requerido",
+  "s máx. en confinamiento": " en confinamiento",
+  "s colocado (zona de confinamiento)": " colocado en 2h",
+  "Vu al terminar el confinamiento": " al terminar el confinamiento",
+  "Vu en la sección crítica": " en la sección crítica",
+  "s colocado (transición)": " colocado (transición)",
+  "s colocado (resto)": " colocado (resto)",
+  "Vu ≤ ϕVc/2 (ACI 318): s ≤ mín(16 db, 48 de, b)": " (ACI 318)",
+  "Aoh, área al eje del estribo": ", área al eje del estribo",
+  "Ph, perímetro al eje del estribo": ", perímetro al eje del estribo",
+  "s colocado": " colocado",
+  "Al de diseño": " de diseño",
+};
+/** Expresión en KaTeX a la altura del texto de la tabla (por defecto sale un 21 % más grande), con su texto antes y después. */
+const fx = (antes: string, tex: string, despues = ""): ReactNode =>
+  <span className="whitespace-nowrap">{antes}<span style={{ fontSize: "0.84em" }}><Tex f={tex} /></span>{despues}</span>;
+const formula = (c: ReactNode): ReactNode =>
+  (typeof c === "string" && c in FORMULAS ? fx(PREFIJO[c] ?? "", FORMULAS[c], SUFIJO[c]) : c);
+
+/** Fórmula de s máx. fuera del confinamiento según la rama que rige (las mismas condiciones del cálculo). */
+const S_MAX_FUERA: Record<"aci" | "d2" | "d4", ReactNode> = {
+  aci: fx("", "s_{máx} = \\min(16\\,d_b,\\ 48\\,d_e,\\ b)", " (ACI 318)"),
+  d2: fx("", "s_{máx} = \\min(d/2,\\ 60)"),
+  d4: fx("", "s_{máx} = \\min(d/4,\\ 30)"),
+};
+
+/** Estado de una línea del resumen: «Aviso» en ámbar si es solo un aviso (un gancho que no cabe). */
+const estadoLinea = (l: LineaVerif): ReactNode =>
+  (l.estado ? <b>{l.estado}</b> : l.ok ? <b>Cumple</b> : l.aviso ? <b className="text-[#b45309]">Aviso</b> : <b>No cumple</b>);
+/** Texto de una línea del resumen: la regla como fórmula y, si se revisa en dos lugares, dónde manda. */
+const textoLinea = (l: LineaVerif, conDonde = true): ReactNode => {
+  const donde = conDonde && l.donde ? ` (${l.donde})` : "";
+  return l.tex ? fx(l.tex[0], l.tex[1], donde) : `${l.desc}${donde}`;
+};
+
+type Bloque = ReturnType<typeof calcularBloquesTramo>[number];
+/** Con sismo el cortante sale de la capacidad (dos tablas: capacidad y estribos); sin él, del análisis (una). */
+const conSismo = (sistema: SistemaEstructural): boolean => sistema !== "no_sismica";
+
+/**
+ * Tablas de flexión y de corte de un tramo, con las filas de «Diseño por flexión y corte». Corte: la capacidad en los dos
+ * sentidos del sismo da el Vu de cada uno y los estribos se diseñan con el mayor. `n`: número de la primera tabla.
+ */
+function TablasTramo({ bloque, sistema, parte, conD = true, estribos, n }: {
+  bloque: Bloque; sistema: SistemaEstructural; parte: "flexion" | "corte"; conD?: boolean; estribos?: string; n?: number;
 }) {
-  const flex = completa ? bloque.flex.tsv.map((f) => [f[0], ...f.slice(1).map(estadoTexto)])
-    : bloque.flex.tsv.filter((f) => FILAS_FLEXION.includes(f[0]) && (f[0] !== (conA ? "ϕMn sin A's" : "ϕMn con A's")))
-      .map((f) => [f[0] === "a = β1·c" ? "a" : f[0].replace(/ (sin|con) A's/, ""), ...f.slice(1).map(estadoTexto)]);
+  if (parte === "flexion") {
+    return <TablaTitulada n={n} titulo="Acero por flexión" cab={cabFlexion} centro={[1, 2, 3, 4, 5, 6]}
+                          filas={filasFlexion(bloque, conD).map((f) => f.map((c, j) => (j === 0 ? formula(c) : j > 1 ? celdaEstado(estadoTexto(c)) : c)))} />;
+  }
+  const corte = bloque.tsvCorteIzq.map((f) => f.map(estadoTexto));
+  const cf = bloque.conf;
+  const sMaxConf: ReactNode = conSismo(sistema) && !cf.vigaChata
+    ? fx("En 2h: ", `s_{máx} = \\min\\left(\\tfrac{d}{4}${cf.d4Min15 ? "\\ge 15" : ""},\\ ${cf.multDbLong}\\,d_b,\\ ${cf.usa24de ? "24\\,d_e,\\ " : ""}${cf.topeConfCm}\\right)`)
+    : formula("s máx. en confinamiento");
+  const iVu = corte.findIndex((f) => /^Vu( =|$)/.test(f[0]));   // el Vu final (no el del análisis)
+  const g = bloque.gobierna;   // sentido del sismo que da el mayor Vu
+  const conCapacidad = conSismo(sistema);
+  const capacidad: ReactNode[][] = corte.slice(0, iVu + 1).map((f, i) =>
+    (i < iVu ? [formula(f[0]), f[1], ...f.slice(2).map(signoM)] : [formula(f[0]), f[1], ...[2, 3].map((j) => (j === g ? <b>{f[j]}</b> : f[j]))]));
+  // Estribos con el Vu que manda: s por cálculo, por Av mín y por el criterio de la norma; luego el confinamiento y, fuera
+  // de él, de dónde sale el resto. El criterio de s también como fórmula
+  const enConf = corte.slice(iVu + 1).filter((f) => !f[0].startsWith("Fuera de 2h"));
+  const valor = (f: string[]): ReactNode => (f[0] === "Criterio de s" ? formula(f[g]) : celdaEstado(f[g]));
+  const diseno: ReactNode[][] = [
+    [formula(conCapacidad ? "Vu de diseño (el mayor)" : "Vu de diseño (el mayor del análisis en las caras)"), "tonf", corte[iVu][g]],
+    ...enConf.map((f): ReactNode[] => [f[0] === "s máx. en confinamiento" ? sMaxConf : formula(f[0]), f[1], valor(f)]),
+    ...(conCapacidad && !cf.vigaChata && bloque.filasFuera.length ? [
+      [<i key="t">Fuera de la zona de confinamiento</i>, "", ""],
+      ...bloque.filasFuera.map(([c, u, v]): ReactNode[] => [c === "s máx. fuera del confinamiento" ? S_MAX_FUERA[cf.fueraCriterio] : formula(c), u, celdaEstado(v)]),
+    ] : []),
+    ...(estribos ? [["Estribos adoptados", "-", estribos]] : []),
+  ];
   return (
     <>
-      {partes !== "corte" && <>
-        <div className="mt-2 text-[13px] font-bold">Diseño por flexión</div>
-        <TablaMem cab={cabFlexion} filas={flex.map((f) => f.map((c, j) => (j > 1 ? <span className="block text-center">{celdaEstado(c)}</span> : c)))} />
-      </>}
-      {partes !== "flexion" && <>
-        <div className="mt-2 text-[13px] font-bold">Diseño por corte</div>
-        <TablaMem cab={cabCorte} filas={bloque.tsvCorteIzq.map((f) => f.map((c, j) => (j > 1 ? <span className="block text-center">{celdaEstado(estadoTexto(c))}</span> : c)))} />
-      </>}
+      {conCapacidad && <TablaTitulada n={n} titulo="Cortante por capacidad" cab={["Concepto", "Unidad", "Sismo izq. → der.", "Sismo der. → izq."]} centro={[1, 2, 3]} filas={capacidad} />}
+      <TablaTitulada n={n && n + (conCapacidad ? 1 : 0)} titulo="Diseño de estribos" cab={["Concepto", "Unidad", "Valor"]} centro={[1, 2]} filas={diseno} />
     </>
   );
 }
 
-type Bloque = ReturnType<typeof calcularBloquesTramo>[number];
+const CAB_VERIF = ["Verificación", "E.060", "Unidad", "Requerido", "Colocado", "Estado"];
 
-const filaVerif = (f: string[]): ReactNode[] => [f[0], f[1], f[2], f[3], f[4], <b>{estadoTexto(f[5])}</b>];
-const CAB_VERIF = cabSimple(["Verificación", "E.060", "Unidad", "Requerido", "Colocado", "Estado"]);
-
-function filasVerificacion(bloque: Bloque): ReactNode[][] {
-  return [...bloque.verFlex.tsv, ...bloque.tsvVerCorte].map(filaVerif);
+/** Resumen de verificaciones de un tramo: una línea por regla, sin repetir el cálculo de las tablas de diseño. */
+function TablaVerificaciones({ lineas, n }: { lineas: LineaVerif[]; n: number }) {
+  return <TablaMem titulo={`Tabla ${n}. Resumen de verificaciones`} cab={CAB_VERIF}
+                   filas={lineas.map((l) => [textoLinea(l), l.norma, l.unidad, l.lim, l.col, estadoLinea(l)])} />;
 }
 
-/** Valor de una serie por caso en una abscisa medida desde la cara izquierda del tramo. */
-const NOMBRE_CASO: [CasoMemoria, string][] = [["CM", "Carga muerta (CM)"], ["CV", "Carga viva (CV)"], ["SX", "Sismo X (máx / mín)"], ["SY", "Sismo Y (máx / mín)"]];
+const claveLinea = (l: LineaVerif) => (l.tex ? l.tex.join("") : l.desc);
 
-function filasCasos(tr: TramoRender, xLocal: number): ReactNode[][] {
-  const xs = tr.x_casos ?? [];
-  return NOMBRE_CASO.flatMap(([clave, nombre]) => {
-    const c = tr.casos?.[clave];
-    if (!c) return [];
-    const v = (ys: number[]) => interp(xs, ys, xLocal);
-    const par = (hi: number[], lo: number[]) => (clave === "CM" || clave === "CV" ? n2(v(hi)) : `${n2(v(hi))} / ${n2(v(lo))}`);
-    return [[nombre, <span className="block text-right">{par(c.M_max, c.M_min)}</span>, <span className="block text-right">{par(c.V_max, c.V_min)}</span>]];
-  });
+/** Reglas de todos los tramos en el orden del resumen de cada tramo (todos lo arman en el mismo orden: flexión, corte y
+ *  torsión), aunque una regla aparezca recién en un tramo posterior; los avisos de gancho, al final. Cada regla va
+ *  después de las que la preceden en algún tramo; entre las que quedan libres, la que apareció primero. */
+function ordenarReglas(listas: LineaVerif[][]): LineaVerif[] {
+  const regla = new Map<string, LineaVerif>(), previas = new Map<string, Set<string>>();
+  listas.forEach((ls) => ls.forEach((l, i) => {
+    const c = claveLinea(l);
+    if (!regla.has(c)) { regla.set(c, l); previas.set(c, new Set()); }
+    if (i > 0) previas.get(c)!.add(claveLinea(ls[i - 1]));
+  }));
+  const puestas = new Set<string>(), pendientes = [...regla.keys()], orden: LineaVerif[] = [];
+  while (pendientes.length) {
+    // Si ninguna queda libre (dos tramos con órdenes cruzados), la primera pendiente
+    const i = Math.max(0, pendientes.findIndex((c) => [...previas.get(c)!].every((q) => puestas.has(q))));
+    const [c] = pendientes.splice(i, 1);
+    puestas.add(c);
+    orden.push(regla.get(c)!);
+  }
+  return [...orden.filter((l) => !l.aviso), ...orden.filter((l) => l.aviso)];
 }
 
-/** Tablas completas de un tramo, igual que en la ventana «Diseño por flexión y corte». */
-function TramoCompleto({ bloque, conA }: { bloque: Bloque; conA: boolean }) {
+/** Resumen de verificaciones de todos los tramos: una línea por regla y una columna por tramo con su estado. */
+function MatrizVerificaciones({ bloques }: { bloques: Bloque[] }) {
+  const clave = claveLinea;
+  const reglas = ordenarReglas(bloques.map((bl) => bl.resumen));
+  const cab = (
+    <>
+      <tr><th className={TH} /><th className={TH} /><th colSpan={bloques.length} className={`${TH} pt-1 text-center`}>Tramo</th></tr>
+      <tr>{["Verificación", "E.060", ...bloques.map((bl) => String(bl.k + 1))].map((c, i) =>
+        <th key={i} className={`${TH} pb-1 ${i ? "text-center" : "text-left"}`}>{c}</th>)}</tr>
+    </>
+  );
+  return <TablaMem cab={cab} centro={bloques.map((_, i) => i + 2)} filas={reglas.map((r) => {
+    const enTramo = bloques.map((bl) => bl.resumen.find((l) => clave(l) === clave(r)));
+    const normas = [...new Set(enTramo.flatMap((l) => (l ? [l.norma] : [])))];
+    // En la matriz, «Cumple» sin negrita: así resalta lo que no cumple
+    return [textoLinea(r, false), normas.join(", "), ...enTramo.map((l) => (!l ? "—" : l.ok && !l.estado ? "Cumple" : estadoLinea(l)))];
+  })} />;
+}
+
+/** Tablas de diseño de un tramo en la memoria de todos los tramos (sin numeración ni figuras). `conD`: el peralte
+ *  efectivo va en la tabla de flexión porque no es el mismo en toda la viga. */
+function TramoCompleto({ p, bloque, sistema, estribos, conD }: { p: PayloadDiseno; bloque: Bloque; sistema: SistemaEstructural; estribos?: string; conD: boolean }) {
+  const motivo = motivoTramoGravedad(p, bloque.k, p.tramos_render.length);
   return (
-    <div className="mt-4">
-      <h3 className="text-[15px] font-bold">Tramo {bloque.k + 1} · {bloque.b} × {bloque.h} cm</h3>
-      <TablasTramo bloque={bloque} conA={conA} completa partes="flexion" />
-      <div className="mt-2 text-[13px] font-bold">Verificación de flexión</div>
-      <TablaMem cab={CAB_VERIF} filas={bloque.verFlex.tsv.map(filaVerif)} />
-      <TablasTramo bloque={bloque} conA={conA} partes="corte" />
-      <div className="mt-2 text-[13px] font-bold">Verificación de estribos</div>
-      <TablaMem cab={CAB_VERIF} filas={bloque.tsvVerCorte.map(filaVerif)} />
+    <div className="mt-5">
+      <h3 className="text-[15px] font-bold">
+        Tramo {bloque.k + 1} · {seccionTxt(bloque.b / 100, bloque.h / 100)} · L<sub>n</sub> = {n2(p.detallado!.tramos[bloque.k].L_n)} m
+        {motivo ? <span className="font-normal"> · {motivo.toLowerCase()}, solo gravedad</span> : null}
+      </h3>
+      <TablasTramo bloque={bloque} sistema={sistema} parte="flexion" conD={conD} />
+      <TablasTramo bloque={bloque} sistema={sistema} parte="corte" estribos={estribos} />
     </div>
   );
 }
 
-const CABECERA_FLEX = ["Cara", "Mu (tonf·m)", "As requerido (cm²)", "As máx (cm²)", "Acero colocado", "As colocado (cm²)", "ϕMn (tonf·m)", "Estado"];
-const ROJO = "font-bold text-[#b91c1c]";
-
-/** Estado de una cara: pasarse del acero máximo no «cumple» aunque ϕMn alcance. */
-function EstadoFlexion({ ok, excede }: { ok: boolean; excede: boolean }) {
-  if (excede) return <span className={ROJO}>No cumple: As &gt; As máx</span>;
-  return <Estado ok={ok} />;
-}
-
-/** Torsión (E.060 11.6): datos para comparar con ETABS. `enPunto`: una sola columna con el valor del punto analizado. */
-function SeccionTorsion({ t, Tu, TuCentro, tituloTabla, enPunto = false, nEstribo, sColocado }: {
-  t: ResultadoTorsion; Tu: number; TuCentro: number; tituloTabla: string; enPunto?: boolean; nEstribo: string; sColocado: { conf: number; resto: number };
+/** Torsión que se diseña (Tu > ϕT umbral), con los valores que da ETABS: propiedades, interacción con el corte, estribos y
+ *  acero longitudinal. Si se desprecia, la memoria lo dice en una línea. `n`: primera tabla. */
+function SeccionTorsion({ t, Tu, TuCentro, n, nEstribo, sColocado, piel }: {
+  t: ResultadoTorsion; Tu: number; TuCentro: number; n: number; nEstribo: string; sColocado: { conf: number; resto: number };
+  /** Acero de piel colocado en el tramo (el del diseño o el editado). */
+  piel?: PielTramo | null;
 }) {
-  const cm2m = (v: number) => n2(v * 100);
+  const cm2m3 = (v: number) => (v * 100).toFixed(3);
   const sTxt = (s: number) => (Number.isFinite(s) ? n1(s) : "—");
+  const cols = (cara: string, centro: string) => [cara, centro];
+  const compat = t.compatibilidad && (t.TuDiseno < Tu - 1e-6 || t.TuCentroDiseno < TuCentro - 1e-6);
   return (
     <>
-      <TablaMem titulo={`${tituloTabla}. Propiedades para torsión`} cab={cabSimple(["Propiedad", "Valor"])} filas={[
-        ["Acp = b·h", `${n1(t.Acp)} cm²`], ["Pcp = 2(b + h)", `${n1(t.Pcp)} cm`],
-        ["Aoh, área al eje del estribo", `${n1(t.Aoh)} cm²`], ["Ao = 0.85·Aoh", `${n1(t.Ao)} cm²`], ["Ph, perímetro al eje del estribo", `${n1(t.Ph)} cm`],
-      ]} />
-      <Tex bloque f={`\\phi T_{umbral} = \\phi\\,0.27\\sqrt{f'_c}\\,\\frac{A_{cp}^2}{P_{cp}} = ${n2(t.umbral)}\\ \\text{tonf·m} \\qquad \\phi T_{cr} = \\phi\\,1.1\\sqrt{f'_c}\\,\\frac{A_{cp}^2}{P_{cp}} = ${n2(t.phiTcr)}\\ \\text{tonf·m}`} />
-      <p>{enPunto ? `Tu en el punto = ${n2(Tu)} tonf·m` : `Tu en las caras = ${n2(Tu)} tonf·m; Tu en el centro del tramo = ${n2(TuCentro)} tonf·m`}: {t.requiere ? "supera el umbral, se diseña por torsión." : "no supera el umbral, la torsión se desprecia."}</p>
-      <h3 className="mt-2 text-[14px] font-bold">Resistencia máxima de la sección</h3>
-      <Tex bloque f={`\\sqrt{\\left(\\frac{V_u}{b\\,d}\\right)^2 + \\left(\\frac{T_u P_h}{1.7 A_{oh}^2}\\right)^2} = ${n2(t.vCombinado)} \\;${t.dc <= 1 ? "\\le" : ">"}\\; \\phi\\left(\\frac{V_c}{b\\,d} + 2.1\\sqrt{f'_c}\\right) = ${n2(t.vMaximo)}\\ \\text{kg/cm}^2 \\quad (D/C = ${n2(t.dc)})`} />
-      <TablaMem titulo={`${tituloTabla}a. Resultados de torsión y corte para comparar con ETABS`}
-                cab={cabSimple(enPunto ? ["Parámetro", "Unidad", "En el punto"] : ["Parámetro", "Unidad", "Caras", "Centro"])}
-                filas={[
-                  ["At/s por rama", "cm²/m", cm2m(t.AtS), ...(enPunto ? [] : [cm2m(t.AtSCentro)])],
-                  ["Av/s", "cm²/m", cm2m(t.AvS), ...(enPunto ? [] : [cm2m(t.AvSCentro)])],
-                  [`s con ${nEstribo} (corte + torsión)`, "cm", sTxt(t.sTorsion), ...(enPunto ? [] : [sTxt(t.sTorsionCentro)])],
-                  ["s máx. por torsión = mín(Ph/8, 30)", "cm", n1(t.sLimite), ...(enPunto ? [] : [n1(t.sLimite)])],
-                  ["s colocado", "cm", n1(sColocado.conf), ...(enPunto ? [] : [n1(sColocado.resto)])],
-                ]} />
-      <TablaMem titulo={`${tituloTabla}b. Acero longitudinal por torsión`} cab={cabSimple(["Parámetro", "Valor"])} filas={[
-        ["Al calculado = (At/s)·Ph", `${n2(t.AlCalc)} cm²`],
-        ["Al mínimo", `${n2(t.AlMin)} cm²`],
-        ["Al de diseño", `${n2(t.AlDiseno)} cm²`],
-        ["Excedente de flexión ya colocado", `${n2(t.excedente)} cm²`],
-        ["Al neto a colocar = Al de diseño − excedente", `${n2(t.AlNeto)} cm²`],
-        ["Distribución propuesta", t.distribucion],
-      ]} />
+      <TablaMem titulo={`Tabla ${n}. Propiedades para torsión`} cab={["Propiedad", "Unidad", "Valor"]} filas={([
+        ["Acp = b·h", "cm²", n1(t.Acp)], ["Pcp = 2(b + h)", "cm", n1(t.Pcp)],
+        ["Aoh, área al eje del estribo", "cm²", n1(t.Aoh)], ["Ao = 0.85·Aoh", "cm²", n1(t.Ao)], ["Ph, perímetro al eje del estribo", "cm", n1(t.Ph)],
+      ] as ReactNode[][]).map(([c, ...r]) => [formula(c), ...r])} />
+      <Ec f={`\\phi T_{umbral} = \\phi\\,0.27\\sqrt{f'_c}\\,\\frac{A_{cp}^2}{P_{cp}} = ${n2(t.umbral)}\\ \\text{tonf·m} \\qquad \\phi T_{cr} = \\phi\\,1.1\\sqrt{f'_c}\\,\\frac{A_{cp}^2}{P_{cp}} = ${n2(t.phiTcr)}\\ \\text{tonf·m}`}
+          ref_="E.060 11.6.1 y 11.6.2.2" />
+      {/* La misma línea que cuando se desprecia, con «>»: fórmula y resultado */}
+      <P>{fx("", `T_u = ${n2(Math.max(Tu, TuCentro))} > \\phi T_{umbral} = ${n2(t.umbral)}\\ \\text{tonf·m}`)}: se diseña por torsión
+        {compat ? <>, de compatibilidad, con {n2(t.TuDiseno)} tonf·m en las caras y {n2(t.TuCentroDiseno)} tonf·m fuera del confinamiento ({fx("", "\\le \\phi T_{cr}")})</>
+          : <>, con {n2(Tu)} tonf·m en las caras y {n2(TuCentro)} tonf·m fuera del confinamiento</>}.</P>
+      <Ec f={`\\sqrt{\\left(\\frac{V_u}{b\\,d}\\right)^2 + \\left(\\frac{T_u P_h}{1.7 A_{oh}^2}\\right)^2} = ${n2(t.vCombinado)} \\;${t.dc <= 1 ? "\\le" : ">"}\\; \\phi\\left(\\frac{V_c}{b\\,d} + 2.1\\sqrt{f'_c}\\right) = ${n2(t.vMaximo)}\\ \\text{kgf/cm}^2 \\quad (D/C = ${n2(t.dc)})`}
+          ref_="Resistencia máxima de la sección (E.060 11.6.3.1)" />
+      <TablaMem titulo={`Tabla ${n + 1}. Estribos por corte y torsión`} cab={["Parámetro", "Unidad", ...cols("Caras", "Fuera de Lo")]} filas={([
+        // At/s con el Tu actuante (3 decimales, aunque sea pequeño)
+        ["At/s por rama = Tu/(2·ϕ·Ao·fy)", "cm²/m", ...cols(cm2m3(t.AtSCalc), cm2m3(t.AtSCalcCentro))],
+        ["Av/s = Vs/(fy·d)", "cm²/m", ...cols(cm2m3(t.AvS), cm2m3(t.AvSCentro))],
+        [fx("", "s", ` con ${nEstribo} (corte + torsión)`), "cm", ...cols(sTxt(t.sTorsion), sTxt(t.sTorsionCentro))],
+        ["s máx. por torsión = mín(Ph/8, 30)", "cm", ...cols(n1(t.sLimite), n1(t.sLimite))],
+        ...(t.requiere ? [["s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)", "cm", ...cols(n1(t.sMinimo), n1(t.sMinimo))]] : []),
+        ["s colocado", "cm", ...cols(n1(sColocado.conf), n1(sColocado.resto))],
+      ] as ReactNode[][]).map(([c, ...r]) => [formula(c), ...r])} />
+      <TablaMem titulo={`Tabla ${n + 2}. Acero longitudinal por torsión`} cab={["Parámetro", "Unidad", "Valor"]} centro={[2]} filas={([
+        ["Al calculado = (At/s)·Ph", "cm²", n2(t.AlCalc)],
+        ["Al mínimo", "cm²", n2(t.AlMin)],
+        ["Al de diseño", "cm²", n2(t.AlDiseno)],
+        ["Excedente de flexión", "cm²", n2(t.excedente)],
+        ["Al neto = Al de diseño − excedente", "cm²", n2(t.AlNeto)],
+        ["Distribución", "-", t.distribucion],
+        ["Acero de piel colocado", "-", piel && piel.n > 0 ? `${piel.n}Ø${piel.diametro} c/cara` : "Sin piel"],
+      ] as ReactNode[][]).map(([c, ...r]) => [formula(c), ...r])} />
     </>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Modo 1 · Memoria en un punto
+// Modo 1 · Memoria del tramo
 // ---------------------------------------------------------------------------
-function MemoriaPunto({ p, viga, xIn, sistema }: { p: PayloadDiseno; viga: VigaEdificio; xIn: number | null; sistema: SistemaEstructural }) {
-  const curvas = p.curvas_analiticas;
-  let x = xIn;
-  if (x == null) { // punto crítico: máximo Mu−
-    let best = -1;
-    curvas.forEach((c) => c.Mu_neg.forEach((m, i) => { if (Math.abs(m) > best) { best = Math.abs(m); x = c.x_global[i]; } }));
-  }
-  const xx = x ?? 0;
-  const c = curvas.find((q) => xx >= q.x_global[0] - 1e-6 && xx <= q.x_global[q.x_global.length - 1] + 1e-6)
-    ?? curvas.reduce((a, q) => (Math.abs(q.x_global[0] - xx) < Math.abs(a.x_global[0] - xx) ? q : a));
-  const k = c.tramo_idx;
-  const xc = Math.min(Math.max(xx, c.x_global[0]), c.x_global[c.x_global.length - 1]);
-  const t = p.detallado!.tramos[k];
-  const est = t.estribos;
-  const sec = seccionesDePayload(p)[k];
-  const cfg = p.viga.config;
-  const barrasEn = (cara: "sup" | "inf") => p.barras_despiece.filter((b) => b.cara === cara && b.x_inicio <= xc && xc <= b.x_fin);
-  const As = (cara: "sup" | "inf") => barrasEn(cara).reduce((s, b) => s + b.area, 0);
-  const capas = (cara: "sup" | "inf") => Math.max(1, ...barrasEn(cara).map((b) => b.capa));
-  const db = (cara: "sup" | "inf") => Math.max(0, ...barrasEn(cara).map((b) => diamBarra(b.diametro)));
-  const dDe = (cara: "sup" | "inf") => (cfg.metodo_peralte_d === "practico"
-    ? sec.h - (capas(cara) >= 2 ? cfg.d_practico_2capas : cfg.d_practico_1capa)
-    : sec.h - sec.rec_libre - sec.db_estribo - db(cara) / 2);
-  const d = dDe("sup"), dI = dDe("inf");
-  const AsS = As("sup"), AsI = As("inf");
-  const MuN = Math.abs(interp(c.x_global, c.Mu_neg, xc)), MuP = Math.max(0, interp(c.x_global, c.Mu_pos, xc));
-  const Vu = Math.abs(interp(c.x_global, c.Vu, xc));
-  const VuAna = Math.max(Math.abs(interp(c.x_global, c.Vu_max, xc)), Math.abs(interp(c.x_global, c.Vu_min, xc)));
-  const phiS = phiMnExacto(AsS, d, AsI, sec.h - dI, sec, false), phiI = phiMnExacto(AsI, dI, AsS, sec.h - d, sec, false);
-  const phiSc = phiMnExacto(AsS, d, AsI, sec.h - dI, sec, true), phiIc = phiMnExacto(AsI, dI, AsS, sec.h - d, sec, true);
-  const aS = (AsS * sec.fy) / (0.85 * sec.fc * sec.b), aI = (AsI * sec.fy) / (0.85 * sec.fc * sec.b);
-  const aci = cfg.criterios_aci !== false;
-  const rb = rhoBalanceada(sec.fc, sec.fy), rmax = rhoMax(sec.fc, sec.fy, sistema), asmin = asMin(sec.fc, sec.fy, sec.b, sec.h, d, aci);
-  const asminI = asMin(sec.fc, sec.fy, sec.b, sec.h, dI, aci);
-  const rhoCuantia = (fmla: boolean) => (fmla ? "\\frac{0.7\\sqrt{f'_c}}{f_y}" : `\\frac{0.7\\sqrt{${sec.fc}}}{${sec.fy}}`);
-  const rhoMinTex = (fmla: boolean) => {
-    const otro = fmla ? "\\frac{14.06}{f_y}" : `\\frac{14.06}{${sec.fy}}`;
-    return `\\max\\left(${rhoCuantia(fmla)},\\ ${otro}\\right)`;
-  };
-  const mcrPunto = mcr(sec.fc, sec.b, sec.h);
-  const calcS = Math.max(asRequerido(MuN, sec.b, d, sec.fc, sec.fy), 0), calcI = Math.max(asRequerido(MuP, sec.b, dI, sec.fc, sec.fy), 0);
-  // ACI 318: si el análisis pide menos que el mínimo basta 4/3·As; la E.060 sísmica exige siempre el mínimo
-  const exigS = asMinExigido(calcS, asmin, aci), exigI = asMinExigido(calcI, asminI, aci);
-  const reqS = Math.max(calcS, exigS), reqI = Math.max(calcI, exigI);
-  const b1 = beta1(sec.fc);
-  const colocado = (cara: "sup" | "inf") => barrasEn(cara).map((q) => `${q.cantidad}ø${q.diametro}`).join(" + ") || "-";
-  const cumpleCara = (phi: number, Mu: number, As_: number, exig: number) => phi >= Mu - 1e-3 && (Mu <= 1e-3 || As_ >= exig - 1e-3);
-  const filasPorCaso = filasCasos(p.tramos_render[k], xc - c.x_global[0]);
-  const facesIguales = Math.abs(d - dI) < 0.05;
-  const asmaxS = rmax * sec.b * d, asmaxI = rmax * sec.b * dI;
-  // Con A's considerado el límite suma el aporte del acero en compresión (E.060 10.3.4), igual que en el diseño
-  const limCara = (Mu: number, As_: number, d_: number, Ac: number, dc: number, base: number) =>
-    (cfg.considerar_as_compresion ? analizarSeccionDoble(Mu, As_, d_, Ac, dc, sec, true, rmax).As_max : base);
-  const limS = limCara(MuN, AsS, d, AsI, sec.h - dI, asmaxS), limI = limCara(MuP, AsI, dI, AsS, sec.h - d, asmaxI);
-  const avisoCara = (nombre: string, As_: number, req: number, lim: number) => (As_ > lim + 1e-2
-    ? [`Cara ${nombre}: el acero colocado (${n2(As_)} cm²) supera el acero máximo (${n2(lim)} cm²)${req > lim + 1e-2 ? `; incluso el requerido (${n2(req)} cm²) lo supera` : ""}. Aumente la sección o la resistencia del concreto, o considere el acero en compresión.`]
-    : req > lim + 1e-2 ? [`Cara ${nombre}: el acero requerido (${n2(req)} cm²) supera el acero máximo (${n2(lim)} cm²).`] : []);
-  const avisosAsMax = [...avisoCara("superior", AsS, reqS, limS), ...avisoCara("inferior", AsI, reqI, limI)];
-
-  // Estribos en el punto
-  const er = p.estribos_render[k];
-  const tr = p.tramos_render[k];
-  const sCm = er && tr ? separacionEstribo(er, Math.min(xc - tr.x_inicio, tr.x_fin - xc)) * 100 : 0;
-  const dV = est.d_corte as number;
-  const Av = er ? er.n_ramas * areaBarra(er.diametro) : 0;
-  const Vc = (0.53 * Math.sqrt(sec.fc) * sec.b * dV) / 1000;
-  const Vs = sCm > 0 ? Math.min(est.Vs_max ?? Infinity, (Av * sec.fy * dV) / (sCm * 1000)) : 0;
-  const phiVn = 0.85 * (Vc + Vs);
-  const traccion = MuN >= MuP ? "sup" : "inf";
-  const AsTr = traccion === "sup" ? AsS : AsI;
-  const exigTr = traccion === "sup" ? exigS : exigI;
-  const phiVcPunto = 0.85 * Vc;
-  const VsPunto = Math.max(0, (Vu - phiVcPunto) / 0.85);
-  const avSPunto = Math.max((VsPunto * 1000) / (sec.fy * dV), Vu > phiVcPunto / 2 ? (Math.max(0.2 * Math.sqrt(sec.fc), 3.5) * sec.b) / sec.fy : 0) * 100;
-  const TuPunto = c.Tu_max && c.Tu_min ? Math.max(Math.abs(interp(c.x_global, c.Tu_max, xc)), Math.abs(interp(c.x_global, c.Tu_min, xc))) : null;
-  const torsionPunto = TuPunto !== null && er ? disenoTorsion({
-    fc: sec.fc, fy: sec.fy, b: sec.b, h: sec.h, recLibre: sec.rec_libre, dbEst: diamBarra(er.diametro), areaEst: areaBarra(er.diametro), nRamas: er.n_ramas, d: dV,
-    Tu: TuPunto, TuCentro: TuPunto, Vu, Vs: VsPunto, VsCentro: VsPunto, excedenteSup: AsS - reqS, excedenteInf: AsI - reqI,
-  }) : null;
-
-  return (
-    <>
-      <h1 className="text-center text-[22px]">Memoria de cálculo - {viga.label}</h1>
-      <p className="text-center text-[15px]">Punto x = {xc.toFixed(2)} m · Tramo {k + 1} · NTE E.060</p>
-      <p className="mt-2 text-center text-[12px] italic">{textoNorma(cfg)}</p>
-
-      <h2 className="mt-6 text-[16px] font-bold">1. Ubicación y datos de la sección</h2>
-      <TablaMem titulo="Tabla 1. Ubicación y datos de la sección" cab={cabSimple(["Dato", "Valor"])} filas={[
-        ["Pórtico / nivel", `${viga.label}`], ["Tramo", `Tramo ${k + 1} (Ln = ${n2(t.L_n)} m)`],
-        ["Punto analizado", `x = ${xc.toFixed(2)} m desde el inicio del pórtico (${(xc - c.x_global[0]).toFixed(2)} m desde la cara izquierda del tramo)`],
-        ["Sección", `b × h = ${sec.b} × ${sec.h} cm, recubrimiento libre r = ${sec.rec_libre} cm`],
-        ["Materiales", `f'c = ${sec.fc} kgf/cm², fy = ${sec.fy} kgf/cm²`],
-        ["Factores ϕ (E.060 9.3.2)", "ϕ flexión = 0.90, ϕ cortante = 0.85"],
-      ]} />
-      <Tex bloque f={cfg.metodo_peralte_d === "practico"
-        ? `d = h - ${capas("sup") >= 2 ? cfg.d_practico_2capas : cfg.d_practico_1capa} = ${sec.h} - ${capas("sup") >= 2 ? cfg.d_practico_2capas : cfg.d_practico_1capa} = ${d.toFixed(1)}\\ \\text{cm}`
-        : `d = h - r - \\phi_e - \\phi_b/2 = ${d.toFixed(1)}\\ \\text{cm}`} />
-
-      <h2 className="mt-5 text-[16px] font-bold">2. Solicitaciones en el punto</h2>
-      <p>Envolvente de las combinaciones de la NTE E.060 (9.2 y 21.4) interpolada entre las estaciones del análisis vecinas:</p>
-      <Tex bloque f="U = 1.4\,CM + 1.7\,CV \qquad U = 1.25\,(CM + CV) \pm S \qquad U = 0.9\,CM \pm S" />
-      {sistema !== "porticos" && <Tex bloque f="U_V = 1.25\,(CM + CV) \pm 2.5\,S \qquad U_V = 0.9\,CM \pm 2.5\,S\ \text{(cortante, 21.4.3 b)}" />}
-      <TablaMem titulo="Tabla 2. Solicitaciones en el punto" cab={cabSimple(["Solicitación", "Valor", "Combinación"])} filas={[
-        ["Momento negativo Mu⁻ (tracción arriba)", `${n2(MuN)} tonf·m`, "ENV E.060"],
-        ["Momento positivo Mu⁺ (tracción abajo)", `${n2(MuP)} tonf·m`, "ENV E.060"],
-        ["Cortante Vu", `${n2(Vu)} tonf`, "ENV E.060"],
-      ]} />
-      {filasPorCaso.length
-        ? <TablaMem titulo="Tabla 3. Solicitaciones en el punto por caso de carga" filas={filasPorCaso}
-                    cab={<tr><th className="px-1.5 py-1 text-left font-semibold">Caso</th><th className="px-1.5 py-1 text-right font-semibold">M (tonf·m)</th><th className="px-1.5 py-1 text-right font-semibold">V (tonf)</th></tr>} />
-        : <p className="text-[12px] italic">Tabla 3 no disponible: este modelo se guardó sin fuerzas por caso (CM, CV, sismo). Vuelva a importarlo de ETABS para verla.</p>}
-
-      <h2 className="mt-5 text-[16px] font-bold">3. Flexión (E.060 10.2, 10.3 y 10.5)</h2>
-      <h3 className="mt-2 text-[14px] font-bold">Acero mínimo</h3>
-      {aci ? <>
-        {facesIguales
-          ? <Tex bloque f={`A_{s,min} = ${rhoMinTex(true)}\\,b_w\\,d = ${rhoMinTex(false)} \\cdot ${sec.b} \\cdot ${d.toFixed(1)} = ${n2(asmin)}\\ \\text{cm}^2`} />
-          : <>
-            <Tex bloque f={`A_{s,min}^{-} = ${rhoMinTex(true)}\\,b_w\\,d = ${rhoMinTex(false)} \\cdot ${sec.b} \\cdot ${d.toFixed(1)} = ${n2(asmin)}\\ \\text{cm}^2`} />
-            <Tex bloque f={`A_{s,min}^{+} = ${rhoMinTex(false)} \\cdot ${sec.b} \\cdot ${dI.toFixed(1)} = ${n2(asminI)}\\ \\text{cm}^2`} />
-          </>}
-        <p>Criterio ACI 318: si el As del análisis es menor que el mínimo, basta el menor entre A<sub>s,min</sub> y 4/3·A<sub>s</sub> del análisis.</p>
-      </> : <>
-        <Tex bloque f={`M_{cr} = \\frac{f_r\\,b\\,h^2}{6} = \\frac{2\\sqrt{${sec.fc}} \\cdot ${sec.b} \\cdot ${sec.h}^2}{6} = ${n2(mcrPunto)}\\ \\text{tonf·m}`} />
-        <Tex bloque f={`A_{s,min} = \\max\\left(${rhoCuantia(true)}\\,b_w\\,d,\\ A_s(\\phi M_n = 1.2\\,M_{cr})\\right) = ${n2(asmin)}\\ \\text{cm}^2${facesIguales ? "" : `\\ (\\text{arriba}),\\quad ${n2(asminI)}\\ \\text{cm}^2\\ (\\text{abajo})`}`} />
-        <p>Por disposición sísmica (E.060 21.4.4.1 y 21.5.2.1) este mínimo se coloca siempre, sin aplicar 4/3·A<sub>s</sub>.</p>
-      </>}
-      <h3 className="mt-2 text-[14px] font-bold">Acero máximo</h3>
-      <p>Con la cuantía balanceada y el límite de la norma ({sistema === "porticos" ? "pórticos: ρ ≤ 0.025" : "muros/dual: 0.75ρb"}):</p>
-      <Tex bloque f={`\\rho_b = 0.85\\,\\beta_1\\,\\frac{f'_c}{f_y}\\,\\frac{6000}{6000+f_y} = 0.85(${b1})\\frac{${sec.fc}}{${sec.fy}}\\frac{6000}{${6000 + sec.fy}} = ${rb.toFixed(4)}`} />
-      {facesIguales
-        ? <Tex bloque f={`A_{s,max} = \\rho_{max}\\,b\\,d = ${rmax.toFixed(4)} \\cdot ${sec.b} \\cdot ${d.toFixed(1)} = ${n2(asmaxS)}\\ \\text{cm}^2`} />
-        : <>
-          <Tex bloque f={`A_{s,max}^{-} = \\rho_{max}\\,b\\,d = ${rmax.toFixed(4)} \\cdot ${sec.b} \\cdot ${d.toFixed(1)} = ${n2(asmaxS)}\\ \\text{cm}^2`} />
-          <Tex bloque f={`A_{s,max}^{+} = ${rmax.toFixed(4)} \\cdot ${sec.b} \\cdot ${dI.toFixed(1)} = ${n2(asmaxI)}\\ \\text{cm}^2`} />
-        </>}
-      {cfg.considerar_as_compresion && <p className="text-[12px]">Con acero en compresión considerado, el límite aumenta a As máx + A's·f's/fy: {n2(limS)} cm² arriba y {n2(limI)} cm² abajo.</p>}
-      <h3 className="mt-2 text-[14px] font-bold">Acero requerido y colocado</h3>
-      <p>Área requerida para el momento último (solución cerrada de Mu = ϕ·As·fy·(d − a/2)):</p>
-      <Tex bloque f={`A_s = \\frac{0.85\\,f'_c\\,b\\,d}{f_y}\\left(1 - \\sqrt{1 - \\frac{2\\,M_u}{\\phi\\,0.85\\,f'_c\\,b\\,d^2}}\\right)`} />
-      <TablaMem titulo="Tabla 4. Flexión (E.060 10.2, 10.3 y 10.5)" cab={cabSimple(CABECERA_FLEX)} filas={[
-        ["Superior (Mu⁻)", n2(MuN), n2(reqS), n2(limS), colocado("sup"), <span className={AsS > limS + 1e-2 ? ROJO : ""}>{n2(AsS)}</span>, n2(phiS),
-          <EstadoFlexion ok={cumpleCara(phiS, MuN, AsS, exigS)} excede={AsS > limS + 1e-2} />],
-        ["Inferior (Mu⁺)", n2(MuP), n2(reqI), n2(limI), colocado("inf"), <span className={AsI > limI + 1e-2 ? ROJO : ""}>{n2(AsI)}</span>, n2(phiI),
-          <EstadoFlexion ok={cumpleCara(phiI, MuP, AsI, exigI)} excede={AsI > limI + 1e-2} />],
-      ]} />
-      {avisosAsMax.map((t) => <p key={t} className={`mt-1 border-l-[3px] border-[#b91c1c] pl-2 ${ROJO}`}>{t}</p>)}
-      <p>Con el acero realmente colocado en el punto, la profundidad del bloque de compresiones y el momento resistente son:</p>
-      <Tex bloque f={`a = \\frac{A_s f_y}{0.85 f'_c b} = \\frac{${n2(AsS)} \\cdot ${sec.fy}}{0.85 \\cdot ${sec.fc} \\cdot ${sec.b}} = ${n2(aS)}\\ \\text{cm}`} />
-      <Tex bloque f={`\\phi M_n^- = \\phi A_s f_y \\left(d - \\frac{a}{2}\\right) = 0.90 \\cdot ${n2(AsS)} \\cdot ${sec.fy} \\left(${d.toFixed(1)} - \\frac{${n2(aS)}}{2}\\right) = ${n2(phiS)}\\ \\text{tonf·m}`} />
-      <Tex bloque f={`a = \\frac{A_s f_y}{0.85 f'_c b} = \\frac{${n2(AsI)} \\cdot ${sec.fy}}{0.85 \\cdot ${sec.fc} \\cdot ${sec.b}} = ${n2(aI)}\\ \\text{cm}`} />
-      <Tex bloque f={`\\phi M_n^+ = \\phi A_s f_y \\left(d - \\frac{a}{2}\\right) = 0.90 \\cdot ${n2(AsI)} \\cdot ${sec.fy} \\left(${dI.toFixed(1)} - \\frac{${n2(aI)}}{2}\\right) = ${n2(phiI)}\\ \\text{tonf·m}`} />
-      <p className="text-[12px]">d es el peralte al centroide del acero en tracción (con varias capas, ponderado por el área de cada capa). La verificación final
-        de ϕMn por compatibilidad de deformaciones, con el acero en compresión (E.060 10.2): ϕMn⁻ = {n2(phiSc)} tonf·m y ϕMn⁺ = {n2(phiIc)} tonf·m.</p>
-
-      <h2 className="mt-5 text-[16px] font-bold">4. Cortante (E.060 11.3 y 11.5 y 21.4.3)</h2>
-      {sistema === "porticos"
-        ? <p>Cortante de diseño por capacidad: (M<sub>pr,i</sub> + M<sub>pr,d</sub>)/L<sub>n</sub> en cada sentido del sismo, más el isostático de 1.25(CM+CV) en el punto (21.5.4); nunca menor que el del análisis.</p>
-        : <p>Cortante de diseño por capacidad: (M<sub>i</sub> + M<sub>d</sub>)/L<sub>n</sub> con M<sub>n</sub> de las caras en cada sentido del sismo, más el isostático
-          de 1.25(CM+CV) en el punto, y no más que el de 1.25(CM+CV) ± 2.5 S y 0.9CM ± 2.5 S (21.4.3 b); nunca menor que el del análisis.</p>}
-      <Tex bloque f={`V_u = ${n2(Vu)}\\ \\text{tonf} \\quad (V \\text{ del análisis} = ${n2(VuAna)}\\ \\text{tonf})`} />
-      <Tex bloque f={`V_c = 0.53\\sqrt{f'_c}\\,b_w d = 0.53\\sqrt{${sec.fc}} \\cdot ${sec.b} \\cdot ${n1(dV)} = ${n2(Vc)}\\ \\text{tonf}`} />
-      {er && <p>Estribos en el punto: ø{er.diametro} de {er.n_ramas} ramas espaciados a {sCm % 1 ? sCm.toFixed(1) : sCm.toFixed(0)} cm.</p>}
-      <Tex bloque f={`V_s = \\frac{A_v f_y d}{s} = \\frac{${n2(Av)} \\cdot ${sec.fy} \\cdot ${n1(dV)}}{${n1(sCm)}} = ${n2(Vs)}\\ \\text{tonf} \\qquad \\phi V_n = \\phi (V_c + V_s) = ${n2(phiVn)}\\ \\text{tonf}`} />
-      <Tex bloque f={`V_u = ${n2(Vu)}\\ \\text{tonf} \\;${Vu <= phiVn + 1e-3 ? "\\le" : ">"}\\; \\phi V_n = ${n2(phiVn)}\\ \\text{tonf}`} />
-      <p>Para comparar con ETABS: Av/s requerido = {n2(avSPunto)} cm²/m; Av/s colocado = {sCm > 0 ? n2((Av / sCm) * 100) : "—"} cm²/m.</p>
-
-      <h2 className="mt-5 text-[16px] font-bold">5. Torsión (E.060 11.6)</h2>
-      {torsionPunto && TuPunto !== null
-        ? <SeccionTorsion t={torsionPunto} Tu={TuPunto} TuCentro={TuPunto} tituloTabla="Tabla 5" enPunto nEstribo={`ø${er!.diametro}`} sColocado={{ conf: sCm, resto: sCm }} />
-        : <p className="italic">No disponible: este modelo se guardó sin el torsor. Diseñe de nuevo la viga para verlo.</p>}
-
-      <h2 className="mt-5 text-[16px] font-bold">6. Verificación del punto</h2>
-      <TablaMem cab={cabSimple(["Revisión", "Demanda", "Resistencia", "Estado"])} filas={[
-        ["Flexión negativa", `Mu⁻ = ${n2(MuN)} tonf·m`, `ϕMn⁻ = ${n2(phiS)} tonf·m`, <Estado ok={phiS >= MuN - 1e-3} />],
-        ["Flexión positiva", `Mu⁺ = ${n2(MuP)} tonf·m`, `ϕMn⁺ = ${n2(phiI)} tonf·m`, <Estado ok={phiI >= MuP - 1e-3} />],
-        ["Acero mínimo (tracción)", `${aci ? "mín(As mín, 4/3·As)" : "As mín"} = ${n2(exigTr)} cm²`, `As = ${n2(AsTr)} cm²`, <Estado ok={AsTr >= exigTr - 1e-3} />],
-        ["Acero máximo, cara superior", `As = ${n2(AsS)} cm²`, `As máx = ${n2(limS)} cm²`, <Estado ok={AsS <= limS + 1e-2} />],
-        ["Acero máximo, cara inferior", `As = ${n2(AsI)} cm²`, `As máx = ${n2(limI)} cm²`, <Estado ok={AsI <= limI + 1e-2} />],
-        ["Cortante", `Vu = ${n2(Vu)} tonf`, `ϕVn = ${n2(phiVn)} tonf`, <Estado ok={Vu <= phiVn + 1e-3} />],
-        ...(torsionPunto ? [["Torsión: resistencia máxima", `${n2(torsionPunto.vCombinado)} kg/cm²`, `${n2(torsionPunto.vMaximo)} kg/cm²`, <Estado ok={torsionPunto.dc <= 1} />]] : []),
-      ]} />
-
-      <h2 className="mt-5 text-[16px] font-bold">7. Figuras</h2>
-      <FiguraElevacion p={p} k={k} x={xc} n={1} />
-      <FiguraSeccion p={p} x={xc} traccion={traccion} n={2} textoEstribo={er ? `ø${er.diametro} @ ${Math.round(sCm)} cm` : ""} />
-      {torsionPunto && <FiguraTorsor p={p} k={k} n={3} umbral={torsionPunto.umbral} x={xc} />}
-    </>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Modo 2 · Memoria del tramo
-// ---------------------------------------------------------------------------
-function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion }: {
+function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion, fisuracion }: {
   p: PayloadDiseno; viga: VigaEdificio; k: number; sistema: SistemaEstructural; bloque: Bloque; deflexion?: ReturnType<typeof verificarDeflexionViga>["tramos"][number];
+  fisuracion?: ReturnType<typeof verificarFisuracionViga>["tramos"][number];
 }) {
   const t = p.detallado!.tramos[k];
   const sec = seccionesDePayload(p)[k];
   const cfg = p.viga.config;
-  const apIzq = p.apoyos_render[k], apDer = p.apoyos_render[k + 1];
   const er = p.estribos_render[k];
-  const d1 = cfg.d_practico_1capa, d2 = cfg.d_practico_2capas;
-  const peralte = cfg.metodo_peralte_d === "practico"
-    ? `d = h − ${d1} = ${(sec.h - d1).toFixed(1)} cm (dos capas: h − ${d2} = ${(sec.h - d2).toFixed(1)} cm)`
-    : `d = ${n1(t.capacidades.izq.d_sup)} cm (al centroide del acero en tracción)`;
-  const sTxt = (s: number) => { const cm = s * 100; return cm % 1 ? cm.toFixed(1) : cm.toFixed(0); };
   const cf = bloque.conf;
-  const textoEstribos = String(t.estribos.texto ?? er?.rotulo_texto ?? "").replace("□ Ø", "ø");
-  const cumpleConf = cf.sCm <= cf.sMaxConfCm + 1e-6 && cf.s1Cm <= cf.s1MaxCm + 1e-6 && cf.sncCm <= cf.dCorte / 2 + 1e-6;
-  const LnTxt = n2(t.L_n);
+  const estribos = estribosDe(p, k) ?? "";
+  const nEstribo = `Ø${er?.diametro ?? t.estribos.nom_est}`;
 
-  // Bastones del tramo: longitud desde la cara del apoyo, o total si es el bastón central
+  // Bastones del tramo: lo que se prolonga el corte teórico, su desarrollo y la longitud desde la cara (total en el central)
   const tramoRender = p.tramos_render[k];
+  const exacto = cfg.criterio_corte !== "coeficientes";
   const bastones = p.barras_despiece.filter((b) => !b.tipo.startsWith("CORRIDA")).flatMap((b): ReactNode[][] => {
-    const cara = b.cara === "sup" ? "sup." : "inf.";
-    const txt = `${b.cantidad}ø${b.diametro}`;
-    if (b.apoyo_idx === k && b.L_der) return [[`Bastón ${cara} izq.`, txt, n2(b.L_der)]];
-    if (b.apoyo_idx === k + 1 && b.L_izq) return [[`Bastón ${cara} der.`, txt, n2(b.L_izq)]];
-    if (b.apoyo_idx === null && b.x_inicio >= tramoRender.x_inicio - 1e-3 && b.x_fin <= tramoRender.x_fin + 1e-3) return [[`Bastón ${cara} central`, txt, n2(b.x_fin - b.x_inicio)]];
+    const db = diamBarra(b.diametro), cara = b.cara === "sup" ? "Superior" : "Inferior";
+    const fila = (lado: string, L: number): ReactNode[][] => [[`${cara} ${lado}`, `${b.cantidad}Ø${b.diametro}`, ...(exacto ? [
+      n2(Math.max(peralteEfectivo(cfg, sec, db, b.capa), 12 * db) / 100), n2(ldE060(db, b.cara === "sup" && sec.superior, sec.fc, sec.fy, sec.norma) / 100),
+    ] : []), n2(L)]];
+    if (b.apoyo_idx === k && b.L_der) return fila("izquierdo", b.L_der);
+    if (b.apoyo_idx === k + 1 && b.L_izq) return fila("derecho", b.L_izq);
+    if (b.apoyo_idx === null && b.x_inicio >= tramoRender.x_inicio - 1e-3 && b.x_fin <= tramoRender.x_fin + 1e-3) return fila("central", b.x_fin - b.x_inicio);
     return [];
   });
-  const criterioCorte = cfg.criterio_corte === "coeficientes"
-    ? "coeficientes: fracciones de la luz libre"
-    : cfg.criterio_corte === "envolvente_exacta"
-      ? "exacto: desde el punto de corte teórico se prolonga máx(d, 12db) y se garantiza Ld desde la sección de máximo esfuerzo (E.060 12.10.3)"
-      : "crítico: el mayor entre el corte exacto, máx(d, 12db) y Ld (E.060 12.10.3), y los coeficientes de la luz libre";
+  const criterioCorte: ReactNode = cfg.criterio_corte === "coeficientes"
+    ? "Longitudes por coeficientes de la luz libre."
+    : <>{cfg.criterio_corte === "critico" ? "El mayor entre los coeficientes de la luz libre y el corte exacto: desde" : "Desde"} el punto de corte teórico del
+      diagrama se prolonga {fx("", "\\max(d,\\ 12\\,d_b)")}, y no menos que {fx("", "l_d")} desde la sección de máximo esfuerzo (E.060 12.10.3).</>;
 
   const anclajes = verificarGanchos(p, p.barras_despiece).filter((v) => v.ambito.startsWith(`Apoyo ${k} `) || v.ambito.startsWith(`Apoyo ${k + 1} `));
-  const sismico = sistema !== "albanileria" && sistema !== "no_sismica";
-  const curvaT = p.curvas_analiticas[k];
-  const tuAbs = curvaT.Tu_max && curvaT.Tu_min ? curvaT.Tu_max.map((v, i) => Math.max(Math.abs(v), Math.abs(curvaT.Tu_min![i]))) : [0];
-  const TuCaras = Math.max(tuAbs[0], tuAbs[tuAbs.length - 1]);
-  const TuCentro = Math.max(...tuAbs.filter((_, i) => i >= tuAbs.length * 0.25 && i <= tuAbs.length * 0.75), 0);
-  let nSec = 3;
+  const TuCaras = bloque.tuTorsion.caras, TuCentro = bloque.tuTorsion.fuera;
+  const suspensiones = (p.suspensiones ?? []).filter((q) => q.tramo_idx === k);
+  // Secciones, tablas y figuras numeradas en el orden en que aparecen
+  let nSec = 3, nTab = 0, nFig = 0;
+  const tabla = (cuantas = 1): number => { nTab += cuantas; return nTab - cuantas + 1; };
+  const d = dComun(bloque);
+  const torsionDiseno = !!bloque.torsion?.requiere;
+  // Deflexiones: Ie promedio según los extremos continuos (E.060 9.6.2.4); en un voladizo, el del empotramiento
+  const libreIzq = p.apoyos_render[k]?.tipo === "libre";
+  const ieTex = !deflexion || deflexion.volado ? "I_e"
+    : deflexion.continuo[0] && deflexion.continuo[1] ? "I_e = \\dfrac{I_{e1} + I_{e2} + 2\\,I_{e3}}{4}"
+      : deflexion.continuo[0] ? "I_e = \\dfrac{I_{e1} + 2\\,I_{e3}}{3}" : deflexion.continuo[1] ? "I_e = \\dfrac{I_{e2} + 2\\,I_{e3}}{3}" : "I_e = I_{e3}";
   return (
     <>
-      <h1 className="text-center text-[22px]">Memoria de cálculo - {viga.label}</h1>
-      <p className="text-center text-[15px]">Tramo {k + 1} · NTE E.060</p>
-      <p className="mt-2 text-center text-[12px] italic">{textoNorma(cfg)}</p>
+      <Encabezado elemento={ELEMENTO} detalle={`${idTramo(viga, k)} · ${seccionTxt(sec.b / 100, sec.h / 100)}`} />
 
-      <h2 className="mt-6 text-[16px] font-bold">1. Datos del tramo</h2>
-      <TablaMem titulo="Tabla 1. Datos del tramo" cab={cabSimple(["Dato", "Valor"])} filas={[
-        ["Pórtico / nivel", `${viga.label} - ${viga.nivel}`],
-        ["Tramo", `Tramo ${k + 1}, entre ${apIzq.label} (${apIzq.tipo}) y ${apDer.label} (${apDer.tipo})`],
-        ["Luz libre", `Ln = ${n2(t.L_n)} m`],
-        ["Sección", `b × h = ${sec.b} × ${sec.h} cm, recubrimiento r = ${sec.rec_libre.toFixed(1)} cm, estribo ø${er?.diametro ?? t.estribos.nom_est}`],
-        ["Peralte efectivo", peralte],
-        ["Materiales", `f'c = ${sec.fc} kgf/cm², fy = ${sec.fy} kgf/cm²`],
-        ["Sistema estructural", `${NOMBRES_SISTEMA[sistema]}, dirección ${viga.direccion}`],
-        ["Sección de diseño", "cara del apoyo (E.060 8.3.3)"],
-        ["Combinaciones (E.060 9.2)", COMBINACIONES],
+      <H2>1. Datos del tramo</H2>
+      <TablaParametros titulo={`Tabla ${tabla()}. Materiales y geometría`} filas={[
+        ["b", `${sec.b} cm`, "Ancho de la viga"],
+        ["h", `${sec.h} cm`, "Peralte de la viga"],
+        ["r", `${sec.rec_libre.toFixed(1)} cm`, "Recubrimiento libre al estribo"],
+        ...(d !== null ? [["d", `${n1(d)} cm`, "Peralte efectivo"] as [string, string, string]] : []),
+        ["L_n", `${n2(t.L_n)} m`, "Luz libre, de cara a cara"],
+        ["f'_c", `${sec.fc} kgf/cm²`, "Resistencia a compresión del concreto"],
+        ["f_y", `${sec.fy} kgf/cm²`, "Fluencia del acero"],
+        ["", sistemaCorto(sistema, motivoTramoGravedad(p, k, viga.viga.tramos.length)), `Sistema estructural, dirección ${viga.direccion}${sistema === "albanileria" && p.viga.config?.amplificar_albanileria !== false ? "; momentos × 1.25" : ""}`],
       ]} />
-      <FiguraElevacion p={p} k={k} n={1} />
+      <FiguraElevacion p={p} k={k} n={++nFig} />
 
-      <h2 className="mt-5 text-[16px] font-bold">2. Diseño por flexión del tramo</h2>
-      <TablasTramo bloque={bloque} conA={cfg.considerar_as_compresion} partes="flexion" />
-      <h2 className="mt-5 text-[16px] font-bold">3. Diseño por cortante del tramo</h2>
-      <TablasTramo bloque={bloque} conA={cfg.considerar_as_compresion} partes="corte" />
-      <p>Estribos: {textoEstribos} (L<sub>o</sub> = 2h = {n2((2 * sec.h) / 100)} m).</p>
+      <H2>2. Diseño por flexión</H2>
+      <TablasTramo bloque={bloque} sistema={sistema} parte="flexion" conD={d === null} n={tabla()} />
+      <H2>3. Diseño por cortante</H2>
+      <TablasTramo bloque={bloque} sistema={sistema} parte="corte" estribos={estribos} n={tabla(conSismo(sistema) ? 2 : 1)} />
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Torsión (E.060 11.6)</h2>
-      {bloque.torsion
-        ? <SeccionTorsion t={bloque.torsion} Tu={TuCaras} TuCentro={TuCentro} tituloTabla="Tabla 2" nEstribo={`ø${er?.diametro ?? t.estribos.nom_est}`} sColocado={{ conf: cf.sCm, resto: cf.sncCm }} />
-        : <p className="italic">No disponible: este modelo se guardó sin el torsor. Diseñe de nuevo la viga para verlo.</p>}
-
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Confinamiento (E.060 {cf.artConf})</h2>
-      {cf.vigaChata ? <p>Viga chata: el concreto resiste el cortante (ϕVc ≥ Vu) y se colocan estribos de montaje a {n1(cf.sncCm)} cm; no se define zona de confinamiento.</p> : <>
-        <Tex bloque f={`L_o = 2h = 2 \\cdot ${sec.h} = ${2 * sec.h}\\ \\text{cm}`} />
-        <Tex bloque f={`s \\le \\min\\left(\\frac{d}{4},\\ ${cf.multDbLong}\\,d_b,\\ ${cf.usa24de ? "24\\,d_e,\\ " : ""}${cf.topeConfCm}\\ \\text{cm}\\right) = \\min\\left(\\frac{${n1(cf.dCorte)}}{4},\\ ${cf.multDbLong} \\cdot ${n2(cf.dbLongMin)},\\ ${cf.usa24de ? `24 \\cdot ${n2(cf.dbEst)},\\ ` : ""}${cf.topeConfCm}\\right)`} />
-        <Tex bloque f={`s \\le \\min(${n1(cf.d4)},\\ ${n1(cf.multDbLong * cf.dbLongMin)},\\ ${cf.usa24de ? `${n1(24 * cf.dbEst)},\\ ` : ""}${cf.topeConfCm}) = ${n1(cf.sMaxConfCm)}\\ \\text{cm}`} />
-        {cf.d4Min15 && <p className="text-[12px]">En d/4 no es necesario un espaciamiento menor de 15 cm (E.060 21.4.4.4).</p>}
-        <p>Primer estribo a no más de {cf.s1MaxCm} cm de la cara; fuera de la zona de confinamiento s ≤ d/2 = {n1(cf.dCorte / 2)} cm (E.060 {cf.artFuera}).</p>
-        <p>Estribos adoptados: {textoEstribos} — <b>{cumpleConf ? "cumple" : "no cumple"}</b>.</p>
+      {suspensiones.length > 0 && <>
+        <H2>{++nSec}. Refuerzo de suspensión</H2>
+        <Ec f={`\\phi\\,A_h\\,f_y \\ge V_u\\,\\frac{h_s}{h_p} \\qquad \\phi = 0.85`} ref_="E.060 11.5.8" />
+        <TablaMem titulo={`Tabla ${tabla()}. Refuerzo de suspensión`} cab={["Viga que llega", "Vu (tonf)", "hs (cm)", "Ah (cm²)", "Colocado"]}
+                  filas={suspensiones.map((q) => [q.nombres.join(", "), n2(q.Vu), n1(q.hs), n2(q.Ah),
+                    `${q.n_por_lado} + ${q.n_por_lado} Ø${q.diametro} (${n2(q.As_colocado)} cm²)`])} />
       </>}
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Longitud de los bastones (E.060 12.10)</h2>
-      <p>Criterio {criterioCorte}. L<sub>n</sub> = {LnTxt} m; L<sub>n</sub>/{cfg.coef_baston_sup} = {n2(t.L_n / cfg.coef_baston_sup)} m (superior), balancín inferior L<sub>n</sub>/{k === 0 ? cfg.coef_baston_inf_apoyado : cfg.coef_baston_inf_continuo} = {n2(t.L_n / (k === 0 ? cfg.coef_baston_inf_apoyado : cfg.coef_baston_inf_continuo))} m desde la cara izquierda y L<sub>n</sub>/{k === p.detallado!.tramos.length - 1 ? cfg.coef_baston_inf_apoyado : cfg.coef_baston_inf_continuo} = {n2(t.L_n / (k === p.detallado!.tramos.length - 1 ? cfg.coef_baston_inf_apoyado : cfg.coef_baston_inf_continuo))} m desde la derecha (L<sub>n</sub>/{cfg.coef_baston_inf_apoyado} en el inicio y el final de la viga).</p>
-      {bastones.length ? <TablaMem cab={cabSimple(["Casilla", "Bastón", "Longitud adoptada desde la cara (m)"])} filas={bastones} />
-        : <p className="italic">El tramo no lleva bastones: basta el acero corrido.</p>}
+      <H2>{++nSec}. Torsión</H2>
+      {!bloque.torsion ? <P><i>{SIN_TORSOR}</i></P>
+        : torsionDiseno
+          ? <SeccionTorsion t={bloque.torsion} Tu={TuCaras} TuCentro={TuCentro} n={tabla(3)} nEstribo={nEstribo} sColocado={{ conf: cf.sCm, resto: cf.sncCm }} piel={p.estribos_render[k]?.piel} />
+          // Despreciable: una línea (Luis, M-07); las tablas y el torsor solo cuando se diseña por torsión
+          : <P>{fx("", `T_u = ${n2(Math.max(TuCaras, TuCentro))} \\le \\phi T_{umbral} = ${n2(bloque.torsion.umbral)}\\ \\text{tonf·m}`)}: se desprecia (E.060 11.6.1).</P>}
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Deflexiones (E.060 9.6)</h2>
+      <H2>{++nSec}. Longitud de los bastones</H2>
+      {bastones.length ? <>
+        <P>{criterioCorte} Longitud desde la cara del apoyo; en el bastón central, total.</P>
+        <TablaMem titulo={`Tabla ${tabla()}. Bastones del tramo`} filas={bastones}
+                  cab={["Bastón", "Acero", ...(exacto ? [<>{fx("", "\\max(d,\\ 12\\,d_b)")} (m)</>, <>{fx("", "l_d")} (m)</>] : []), "Longitud (m)"]} />
+      </> : <P><i>El tramo no lleva bastones: basta el acero corrido.</i></P>}
+
+      <H2>{++nSec}. Deflexiones</H2>
       {deflexion ? <>
-        <p>Momentos de servicio CM + CV{deflexion.estimado ? ", estimados de Mu porque el modelo no trae fuerzas por caso" : ""}: M<sub>a</sub> = {n2(deflexion.Ma)}, M<sub>b</sub> = {n2(deflexion.Mb)} y M<sub>s</sub> = {n2(deflexion.Ms)} tonf·m; M<sub>cr</sub> = {n2(deflexion.Mcr)} tonf·m.</p>
-        <p>I<sub>g</sub> = {Math.round(deflexion.Ig)} cm⁴; I<sub>e1</sub> = {Math.round(deflexion.Ie[0])}, I<sub>e2</sub> = {Math.round(deflexion.Ie[1])}, I<sub>e3</sub> = {Math.round(deflexion.Ie[2])} e I<sub>e</sub> promedio = {Math.round(deflexion.Ie_prom)} cm⁴ (E.060 9.6.2.4); λ<sub>Δ</sub> = {n2(deflexion.lambda)} con ξ = 2.0 y 30 % de la CV sostenida.</p>
-        <TablaMem cab={cabSimple(["Verificación", "Límite (mm)", "Calculado (mm)", "Estado"])} filas={[
-          [<>Inmediata por sobrecarga Δ<sub>CV</sub> ≤ L<sub>n</sub>/{deflexion.den_inm}</>, n1(deflexion.lim_inm_mm), n1(deflexion.delta_cv_mm), <Estado ok={deflexion.delta_cv_mm <= deflexion.lim_inm_mm + 1e-3} />],
-          ...(deflexion.lim_dif_mm !== null ? [[<>Diferida activa Δ<sub>dif</sub> + Δ<sub>CV</sub> ≤ L<sub>n</sub>/{deflexion.den_dif}</>, n1(deflexion.lim_dif_mm), n1(deflexion.delta_dif_mm), <Estado ok={deflexion.delta_dif_mm <= deflexion.lim_dif_mm + 1e-3} />]] : []),
+        <Ec f={`M_{cr} = \\frac{f_r\\,I_g}{y_t} = ${n2(deflexion.Mcr)}\\ \\text{tonf·m} \\qquad I_g = \\frac{b\\,h^3}{12} = ${Math.round(deflexion.Ig)}\\ \\text{cm}^4`} ref_="E.060 9.6.2.3" />
+        {/* Cada sección con el símbolo de la fórmula de abajo; solo las que entran al promedio (el centro siempre) */}
+        <TablaMem titulo={`Tabla ${tabla()}. Inercia efectiva con CM+CV${deflexion.estimado ? " (momentos estimados de Mu)" : ""}`}
+                  cab={["Sección", "Momento (tonf·m)", <>{fx("", "I_e")} (cm⁴)</>]} filas={deflexion.volado
+                    ? [["Empotramiento", n2(libreIzq ? deflexion.Mb : deflexion.Ma), Math.round(deflexion.Ie[0])]]
+                    : [
+                      ...(deflexion.continuo[0] ? [[fx("Cara izquierda (", "I_{e1}", ")"), n2(deflexion.Ma), Math.round(deflexion.Ie[0])]] : []),
+                      [fx("Centro (", "I_{e3}", ")"), n2(deflexion.Ms), Math.round(deflexion.Ie[2])],
+                      ...(deflexion.continuo[1] ? [[fx("Cara derecha (", "I_{e2}", ")"), n2(deflexion.Mb), Math.round(deflexion.Ie[1])]] : []),
+                    ]} />
+        <Ec f={`${ieTex} = ${Math.round(deflexion.Ie_prom)}\\ \\text{cm}^4 \\qquad \\lambda_\\Delta = \\frac{\\xi}{1 + 50\\,\\rho'} = ${n2(deflexion.lambda)}`}
+            ref_="ξ = 2.0 y 30 % de la CV sostenida (E.060 9.6.2.4 y 9.6.2.5)" />
+        <TablaMem titulo={`Tabla ${tabla()}. Deflexiones (${nombreCasoDeflexion(deflexion.caso).toLowerCase()})`} cab={["Verificación", "Límite (mm)", "Calculado (mm)", "Estado"]} filas={[
+          [fx("Inmediata por CV: ", `\\Delta_{CV} \\le L_n/${deflexion.den_inm}`), n1(deflexion.lim_inm_mm), n1(deflexion.delta_cv_mm), <Estado ok={deflexion.delta_cv_mm <= deflexion.lim_inm_mm + 1e-3} />],
+          ...(deflexion.lim_dif_mm !== null ? [[fx("Diferida: ", `\\Delta_{dif} + \\Delta_{CV} \\le L_n/${deflexion.den_dif}`), n1(deflexion.lim_dif_mm), n1(deflexion.delta_dif_mm), <Estado ok={deflexion.delta_dif_mm <= deflexion.lim_dif_mm + 1e-3} />]] : []),
         ]} />
-        <p className="text-[12px]">Caso de la tabla 9.2: {nombreCasoDeflexion(deflexion.caso).toLowerCase()}.</p>
-      </> : <p className="italic">No se verifican: el tramo no tiene cargas de gravedad definidas.</p>}
+      </> : <P><i>No se verifican: el tramo no tiene cargas de gravedad definidas.</i></P>}
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Anclajes y empalmes (E.060 12.2, 12.5 y 12.15)</h2>
-      {anclajes.length ? <TablaMem cab={cabSimple(["Apoyo", "Gancho estándar ldh (m)", "Disponible (m)", "Estado"])}
-                                   filas={anclajes.map((v) => [v.ambito, n2(v.valor), n2(v.limite), estadoGancho(v.cumple)])} />
-        : <p>Los apoyos del tramo son interiores: el acero pasa corrido y no requiere gancho.</p>}
-      <p>Los empalmes por traslape se ubican fuera de la zona de confinamiento y son clase A o B según E.060 12.15.</p>
+      <H2>{++nSec}. Control de fisuración</H2>
+      {fisuracion && fisuracion.secciones.length ? <>
+        <Ec f={`Z = f_s\\,\\sqrt[3]{d_c\\,A_{ct}} \\le ${Z_MAXIMO}\\ \\text{kN/mm} \\qquad f_s = \\frac{M_s}{0.9\\,d\\,A_s} \\qquad A_{ct} = \\frac{2\\,y_s\\,b}{n}`} ref_="E.060 9.9.3" />
+        <TablaMem titulo={`Tabla ${tabla()}. Fisuración`} cab={["Sección", "Ms (tonf·m)", "fs (MPa)", "Z (kN/mm)", "Estado"]}
+                  filas={fisuracion.secciones.map((q) => [q.lugar === "centro" ? "Centro" : `Cara ${q.lugar === "izq" ? "izquierda" : "derecha"}`,
+                    n2(q.Ms), n1(q.fs), n2(q.Z), <Estado ok={q.cumple} />])} />
+      </> : <P><i>No se verifica: el tramo no tiene momentos de servicio.</i></P>}
 
-      {sismico && <>
-        <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Requisitos sísmicos de flexión (E.060 {sistema === "porticos" ? "21.5" : "21.4.4"})</h2>
-        <FiguraRequisitosSismicos sistema={sistema === "porticos" ? "porticos" : "muros"} n={2} norma={cfg.norma_e060} />
-      </>}
+      <H2>{++nSec}. Anclajes y empalmes</H2>
+      {anclajes.length ? <TablaMem titulo={`Tabla ${tabla()}. Ganchos en los apoyos extremos`}
+                                   cab={["Apoyo", "E.060", <>{fx("", "l_{dh}")} (m)</>, "Disponible (m)", "Estado"]}
+                                   filas={anclajes.map((v) => [<span className="whitespace-nowrap">{v.ambito}</span>, <span className="whitespace-nowrap">{v.norma.replace("E.060 ", "")}</span>,
+                                     n2(v.valor), n2(v.limite), estadoGancho(v.cumple)])} />
+        : <P>Apoyos interiores: el acero pasa corrido, sin gancho.</P>}
+      <P>Empalmes por traslape fuera de la zona de confinamiento, clase A o B (E.060 12.15).</P>
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Verificaciones normativas del tramo</h2>
-      <TablaMem cab={CAB_VERIF} filas={filasVerificacion(bloque)} />
+      <H2>{++nSec}. Verificaciones</H2>
+      <TablaVerificaciones lineas={bloque.resumen} n={tabla()} />
 
-      <h2 className="mt-5 text-[16px] font-bold">{++nSec}. Figuras</h2>
-      <FiguraTresSecciones p={p} k={k} n={sismico ? 3 : 2}
-                           estribo={(pos) => (er ? `ø${er.diametro} @ ${sTxt(pos === "centro" ? er.Snc : er.So)} cm` : "")} />
-      <FiguraMomento p={p} k={k} n={sismico ? 4 : 3} />
-      {bloque.torsion && <FiguraTorsor p={p} k={k} n={sismico ? 5 : 4} umbral={bloque.torsion.umbral} />}
-      <FiguraDespiece p={p} k={k} n={(sismico ? 5 : 4) + (bloque.torsion ? 1 : 0)} />
+      <H2>{++nSec}. Figuras</H2>
+      <FiguraTresSecciones p={p} k={k} n={++nFig}
+                           estribo={(pos) => (er ? `Ø${er.diametro}@${formatoCota(pos === "centro" ? er.Snc : separacionEstribo(er, er.s1))}` : "")} />
+      <FiguraMomento p={p} k={k} n={++nFig} />
+      {torsionDiseno && <FiguraTorsor p={p} k={k} n={++nFig} umbral={bloque.torsion!.umbral} />}
+      <FiguraDespiece p={p} k={k} n={++nFig} />
     </>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Modo 3 · Resumen de todos los tramos de un pórtico
+// Modo 2 · Resumen de todos los tramos de un pórtico
 // ---------------------------------------------------------------------------
-function MemoriaViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[] }) {
-  const corr = p.resumen_diseno.corridas;
+/**
+ * Una viga entera con su propio formato (sin numeración ni figuras): los datos de la Tabla 1 de la memoria del tramo
+ * (los que cambian de un tramo a otro, con sus valores), las tablas de diseño de cada tramo y al final el resumen de
+ * verificaciones, una línea por regla. La usan la memoria de todos los tramos y cada viga de la de todas las vigas.
+ */
+function CuerpoViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[] }) {
+  const secs = seccionesDePayload(p);
+  const valores = (f: (s: (typeof secs)[number]) => string) => [...new Set(secs.map(f))];
+  const varios = (v: string[], desc: string) => (v.length > 1 ? `${desc}, según el tramo` : desc);
+  const bs = valores((s) => String(s.b)), hs = valores((s) => String(s.h)), rs = valores((s) => s.rec_libre.toFixed(1));
+  const fcs = valores((s) => String(s.fc)), fys = valores((s) => String(s.fy));
+  // El peralte efectivo va en los datos si es el mismo en toda la viga; si no, en la tabla de flexión de cada tramo
+  const ds = bloques.map(dComun);
+  const d = ds.length && ds.every((q) => q !== null && Math.abs(q - ds[0]!) < 0.05) ? ds[0] : null;
   return (
     <>
-      <h1 className="text-center text-[22px]">Diseño por flexión y corte - {viga.label}</h1>
-      <p className="text-center text-[15px]">{bloques.length} {bloques.length === 1 ? "tramo" : "tramos"} · NTE E.060</p>
-      <p className="mt-2 text-center text-[12px] italic">{textoNorma(p.viga.config)}</p>
-      <p className="mt-4">{sistema === "albanileria" ? "Sin responsabilidad sísmica (E.060 cap. 7, 10, 11 y 12)" : NOMBRES_SISTEMA[sistema]}. Acero corrido: {corr.sup.texto.replace(/Ø/g, "ø")} arriba, {corr.inf.texto.replace(/Ø/g, "ø")} abajo.</p>
-      {p.grupo && p.grupo.length > 1 && <p className="mt-1">Diseño típico: envolvente de {p.grupo.length} pórticos.</p>}
-      {bloques.map((bl) => <TramoCompleto key={bl.k} bloque={bl} conA={p.viga.config.considerar_as_compresion} />)}
+      <H3>Materiales y geometría</H3>
+      <TablaParametros titulo="" filas={[
+        ["b", `${bs.join(", ")} cm`, varios(bs, "Ancho de la viga")],
+        ["h", `${hs.join(", ")} cm`, varios(hs, "Peralte de la viga")],
+        ["r", `${rs.join(", ")} cm`, varios(rs, "Recubrimiento libre al estribo")],
+        ...(d !== null ? [["d", `${n1(d)} cm`, "Peralte efectivo"] as [string, string, string]] : []),
+        ["f'_c", `${fcs.join(", ")} kgf/cm²`, varios(fcs, "Resistencia a compresión del concreto")],
+        ["f_y", `${fys.join(", ")} kgf/cm²`, varios(fys, "Fluencia del acero")],
+        ["", sistemaCorto(sistema, null), `Sistema estructural, dirección ${viga.direccion}${sistema === "albanileria" && p.viga.config?.amplificar_albanileria !== false ? "; momentos × 1.25" : ""}`],
+      ]} />
+      {p.grupo && p.grupo.length > 1 && <P>Diseño típico: envolvente de {p.grupo.length} pórticos.</P>}
+      {bloques.map((bl) => <TramoCompleto key={bl.k} p={p} bloque={bl} sistema={sistemaTramo(p.tramos_render[bl.k], sistema)} estribos={estribosDe(p, bl.k)} conD={d === null} />)}
+      <H3>Resumen de verificaciones</H3>
+      <MatrizVerificaciones bloques={bloques} />
+    </>
+  );
+}
+
+function MemoriaViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[] }) {
+  return (
+    <>
+      <Encabezado elemento={ELEMENTO} detalle={idVigaSec(viga, p)} />
+      <CuerpoViga p={p} viga={viga} sistema={sistema} bloques={bloques} />
     </>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Modo 4 · Diseño de todas las vigas
+// Modo 3 · Diseño de todas las vigas
 // ---------------------------------------------------------------------------
 function MemoriaTodas() {
   const s = useBeamStore();
@@ -529,93 +588,30 @@ function MemoriaTodas() {
     const edB = s.ediciones[v.id_viga] ?? {}, edE = s.edicionesEstribos[v.id_viga] ?? {};
     const rec = recalcularCapacidad(p, edB, edE);
     const sistema = sistemaDeViga(s.config, s.edificio, v);
-    return { v, p, sistema, bloques: calcularBloquesTramo(p, rec, edE, Object.keys(edB).length > 0, sistema) };
+    return { v, p: payloadEditado(p, edB, edE, rec), sistema, bloques: calcularBloquesTramo(p, rec, edE, Object.keys(edB).length > 0, sistema) };
   }), [vigas, s.disenos, s.ediciones, s.edicionesEstribos, s.config, s.edificio]);
   const nTramos = datos.reduce((a, d) => a + (d.bloques?.length ?? d.v.viga.tramos.length), 0);
   const faltan = datos.filter((d) => !d.bloques).length;
   return (
     <>
-      <h1 className="text-center text-[22px]">Diseño paso a paso de vigas</h1>
-      <p className="text-center text-[15px]">Todos los niveles · NTE E.060</p>
-      <p className="mt-2 text-center text-[12px] italic">{textoNorma(s.config.armado)}</p>
-      <p className="mt-4">{vigas.length} pórticos, {nTramos} tramos. Cada pórtico empieza en una página nueva.</p>
-      {faltan > 0 && <p className="mt-2 italic">Generando memoria de todas las vigas ({vigas.length - faltan}/{vigas.length})…</p>}
+      <Encabezado elemento={ELEMENTO} detalle={`Todos los niveles · ${vigas.length} pórticos, ${nTramos} tramos`} />
+      {faltan > 0 && <P><i>Diseñando las vigas ({vigas.length - faltan}/{vigas.length})…</i></P>}
       {datos.map((d, idx) => (
         <section key={d.v.id_viga} style={idx > 0 ? { breakBefore: "page" } : undefined} className={idx > 0 ? "mt-10 border-t border-dashed border-gray-400 pt-8" : "mt-8"}>
-          <h2 className="border-b border-black pb-0.5 text-[18px] font-bold">{d.v.label}</h2>
-          {!d.bloques ? <p className="mt-2 italic">Diseñando…</p> : <>
-            <p className="mt-1">{d.sistema === "albanileria" ? "Sin responsabilidad sísmica (E.060 cap. 7, 10, 11 y 12)" : NOMBRES_SISTEMA[d.sistema!]}</p>
-            {d.bloques.map((bl) => <TramoCompleto key={bl.k} bloque={bl} conA={d.p!.viga.config.considerar_as_compresion} />)}
-          </>}
+          <h2 className="border-b border-black pb-0.5 text-[18px] font-bold">{idVigaSec(d.v, d.p)}</h2>
+          {!d.bloques ? <P><i>Diseñando…</i></P> : <CuerpoViga p={d.p!} viga={d.v} sistema={d.sistema!} bloques={d.bloques} />}
         </section>
       ))}
     </>
   );
 }
 
-/** Convierte el documento renderizado a Markdown (títulos, párrafos, tablas y fórmulas KaTeX como $…$). */
-function aMarkdown(el: HTMLElement): string {
-  const texto = (n: Node): string => {
-    if (n.nodeType === Node.TEXT_NODE) return n.textContent ?? "";
-    const e = n as HTMLElement;
-    if (e.classList?.contains("katex")) return `$${e.querySelector("annotation")?.textContent ?? ""}$`;
-    if (e.tagName === "svg") return "";
-    return [...e.childNodes].map(texto).join("");
-  };
-  const out: string[] = [];
-  el.querySelectorAll(":scope > *, :scope > section > *, :scope > section > div > *").forEach((n) => {
-    const e = n as HTMLElement;
-    if (e.tagName === "SECTION" || (e.tagName === "DIV" && e.parentElement?.tagName === "SECTION")) return;
-    if (e.tagName === "H1") out.push(`# ${texto(e).trim()}`);
-    else if (e.tagName === "H2") out.push(`## ${texto(e).trim()}`);
-    else if (e.tagName === "H3") out.push(`### ${texto(e).trim()}`);
-    else if (e.querySelector("table")) {
-      const filas = [...e.querySelectorAll("tr")].map((tr) => [...tr.children].map((c) => texto(c).trim().replace(/\|/g, "/")));
-      const ancho = Math.max(...filas.map((f) => f.length));
-      filas.forEach((f, i) => {
-        out.push(`| ${[...f, ...Array(ancho - f.length).fill("")].join(" | ")} |`);
-        if (i === 0) out.push(`|${" --- |".repeat(ancho)}`);
-      });
-    } else if (e.tagName === "FIGURE") out.push(`*${texto(e.querySelector("p") ?? e).trim()}*`);
-    else { const t = texto(e).trim(); if (t) out.push(t); }
-    out.push("");
-  });
-  return out.join("\n");
-}
-
-const ZOOM_MIN = 0.5, ZOOM_MAX = 3, ANCHO_HOJA = 700;
-const BTN_ZOOM = "flex h-[20px] w-[22px] items-center justify-center rounded-[3px] hover:bg-[var(--sb-hover-ui)] disabled:opacity-40";
+const ANCHO_HOJA = 700;
 
 export function ModalReporteCalculo() {
   const s = useBeamStore();
-  const [zoom, setZoom] = useState(1.18);
-  const [copiado, setCopiado] = useState(false);
   const hoja = useRef<HTMLDivElement>(null);
-  const visor = useRef<HTMLDivElement>(null);
-  const acotar = (z: number) => Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z)) * 100) / 100;
-  const ajustarAncho = useCallback(() => {
-    if (visor.current) setZoom(acotar((visor.current.clientWidth - 40) / ANCHO_HOJA));
-  }, []);
-
-  // Ctrl + rueda y Ctrl + «+», «−», «0» acercan solo el documento, no toda la app
-  useEffect(() => {
-    const el = visor.current;
-    if (!el) return;
-    const rueda = (e: WheelEvent) => {
-      if (!e.ctrlKey) return;
-      e.preventDefault();
-      setZoom((z) => acotar(z * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
-    };
-    const tecla = (e: KeyboardEvent) => {
-      if (!e.ctrlKey) return;
-      if (e.key === "+" || e.key === "=") { e.preventDefault(); setZoom((z) => acotar(z + 0.1)); }
-      else if (e.key === "-") { e.preventDefault(); setZoom((z) => acotar(z - 0.1)); }
-      else if (e.key === "0") { e.preventDefault(); setZoom(1); }
-    };
-    el.addEventListener("wheel", rueda, { passive: false });
-    window.addEventListener("keydown", tecla);
-    return () => { el.removeEventListener("wheel", rueda); window.removeEventListener("keydown", tecla); };
-  });
+  const zm = useZoomMemoria(ANCHO_HOJA), { zoom, visor } = zm;
   const destino = s.memoria;
   const id = s.vigaActiva;
   const pBase = id ? s.disenos[id] : undefined;
@@ -632,43 +628,25 @@ export function ModalReporteCalculo() {
 
   const casosDef = id ? s.casosDeflexion[id] : undefined;
   const deflexiones = useMemo(() => (pBase?.detallado ? verificarDeflexionViga(pBase, recalcularCapacidad(pBase, edB ?? {}, edE ?? {}), casosDef) : null), [pBase, edB, edE, casosDef]);
-  const xPunto = destino.tipo === "punto" ? destino.x : null;
-  const xMostrado = useMemo(() => {
-    if (!p) return 0;
-    if (xPunto != null) return xPunto;
-    let best = -1, xb = 0;
-    p.curvas_analiticas.forEach((c) => c.Mu_neg.forEach((m, i) => { if (Math.abs(m) > best) { best = Math.abs(m); xb = c.x_global[i]; } }));
-    return xb;
-  }, [p, xPunto]);
-  const etiqueta = destino.tipo === "todas" ? "Diseño de todas las vigas"
-    : destino.tipo === "viga" ? `${viga?.label ?? ""} (todos los tramos)`
-    : destino.tipo === "tramo" ? `${viga?.label ?? ""} Tramo ${destino.tramoIdx + 1}` : `${viga?.label ?? ""} x=${xMostrado.toFixed(2)}m`;
-  const valor = destino.tipo === "todas" ? "todas" : destino.tipo === "viga" ? "viga" : destino.tipo === "tramo" ? `tramo:${destino.tramoIdx}` : "punto";
+  const fisuraciones = useMemo(() => (pBase?.detallado ? verificarFisuracionViga(pBase, recalcularCapacidad(pBase, edB ?? {}, edE ?? {})) : null), [pBase, edB, edE]);
+  const valor = destino.tipo === "todas" ? "todas" : destino.tipo === "viga" ? "viga" : `tramo:${destino.tramoIdx}`;
   const cambiar = (v: string) => {
-    const d: DestinoMemoria = v === "todas" ? { tipo: "todas" } : v === "viga" ? { tipo: "viga" } : v.startsWith("tramo:") ? { tipo: "tramo", tramoIdx: Number(v.slice(6)) } : { tipo: "punto", x: xPunto };
+    const d: DestinoMemoria = v === "todas" ? { tipo: "todas" } : v === "viga" ? { tipo: "viga" } : { tipo: "tramo", tramoIdx: Number(v.slice(6)) };
     s.abrirModal("memoria", d);
   };
 
+  // El elemento solo en el selector (la ventana se llama «Memoria de cálculo», como en los demás módulos), con la misma
+  // identificación del encabezado. Archivo: «Viga Eje C T1», «Viga Eje C tramo 2 T1», «Vigas» (todas)
+  const nombre = destino.tipo === "todas" || !viga ? "Vigas"
+    : (destino.tipo === "viga" ? idViga(viga) : idTramo(viga, destino.tramoIdx)).replace(/ · |, /g, " ");
   const barra = (
-    <div className="flex h-[28px] shrink-0 items-center gap-2 border-y border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 text-[10.5px] text-[var(--sb-text-dim)]">
-      <button type="button" title="Exportar a PDF" onClick={() => window.print()}><Save size={13} /></button>
-      <button type="button" title="Imprimir" onClick={() => window.print()}><Printer size={13} /></button>
-      <button type="button" title={copiado ? "¡Copiado!" : "Copiar a Markdown"} className={copiado ? "text-[var(--sb-ok)]" : ""}
-              onClick={() => { if (hoja.current) { void navigator.clipboard.writeText(aMarkdown(hoja.current)); setCopiado(true); setTimeout(() => setCopiado(false), 1500); } }}>
-        <Copy size={12} />
-      </button>
-      <select className="ml-1 h-[20px] max-w-[260px] border-none bg-transparent text-[10.5px] text-[var(--sb-text)] outline-none" value={valor} onChange={(e) => cambiar(e.target.value)}>
-        {viga && p && <option value="viga">{viga.label} (todos los tramos)</option>}
-        {viga && p && <option value="punto">{viga.label} x={xMostrado.toFixed(2)}m</option>}
-        {viga && p && p.tramos_render.map((_, k) => <option key={k} value={`tramo:${k}`}>{viga.label} Tramo {k + 1}</option>)}
-        <option value="todas">Diseño de todas las vigas</option>
+    <BarraMemoria hoja={hoja} nombre={nombre} zoom={zm}>
+      <select className="ml-1 h-[20px] max-w-[300px] border-none bg-transparent text-[10.5px] text-[var(--sb-text)] outline-none" value={valor} onChange={(e) => cambiar(e.target.value)}>
+        {viga && p && <option value="viga">{idViga(viga)} · todos los tramos</option>}
+        {viga && p && p.tramos_render.map((_, k) => <option key={k} value={`tramo:${k}`}>{idTramo(viga, k)}</option>)}
+        <option value="todas">Todas las vigas</option>
       </select>
-      <div className="flex-1" />
-      <button type="button" className={BTN_ZOOM} title="Alejar (Ctrl + rueda o Ctrl + −)" disabled={zoom <= ZOOM_MIN} onClick={() => setZoom(acotar(zoom - 0.1))}><ZoomOut size={13} /></button>
-      <button type="button" className="h-[20px] w-[42px] rounded-[3px] text-center hover:bg-[var(--sb-hover-ui)]" title="Tamaño real (Ctrl + 0)" onClick={() => setZoom(1)}>{Math.round(zoom * 100)} %</button>
-      <button type="button" className={BTN_ZOOM} title="Acercar (Ctrl + rueda o Ctrl + +)" disabled={zoom >= ZOOM_MAX} onClick={() => setZoom(acotar(zoom + 0.1))}><ZoomIn size={13} /></button>
-      <button type="button" className={BTN_ZOOM} title="Ajustar al ancho de la ventana" onClick={ajustarAncho}><Maximize size={12} /></button>
-    </div>
+    </BarraMemoria>
   );
 
   const necesitaViga = destino.tipo !== "todas";
@@ -681,14 +659,14 @@ export function ModalReporteCalculo() {
   }
 
   return (
-    <VentanaModal titulo={`Memoria de cálculo: ${etiqueta}`} ancho={900} alto={660} onCerrar={s.cerrarModal} barra={barra} redimensionable>
+    <VentanaModal titulo="Memoria de cálculo" ancho={900} alto={660} onCerrar={s.cerrarModal} barra={barra} redimensionable>
       <div ref={visor} className="min-h-full w-fit min-w-full bg-[#e5e7eb] p-4 dark:bg-[#2a2f36]">
         <div ref={hoja} className="sb-imprimible mx-auto select-text bg-white px-14 py-12 font-serif text-[13px] leading-[1.45] text-black shadow-md"
              style={{ zoom, width: ANCHO_HOJA }}>
           {destino.tipo === "viga" && p && viga && <MemoriaViga p={p} viga={viga} sistema={sistema} bloques={bloques} />}
-          {destino.tipo === "punto" && p && viga && <MemoriaPunto p={p} viga={viga} xIn={xPunto} sistema={sistema} />}
           {destino.tipo === "tramo" && p && viga && bloques[destino.tramoIdx] &&
-            <MemoriaTramo p={p} viga={viga} k={destino.tramoIdx} sistema={sistema} bloque={bloques[destino.tramoIdx]} deflexion={deflexiones?.tramos[destino.tramoIdx]} />}
+            <MemoriaTramo p={p} viga={viga} k={destino.tramoIdx} sistema={sistemaTramo(p.tramos_render[destino.tramoIdx], sistema)} bloque={bloques[destino.tramoIdx]} deflexion={deflexiones?.tramos[destino.tramoIdx]}
+                          fisuracion={fisuraciones?.tramos[destino.tramoIdx]} />}
           {destino.tipo === "todas" && <MemoriaTodas />}
         </div>
       </div>

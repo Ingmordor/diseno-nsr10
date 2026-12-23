@@ -29,13 +29,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from .etabs.oapi.signo_modal import como_espectral, sismos_firmados
 
 import numpy as np
 
 from .columnas.armado import sugerir_armado
 from .columnas.cargas import CargasServicio, Fuerzas
-from .columnas.config import CriterioDC, Norma, OpcionesDiseno, Sistema
+from .columnas.config import CriterioDC, Norma, OpcionesDiseno, ParametrosMotor, Sistema
 from .columnas.detallado import discretizar
 from .columnas.config import S_MINIMO_CONSTRUIBLE
 from .columnas.diseno import Columna, ResultadoDiseno, disenar
@@ -52,7 +54,7 @@ EXTREMOS = ("inf", "sup")
 BASE_DIAMETRO = 'Ø5/8"'          # provisional, solo para construir la geometría antes de la propuesta
 PASO_RHO = 0.0025                # paso de cuantía al buscar el armado que resiste la demanda
 # Verificaciones que dependen del refuerzo transversal: el usuario las resuelve agregando estribos, grapas o rombos
-VERIFICACIONES_TRANSVERSAL = ("Ash", "Soporte lateral", "Cortante", "Nudo", "Zuncho", "Estribo circular", "Estribo mínimo",
+VERIFICACIONES_TRANSVERSAL = ("Ash", "Soporte lateral", "hx", "Cortante", "Nudo", "Zuncho", "Estribo circular", "Estribo mínimo",
                               "So colocado", "S colocado", "Longitud confinada")
 
 
@@ -62,6 +64,17 @@ VERIFICACIONES_TRANSVERSAL = ("Ash", "Soporte lateral", "Cortante", "Nudo", "Zun
 def _r(v: float, n: int = 4) -> float:
     f = float(v)
     return round(f, n) if math.isfinite(f) else (1e9 if f > 0 else -1e9)
+
+
+def _combo(t: str, direccion: Optional[str] = None) -> str:
+    """Nombre de combinación como en toda la app: «1.25(CM + CV) + CS (X-X)» → «1.25(CM+CV)+SX» («CSV» → «SZ»).
+    Solo para la salida: el motor sigue usando su etiqueta con la dirección como clave."""
+    m = re.search(r"\s*\(([XY])-\1\)", t)
+    if m:
+        direccion, t = m.group(1), t[:m.start()] + t[m.end():]
+    if direccion:
+        t = t.replace("CSV", "SZ").replace("CS", f"S{direccion}")
+    return re.sub(r"\s*([+\-])\s*", r"\1", t)
 
 
 def _lista(a: Any, n: int = 4) -> List[float]:
@@ -126,8 +139,8 @@ def armado_automatico(col: ColumnaDTO, config: ConfiguracionColumnas,
                       edificio: Optional[EdificioDTO] = None) -> Dict[str, Any]:
     """Armado inicial: cuantía mínima, uniforme y simétrico (dict de ``seccion_a_dict``).
 
-    Con empalme activo, si el traslape (1.3·T de la tabla, o 1.3·ld) de la barra mayor no cabe en la mitad central de la altura libre
-    se descarta ese diámetro y se vuelve a proponer con los menores (E.060 21.6.3.2).
+    Con empalme activo, si el traslape (Ls = T de la tabla; Ø1" y mayores, empalme mecánico) de la barra mayor no cabe en la
+    mitad central de la altura libre se descarta ese diámetro y se vuelve a proponer con los menores (E.060 21.6.3.2).
     """
     from .columnas.armado import DIAMETROS
     from .columnas.empalmes import empalme
@@ -136,18 +149,22 @@ def armado_automatico(col: ColumnaDTO, config: ConfiguracionColumnas,
     prop = sugerir_armado(base, config.rho_inicial, diametros=tuple(diametros))
     if lleva_empalme(col, edificio, config):
         hn, _ = altura_libre(col, edificio, config)
-        mat = Materiales(fc=col.fc or config.fc, fy=col.fy or config.fy)
+        mat = Materiales(fc=col.fc or config.fc, fy=col.fy or config.fy, Ec=col.Ec or None)
         while len(diametros) > 1 and not empalme(prop.seccion, mat, hn).cabe:
             diametros.pop()
             prop = sugerir_armado(base, config.rho_inicial, diametros=tuple(diametros))
     return seccion_a_dict(prop.seccion)
 
 
-def cargas_extremo(col: ColumnaDTO, extremo: str) -> CargasServicio:
-    """Cargas de servicio de un extremo (convención de ETABS → P > 0 compresión del motor)."""
+def cargas_extremo(col: ColumnaDTO, extremo: str, firmados: Sequence[str] = ()) -> CargasServicio:
+    """Cargas de servicio de un extremo (convención de ETABS → P > 0 compresión del motor). El sismo espectral que la
+    importación firmó con el modo dominante (``firmados``, para la cimentación) vuelve a como lo da ETABS, todo positivo,
+    y se combina con +S y −S: el flujo de diseño de Luis para columnas."""
     filas: Dict[str, Tuple[float, ...]] = {}
     for caso in CASOS + ((CASO_VERTICAL,) if col.fuerzas_casos.get(CASO_VERTICAL) else ()):
         v = (col.fuerzas_casos.get(caso) or {}).get(extremo) or [0.0] * 6
+        if caso in firmados:
+            v = como_espectral(v)
         filas[caso] = tuple(float(x) for x in v[:6])
     return CargasServicio.desde_etabs(filas)
 
@@ -163,15 +180,58 @@ def altura_libre(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Confi
     return round(max(0.5, altura - h_viga), 3), h_viga
 
 
+def nudo_confinado(col: ColumnaDTO, edificio: Optional[EdificioDTO]) -> bool:
+    """E.060 21.7.3.2: al nudo superior llegan vigas por las cuatro caras, cada una de ancho ≥ ¾ del de la cara que cubre.
+
+    Solo columnas rectangulares. Las vigas del nivel de la columna son las del nudo superior; el ancho es el del tramo
+    que llega por cada lado (los centros de apoyo se ubican sumando apoyos y luces libres desde el primer nudo).
+    """
+    if edificio is None or (col.forma or "R").upper() != "R":
+        return False
+    ax, ay = (col.bx, col.by) if _ejes_alineados(col.angulo) else (col.by, col.bx)    # m, en X e Y globales
+    tol = max(ax, ay) / 2
+    caras: set = set()
+    for v in edificio.vigas:
+        if v.nivel != col.nivel:
+            continue
+        ap, tr = v.viga.apoyos, v.viga.tramos
+        x1, y1, x2, y2 = v.nodos or (v.x1, v.y1, v.x2, v.y2)
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < 1e-6:
+            continue
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        t = (col.x - x1) * ux + (col.y - y1) * uy
+        if abs((col.y - y1) * ux - (col.x - x1) * uy) > tol:
+            continue
+        c = 0.0 if v.nodos else ap[0].dimension_paralela / 2        # centro del primer apoyo (x1: su cara exterior)
+        centros = [c]
+        for k, q in enumerate(tr):
+            c += ap[k].dimension_paralela / 2 + q.L_n + ap[k + 1].dimension_paralela / 2
+            centros.append(c)
+        k = min(range(len(centros)), key=lambda i: abs(centros[i] - t))
+        if abs(centros[k] - t) > tol:
+            continue
+        en_x = abs(ux) >= abs(uy)
+        cara = (ay if en_x else ax) * 100                             # cm, ancho de la cara que cubre la viga
+        sig = 1 if (ux if en_x else uy) > 0 else -1
+        for lado, q in ((-sig, tr[k - 1] if k >= 1 else None), (sig, tr[k] if k < len(tr) else None)):
+            if q is not None and q.b >= 0.75 * cara - 1e-6:
+                caras.add(("X" if en_x else "Y", lado))
+    return len(caras) == 4
+
+
 def columna_motor(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: ConfiguracionColumnas,
                   armado: Optional[Dict[str, Any]], extremo: str,
                   adicionales: Optional[List[Dict[str, Any]]] = None, estribos: Optional[Dict[str, Any]] = None) -> Columna:
     hn, h_viga = altura_libre(col, edificio, config)
     sec = seccion_de_dict(armado) if armado else seccion_de_dict(armado_automatico(col, config, edificio))
-    mat = Materiales(fc=col.fc or config.fc, fy=col.fy or config.fy)
+    mat = Materiales(fc=col.fc or config.fc, fy=col.fy or config.fy, Ec=col.Ec or None)
     elem = [ElementoTransversal(**{k: v for k, v in e.items() if k not in ("ai", "aj")}) for e in (adicionales or [])]
-    return Columna(sec, mat, hn=hn, cargas=cargas_extremo(col, extremo),
-                   opciones=opciones_de(config, col.angulo, lleva_empalme(col, edificio, config)), adicionales=elem, nombre=col.label, descripcion=col.id, nivel=col.nivel or "", h_viga=h_viga, estribos=estribos)
+    firmados = sismos_firmados(edificio.info) if edificio is not None else []
+    return Columna(sec, mat, hn=hn, cargas=cargas_extremo(col, extremo, firmados),
+                   opciones=opciones_de(config, col.angulo, lleva_empalme(col, edificio, config)),
+                   params=ParametrosMotor(mpr_por_fy=config.mpr_por_fy), adicionales=elem, nombre=col.label, descripcion=col.id, nivel=col.nivel or "", h_viga=h_viga, estribos=estribos,
+                   nudo_confinado=nudo_confinado(col, edificio))
 
 
 def clave_seccion(col: ColumnaDTO) -> str:
@@ -276,6 +336,7 @@ def _transversal_propuesto(col: ColumnaDTO, edificio: Optional[EdificioDTO], con
     from .columnas import confinamiento as conf
     from .columnas.config import TipoElemento
     from .columnas.cortante import gobernante
+    from .columnas.diseno import dc_nucleo
     from .columnas.estribos import ash_total, elementos_principales
     from .columnas.verificaciones import barras_apoyadas
     # El grupo de armado: la propuesta se hace en su primera columna y se verifica con las fuerzas de todas las que tienen
@@ -329,11 +390,20 @@ def _transversal_propuesto(col: ColumnaDTO, edificio: Optional[EdificioDTO], con
                 out += [ElementoTransversal(TipoElemento.GRAPA, *par(k), d_est) for k in nuevas]
         return out
 
+    exentos: Dict[int, bool] = {}
+
+    def exento(r: ResultadoDiseno) -> bool:
+        """21.6.4.1(d) en cada extremo: el núcleo no depende de estribos ni grapas, se calcula una vez."""
+        if id(r) not in exentos:
+            exentos[id(r)] = (op.exencion_nucleo and any(op.sistema_en(d).es_porticos for d in "XY")
+                              and dc_nucleo(r.columna) <= 1.0 + 1e-9)
+        return exentos[id(r)]
+
     def fallan(elem: List[ElementoTransversal]) -> List[str]:
         todos = principales + elem
         out = set()
         for r in res_todos:
-            for a in conf.ash_minimo(sec, mat, r.espaciamiento.So, ash_total(sec, todos), op, todos):
+            for a in conf.ash_minimo(sec, mat, r.espaciamiento.So, ash_total(sec, todos), op, todos, exento(r)):
                 if a.estado == "No cumple":
                     out.add(a.direccion)
             for d in ("X", "Y"):
@@ -458,17 +528,28 @@ def _marca_tipica(col: ColumnaDTO, config: ConfiguracionColumnas) -> Optional[in
     return None
 
 
+def _cota(m: float) -> str:
+    """Medida en la notación de los planos, como formatoCota de la app: .60, .075, 1.20."""
+    v = round(float(m), 3)
+    s = f"{v:.3f}" if abs(v * 100.0 - round(v * 100.0)) > 1e-6 else f"{v:.2f}"
+    return s[1:] if s.startswith("0.") else s
+
+
 def texto_seccion(col: ColumnaDTO) -> str:
-    """Sección legible en cm, en los ejes locales de la columna: 30×60, Ø50, T 60×50, L 50×50."""
+    """Sección en la notación de los planos, en los ejes locales de la columna: .30x.60, Ø.50; en T o en L, su nombre en
+    el modelo o, sin él, sus medidas: T .60x.50 (alma .25, ala .20), L .50x.50 (alas .25 y .25). La misma regla que
+    nombreSeccion de la app (lib/planoColumna.ts): la columna se nombra igual en pisos típicos, el título y el cuadro."""
     d, forma = col.dims or {}, (col.forma or "R").upper()
-    n = lambda v: f"{round(float(v), 1):g}"   # noqa: E731
+    n = lambda v: _cota(float(v) / 100)   # noqa: E731  (dims en cm)
+    if forma in ("T", "L") and col.seccion:
+        return col.seccion
     if forma == "C" and d.get("D"):
         return f"Ø{n(d['D'])}"
     if forma == "T" and d.get("bf"):
-        return f"T {n(d['bf'])}×{n(d['h'])} (alma {n(d['bw'])}, ala {n(d['tf'])})"
+        return f"T {n(d['bf'])}x{n(d['h'])} (alma {n(d['bw'])}, ala {n(d['tf'])})"
     if forma == "L" and d.get("bx"):
-        return f"L {n(d['bx'])}×{n(d['by'])} (alas {n(d['tx'])} y {n(d['ty'])})"
-    return f"{n(col.bx * 100)}×{n(col.by * 100)}"
+        return f"L {n(d['bx'])}x{n(d['by'])} (alas {n(d['tx'])} y {n(d['ty'])})"
+    return f"{_cota(col.bx)}x{_cota(col.by)}"
 
 
 def _columna_en(edificio: EdificioDTO, col: ColumnaDTO, nivel: str) -> Optional[ColumnaDTO]:
@@ -537,11 +618,11 @@ def _seccion_json(sec: Seccion, piezas_seccion: Sequence[Any]) -> Dict[str, Any]
 
 def _ash_json(lista: Sequence[Any]) -> List[Dict[str, Any]]:
     return [{"direccion": a.direccion, "rol": a.rol, "s": _r(a.s, 2), "bc": _r(a.bc, 2), "Ash1": _r(a.Ash1, 3), "Ash2": _r(a.Ash2, 3),
-             "Ash": _r(a.Ash, 3), "exigido": bool(a.exigido), "estado": a.estado} for a in lista]
+             "Ash": _r(a.Ash, 3), "exigido": bool(a.exigido), "exento_21_3": bool(a.exento_21_3), "estado": a.estado} for a in lista]
 
 
 def _demandas(lista: Sequence[Any]) -> List[Dict[str, Any]]:
-    return [{"etiqueta": d.etiqueta, "P": _r(d.P, 3), "Mx": _r(d.Mx, 3), "My": _r(d.My, 3), "dc": _r(d.dc, 4),
+    return [{"etiqueta": _combo(d.etiqueta), "P": _r(d.P, 3), "Mx": _r(d.Mx, 3), "My": _r(d.My, 3), "dc": _r(d.dc, 4),
              "magnificado": bool(d.magnificado)} for d in lista]
 
 
@@ -555,6 +636,8 @@ def _detalle_soporte(res: ResultadoDiseno) -> str:
     if sp.lejanas:
         lista = ", ".join(f"{n} ({d:.1f} cm)" for n, d in sp.lejanas)
         partes.append(f"A más de {sp.limite:.0f} cm libres de una barra apoyada: {lista}. Agrega una grapa.")
+    if sp.consecutivas:
+        partes.append(f"Barras seguidas sin apoyo (se apoya una de cada dos, 7.10.5.3): {', '.join(map(str, sp.consecutivas))}. Agrega una grapa.")
     return " ".join(partes)
 
 
@@ -570,7 +653,29 @@ def _verificaciones(res: ResultadoDiseno) -> List[Dict[str, Any]]:
         salida.append({"nombre": "Separación de estribos construible", "ratio": _r(S_MINIMO_CONSTRUIBLE / s_min, 4), "cumple": False, "aviso": True,
                        "detalle": f"Estribos cada {s_min:.1f} cm: menos de {S_MINIMO_CONSTRUIBLE:.0f} cm es difícil de armar y vaciar. "
                                   "Usa un estribo de mayor diámetro, agrega grapas o aumenta la sección."})
+    salida += _avisos_geometria(res)
     return salida
+
+
+def _avisos_geometria(res: ResultadoDiseno) -> List[Dict[str, Any]]:
+    """Requisitos de geometría de la E.060 que no cambian el diseño; en ámbar, sin contar en `cumple`."""
+    c = res.columna
+    sec, op, fc = c.seccion, c.opciones, c.materiales.fc
+    out: List[Dict[str, Any]] = []
+    espiral = op.transversal.name == "ESPIRAL"
+    n_min = 6 if espiral else 4                                          # 10.9.2
+    if len(sec.barras) < n_min:
+        out.append({"nombre": "Número mínimo de barras", "ratio": _r(n_min / max(len(sec.barras), 1), 4), "cumple": False, "aviso": True,
+                    "detalle": f"{len(sec.barras)} barras: la E.060 10.9.2 pide al menos {n_min} {'con espiral' if espiral else 'dentro de estribos'}."})
+    pu = max((cb.Pu for cb in res.combos), default=0.0)
+    if op.sistema_rige.es_porticos and pu > 0.1 * fc * sec.ag / 1000.0:   # 21.6.1.1: columnas de pórticos con Pu > 0.1·f'c·Ag
+        if sec.dim_min < 25.0 - 1e-6:
+            out.append({"nombre": "Dimensión menor ≥ 25 cm", "ratio": _r(25.0 / sec.dim_min, 4), "cumple": False, "aviso": True,
+                        "detalle": f"Dimensión menor {sec.dim_min:.0f} cm < 25 cm (E.060 21.6.1.2)."})
+        if sec.tipo.name == "RECTANGULAR" and sec.dim_min / sec.dim_max < 0.25 - 1e-9:
+            out.append({"nombre": "Relación de lados ≥ 0.25", "ratio": _r(0.25 * sec.dim_max / sec.dim_min, 4), "cumple": False, "aviso": True,
+                        "detalle": f"{sec.dim_min:.0f}/{sec.dim_max:.0f} = {sec.dim_min / sec.dim_max:.2f} < 0.25 (E.060 21.6.1.3)."})
+    return out
 
 
 def _contornos_por_combinacion(res: ResultadoDiseno, malla: bool) -> List[Dict[str, Any]]:
@@ -580,7 +685,7 @@ def _contornos_por_combinacion(res: ResultadoDiseno, malla: bool) -> List[Dict[s
     salida = []
     for d in res.biaxial.filas:
         pts = res.motor.contorno(d.P, "reducido")
-        salida.append({"etiqueta": d.etiqueta, "P": _r(d.P, 3), "Mx": _r(d.Mx, 3), "My": _r(d.My, 3), "dc": _r(d.dc, 4),
+        salida.append({"etiqueta": _combo(d.etiqueta), "P": _r(d.P, 3), "Mx": _r(d.Mx, 3), "My": _r(d.My, 3), "dc": _r(d.dc, 4),
                        "puntos": [[_r(p[0], 3), _r(p[1], 3)] for p in pts]})
     return salida
 
@@ -597,7 +702,7 @@ def pares_radiales(res: ResultadoDiseno, extremo: str) -> List[Dict[str, Any]]:
         else:
             pc, mxc, myc = res.motor.punto_capacidad(d.P, d.Mx, d.My, "reducido")
             dc = res.motor.dc_superficie(d.P, d.Mx, d.My, "reducido")
-        filas.append({"combinacion": d.etiqueta, "extremo": extremo, "Pu": _r(d.P, 3), "Mux": _r(d.Mx, 3),
+        filas.append({"combinacion": _combo(d.etiqueta), "extremo": extremo, "Pu": _r(d.P, 3), "Mux": _r(d.Mx, 3),
                       "Muy": _r(d.My, 3), "phiPn": _r(pc, 3), "phiMnx": _r(mxc, 3), "phiMny": _r(myc, 3),
                       "dc": _r(dc, 4), "cumple": bool(dc <= 1.0)})
     return filas
@@ -616,7 +721,7 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
             "Vud": _r(rc.Vud, 3), "phiVn": _r(rc.phiVn, 3), "dc": _r(rc.dc, 4), "s": _r(rc.s, 2),
             "Pu": _r(rc.Pu_asociado, 3), "sistema": c.opciones.sistema_en(d).value,
             "capacidad": bool(c.opciones.sistema_en(d).es_porticos),
-            "filas": [{"combinacion": f.combinacion, "Pu": _r(f.Pu, 3), "Mn": _r(f.Mn, 3), "Vn": _r(f.Vn, 3),
+            "filas": [{"combinacion": _combo(f.combinacion, d), "Pu": _r(f.Pu, 3), "Mn": _r(f.Mn, 3), "Vn": _r(f.Vn, 3),
                        "Vu": _r(f.Vu, 3), "V25": _r(f.V25, 3), "Vud": _r(f.Vud, 3),
                        "phiVn": _r(f.phiVn, 3), "dc": _r(f.dc, 4)} for f in rc.filas],
             "aportes": [{"rol": a.rol, "bw": _r(a.bw, 2), "d": _r(a.d, 2), "Vc": _r(a.Vc, 3),   # tonf (motor)
@@ -638,7 +743,7 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
                    "dc_max": _r(max(res.dc_flexion, res.dc_corte), 4), "estribos": e.texto},
         "verificaciones": _verificaciones(res),
         "capacidad_axial": {k: _r(v, 3) for k, v in m.capacidad_axial.items()},
-        "combinaciones": [{"nombre": k.nombre, "direccion": k.direccion, "etiqueta": k.etiqueta, "sismica": k.sismica,
+        "combinaciones": [{"nombre": k.nombre, "direccion": k.direccion, "etiqueta": _combo(k.etiqueta), "sismica": k.sismica,
                            "P": _r(k.f.P, 3), "Mx": _r(k.f.Mx, 3), "My": _r(k.f.My, 3), "Vx": _r(k.f.Vx, 3),
                            "Vy": _r(k.f.Vy, 3)} for k in res.combos],
         "diagramas": {
@@ -652,12 +757,12 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
         "contornos": _contornos_por_combinacion(res, malla),
         "superficie": {"Mx": [_lista(f, 3) for f in X], "My": [_lista(f, 3) for f in Y], "P": [_lista(f, 3) for f in Z]},
         "completo": not res.rapido,
-        "pandeo": {k: {"combinacion": p.combinacion, "Pu": _r(p.Pu, 3), "Mu": _r(p.Mu, 3), "phiPcr": _r(p.phiPcr, 2),
+        "pandeo": {k: {"combinacion": _combo(p.combinacion), "Pu": _r(p.Pu, 3), "Mu": _r(p.Mu, 3), "phiPcr": _r(p.phiPcr, 2),
                        "delta": _r(p.delta, 4), "Mc": _r(p.Mc, 3), "klu_r": _r(p.klu_r, 2), "limite": _r(p.limite, 2),
                        "despreciable": bool(p.despreciable), "cumple": bool(p.cumple)} for k, p in res.pandeo.items()},
         "cortante": corte,
         "confinamiento": {
-            "Lo": e.Lo, "So": e.So, "S": e.S, "s_nudo": e.s_nudo, "resto": e.resto, "zuncho": bool(e.zuncho),
+            "Lo": e.Lo, "So": e.So, "S": e.S, "s_nudo": e.s_nudo, "nudo_completo": e.nudo_completo, "nudo_confinado": c.nudo_confinado, "resto": e.resto, "zuncho": bool(e.zuncho),
             "diametro": e.diametro, "texto": e.texto, "tramos": [list(t) for t in e.tramos],
             "articulo": e.articulo, "articulo_So": e.articulo_So, "articulo_S": e.articulo_S,
             "terminos_Lo": {k: _r(v, 2) for k, v in e.terminos_Lo.items()},
@@ -667,14 +772,18 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
             "posiciones_nudo": [_r(z, 1) for z in e.posiciones_nudo(c.h_viga)],
             "empalme": None if e.empalme is None else [_r(v, 1) for v in e.empalme],
             "editado": e.So_max is not None,
+            # Dos sistemas distintos: separaciones de cada dirección y de qué sistema salen el So y el S finales
+            "por_direccion": {d: {k: (_r(v, 2) if isinstance(v, float) else v) for k, v in q.items()} for d, q in e.por_direccion.items()},
+            "sistema_So": e.sistema_So, "sistema_S": e.sistema_S,
         },
         "ash": _ash_json(res.ash_min or []),
         "nudo": [{"direccion": n.direccion, "s": _r(n.s, 2), "b": _r(n.b, 2), "Av_min": _r(n.Av_min, 3),
-                  "Av": _r(n.Av, 3), "estado": n.estado} for n in res.nudo],
+                  "Av": _r(n.Av, 3), "articulo": n.articulo, "estado": n.estado} for n in res.nudo],
         "empalme": None if emp is None else {"diametro": emp.diametro, "ld": _r(emp.ld, 1), "Ls": _r(emp.Ls, 1),
                                              "T": None if emp.T is None else _r(emp.T, 1),
                                              "zona": [_r(v, 1) for v in emp.zona], "tramo": [_r(v, 1) for v in emp.tramo],
-                                             "confinado": bool(emp.confinado), "cabe": bool(emp.cabe)},
+                                             "confinado": bool(emp.confinado), "cabe": bool(emp.cabe),
+                                             "mecanico": bool(emp.mecanico)},
         "separacion": {"s_libre_min": _r(res.separacion.s_libre_min, 2), "requerido": _r(res.separacion.requerido, 2),
                        "cumple": bool(res.separacion.cumple)},
         "despiece": despiece,
@@ -773,6 +882,7 @@ def seccion_columna(col: ColumnaDTO, edificio: Optional[EdificioDTO] = None, con
     from .columnas import confinamiento as conf
     from .columnas.config import Transversal
     from .columnas.detallado import piezas
+    from .columnas.diseno import nucleo_resiste
     from .columnas.estribos import ash_total
     from .columnas.verificaciones import soporte_lateral
     config = config or ConfiguracionColumnas()
@@ -781,8 +891,9 @@ def seccion_columna(col: ColumnaDTO, edificio: Optional[EdificioDTO] = None, con
     adicionales = _adicionales_para(adicionales, armado, col, config)
     c = columna_motor(col, edificio, config, armado_para(armado, col, config), "inf", adicionales)
     pz = piezas(c.seccion, c.elementos, None, c.opciones.transversal == Transversal.ESPIRAL)
-    ash = [] if c.seccion.es_circular else conf.ash_minimo(c.seccion, c.materiales, conf.espaciamiento(c.seccion, c.hn, c.opciones).So,
-                                                           ash_total(c.seccion, c.elementos), c.opciones, c.elementos)
+    so = conf.espaciamiento(c.seccion, c.hn, c.opciones).So
+    ash = [] if c.seccion.es_circular else conf.ash_minimo(c.seccion, c.materiales, so, ash_total(c.seccion, c.elementos), c.opciones,
+                                                           c.elementos, nucleo_resiste(c, ash_total(c.seccion, c.elementos), so))
     return {"seccion": {**_seccion_json(c.seccion, pz), "sin_apoyo": soporte_lateral(c.seccion, c.elementos).sin_apoyo},
             "ash": _ash_json(ash), "adicionales": adicionales}
 
@@ -954,11 +1065,11 @@ def columna_patron(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Con
                 flexo = r.flexo_x if eje_m == "x" else r.flexo_y
                 for d in flexo.puntos:
                     mx, my = momentos_en_patron(T, d.Mx, d.My)
-                    dem[eje_p].append({**origen, "extremo": ext, "etiqueta": d.etiqueta, "P": _r(d.P, 3),
+                    dem[eje_p].append({**origen, "extremo": ext, "etiqueta": _combo(d.etiqueta), "P": _r(d.P, 3),
                                        "M": _r(mx if eje_p == "x" else my, 3), "dc": _r(d.dc, 4), "magnificado": bool(d.magnificado)})
             for d_m, rc in r.corte.items():
                 d_p = ({"X": "Y", "Y": "X"}[d_m]) if cruz else d_m
-                corte[d_p].append({**origen, "extremo": ext, "combinacion": _combinacion_corte(rc), "Vud": _r(rc.Vud, 3),
+                corte[d_p].append({**origen, "extremo": ext, "combinacion": _combo(_combinacion_corte(rc), d_m), "Vud": _r(rc.Vud, 3),
                                    "phiVn": _r(rc.phiVn, 3), "dc": _r(rc.dc, 4), "Pu": _r(rc.Pu_asociado, 3), "hn": _r(r.columna.hn, 3)})
         dc_f = max(r.dc_flexion for r in res.values())
         dc_v = max(r.dc_corte for r in res.values())
@@ -1049,11 +1160,13 @@ def disenar_columna(col: ColumnaDTO, edificio: Optional[EdificioDTO] = None,
 
 
 def resumen_columna(r: Dict[str, Any]) -> Dict[str, Any]:
-    """Fila liviana para planta, 3D y cuadro de columnas."""
+    """Fila liviana para planta, 3D y cuadro de columnas. n_estribos y n_grapas: el juego del rótulo «3□+1◁Ø3/8":…»."""
     s, e = r["seccion"], r["estado"]
+    n_grap = sum(1 for p in s["piezas"] if p["tipo"] == "G")
     return {"id": r["id"], "label": r["label"], "nivel": r["nivel"], "cumple": r["cumple"], "dc_max": e["dc_max"],
             "dc_flexion": e["dc_flexion"], "dc_corte": e["dc_corte"], "texto_acero": s["texto_acero"],
-            "designacion": s["designacion"], "estribos": e["estribos"], "rho": s["rho"], "grupo_armado": r["grupo_armado"],
+            "designacion": s["designacion"], "estribos": e["estribos"], "n_estribos": len(s["piezas"]) - n_grap, "n_grapas": n_grap,
+            "rho": s["rho"], "grupo_armado": r["grupo_armado"],
             "extremo": r["extremo"], "estado_global": r["estado_global"], "falta_transversal": r["falta_transversal"], "fallan": r["fallan"],
             "completo": r["completo"]}
 
@@ -1062,14 +1175,17 @@ def disenar_columnas(edificio: EdificioDTO, config: Optional[ConfiguracionColumn
                      nivel: Optional[str] = None, armados: Optional[Dict[str, Dict[str, Any]]] = None,
                      adicionales: Optional[Dict[str, List[Dict[str, Any]]]] = None,
                      grupo: Optional[str] = None, estribos: Optional[Dict[str, Dict[str, Any]]] = None,
-                     progreso: Optional[Callable[[int, int, str], None]] = None, malla: bool = True) -> Dict[str, Any]:
+                     progreso: Optional[Callable[[int, int, str], None]] = None, malla: bool = True,
+                     excluir: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """Diseña todas las columnas (o las de un nivel o un grupo de armado). ``armados``: armado editado por grupo.
+    ``excluir``: ids que no se diseñan aquí (columnas de confinamiento de albañilería: las diseña E.070).
 
     En un grupo compartido, todas las columnas usan el mismo armado (el editado o la propuesta automática
     de la primera columna del grupo) y cada una se verifica con sus fuerzas.
     """
     config = config or ConfiguracionColumnas()
-    lista = [c for c in edificio.columnas if (not nivel or c.nivel == nivel) and (not grupo or grupo_armado(c, edificio, config) == grupo)]
+    fuera = set(excluir or ())
+    lista = [c for c in edificio.columnas if c.id not in fuera and (not nivel or c.nivel == nivel) and (not grupo or grupo_armado(c, edificio, config) == grupo)]
     resultados: Dict[str, Dict[str, Any]] = {}
     errores: Dict[str, str] = {}
     # Los grupos de armado son independientes entre sí: con varios, se reparten entre procesos
@@ -1228,7 +1344,7 @@ def armado_3d(r: Dict[str, Any]) -> Dict[str, Any]:
             "hn": r["hn"], "h_viga": r["h_viga"], "cumple": r["cumple"],
             "barras": [[b["x"], b["y"], b["db"]] for b in s["barras"]],
             "piezas": [{"db": p["db"], "cerrada": p["cerrada"], "tipo": p["tipo"], "puntos": p["puntos"]} for p in s["piezas"]],
-            "perimetrales": [i for i, p in enumerate(s["piezas"]) if p["tipo"] in ("E", "C", "Z")],
+            "piezas_nudo": [i for i, p in enumerate(s["piezas"]) if c.get("nudo_completo") or p["tipo"] in ("E", "C", "Z")],
             "posiciones": c["posiciones"], "posiciones_nudo": c["posiciones_nudo"], "zuncho": c["zuncho"],
             "So": c["So"]}
 

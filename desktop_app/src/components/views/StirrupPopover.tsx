@@ -1,7 +1,9 @@
 import { X } from "lucide-react";
+import { VentanaFlotante } from "../ui/VentanaFlotante";
 import { useEffect, useState } from "react";
 import { DIAMETROS_ESTRIBO } from "../../engine/aceros";
 import { textoDistribucionEstribo } from "../../engine/capacidad";
+import { textoRotuloEstribos } from "../../lib/rotuloArmado";
 import { useBeamStore } from "../../store/useBeamStore";
 import type { EdicionEstribo, EstriboRender } from "../../types/beamDTO";
 
@@ -12,13 +14,15 @@ export interface EstriboClic {
 }
 
 const aCm = (m: number): number => Math.round(m * 1000) / 10;
+const DIAMETROS_PIEL = ['3/8"', '1/2"', '5/8"', '3/4"'];
 
-export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel, onCerrar }: {
+export function StirrupPopover({ clic, original, edicion, onCerrar }: {
   clic: EstriboClic;
   original: EstriboRender;
   edicion?: EdicionEstribo;
-  anchoPanel: number;
-  altoPanel: number;
+  /** Tamaño del panel: ya no hace falta (la ventana flotante se acomoda en la pantalla). */
+  anchoPanel?: number;
+  altoPanel?: number;
   onCerrar: () => void;
 }) {
   const editarEstribo = useBeamStore((s) => s.editarEstribo);
@@ -38,6 +42,7 @@ export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel,
   };
 
   const [f, setF] = useState<EdicionEstribo>(inicial);
+  const piel = f.piel !== undefined ? f.piel : original.piel ?? null;
   useEffect(() => { setF(edicion ?? inicial); }, [clic.tramoIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const cambiar = (parcial: Partial<EdicionEstribo>) => {
@@ -46,8 +51,8 @@ export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel,
     editarEstribo(clic.tramoIdx, nuevo);
   };
 
-  const x = Math.max(6, Math.min(clic.px - 120, anchoPanel - 336));
-  const y = Math.max(6, Math.min(clic.py + 14, altoPanel - 268));
+  // Junto al clic; la ventana flotante se acomoda entera en la pantalla y se puede arrastrar
+  const x = clic.px - 120, y = clic.py + 14;
 
   const entero = (v: string, min: number, max: number) => Math.max(min, Math.min(max, parseInt(v, 10) || 0));
   const cm = (v: string, aplicar: (m: number) => void) => { const q = parseFloat(v); if (q > 0) aplicar(q / 100); };
@@ -72,8 +77,7 @@ export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel,
   );
 
   return (
-    <div className="absolute z-30 w-[326px] rounded-[4px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] p-2.5 text-[11px] shadow-xl"
-         style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
+    <VentanaFlotante x={x} y={y} ancho={326}>
       <div className="mb-2 flex items-center">
         <span className="flex-1 font-semibold">Estribos · Tramo {clic.tramoIdx + 1}</span>
         <button type="button" title="Cerrar" onClick={onCerrar} className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]">
@@ -85,7 +89,7 @@ export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel,
       <div className="mb-1 flex items-center gap-2">
         <span className="w-[62px] text-[var(--sb-text-dim)]">Diámetro</span>
         <select className="sb-input w-[70px]" value={f.diametro} onChange={(e) => cambiar({ diametro: e.target.value })}>
-          {DIAMETROS_ESTRIBO.map((d) => <option key={d} value={d}>ø{d}</option>)}
+          {DIAMETROS_ESTRIBO.map((d) => <option key={d} value={d}>Ø{d}</option>)}
         </select>
         <span className="ml-2 text-[var(--sb-text-dim)]">Ramas</span>
         <input type="number" min={2} max={8} step={1} className="sb-input w-[46px] text-center font-mono"
@@ -116,15 +120,30 @@ export function StirrupPopover({ clic, original, edicion, anchoPanel, altoPanel,
         </tbody>
       </table>
 
+      {/* Acero de piel (torsión o piel): barras por cara lateral; 0 = sin piel. Sin tocar: el que propone el diseño */}
+      <div className="mb-2 flex items-center gap-2 border-t border-[var(--sb-border)] pt-1.5" title="Acero longitudinal en las caras laterales (torsión, E.060 11.6.6.2, o piel, 10.6.7)">
+        <span className="w-[62px] text-[var(--sb-text-dim)]">Piel</span>
+        <input type="number" min={0} max={6} step={1} aria-label="Piel: barras por cara" className="sb-input w-[46px] px-1 text-center font-mono"
+               value={piel?.n ?? 0}
+               onChange={(e) => { const n = Math.max(0, Math.min(6, parseInt(e.target.value, 10) || 0)); cambiar({ piel: n > 0 ? { n, diametro: piel?.diametro ?? '3/8"' } : null }); }} />
+        <span className="text-[var(--sb-text-dim)]">Ø</span>
+        <select className="sb-input w-[64px]" aria-label="Piel: diámetro" value={piel?.diametro ?? '3/8"'} disabled={!piel?.n}
+                onChange={(e) => cambiar({ piel: { n: piel?.n ?? 1, diametro: e.target.value } })}>
+          {DIAMETROS_PIEL.map((d) => <option key={d} value={d}>{d}</option>)}
+        </select>
+        <span className="text-[var(--sb-text-dim)]">c/cara{f.piel === undefined ? " (del diseño)" : ""}</span>
+      </div>
+
       <div className="mb-2 rounded-[3px] bg-[var(--sb-panel)] px-2 py-1 text-[10.5px]">
+        {/* El rótulo del plano, con el mismo compositor que el alzado y la memoria, y los n1 primeros estribos editados */}
         <span className="text-[var(--sb-text-dim)]">Queda: </span>
-        <span className="font-mono text-[var(--sb-text)]">{textoDistribucionEstribo(f)}</span>
+        <span className="text-[var(--sb-text)]">{textoRotuloEstribos(1, 0, textoDistribucionEstribo(f))}{f.n_ramas > 2 ? ` (${f.n_ramas} ramas)` : ""}</span>
       </div>
 
       <div className="flex items-center">
         <div className="flex-1" />
         <button type="button" className="sb-btn sb-btn-primary w-[68px]" onClick={onCerrar}>OK</button>
       </div>
-    </div>
+    </VentanaFlotante>
   );
 }

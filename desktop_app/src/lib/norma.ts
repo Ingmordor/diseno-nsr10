@@ -5,7 +5,9 @@ import type { SistemaEstructural } from "../types/beamDTO";
 export const rhoBalanceada = (fc: number, fy: number): number => 0.85 * beta1(fc) * (fc / fy) * (6000 / (6000 + fy));
 
 export function rhoMax(fc: number, fy: number, sistema: SistemaEstructural): number {
-  return sistema === "porticos" ? 0.025 : 0.75 * rhoBalanceada(fc, fy);
+  // E.060 10.3.4 en todo elemento en flexión; en pórticos, además ≤ 0.025 (21.5.2.1)
+  const r = 0.75 * rhoBalanceada(fc, fy);
+  return sistema === "porticos" ? Math.min(0.025, r) : r;
 }
 
 /** Momento de agrietamiento (tonf-m) con fr = 2√f'c (E.060 9.6.2.3). */
@@ -22,8 +24,15 @@ export function asMin(fc: number, fy: number, b: number, h: number, d: number, a
   return Math.max(base, Number.isFinite(porMcr) ? porMcr : 0);
 }
 
-/** Mínimo que se exige a la sección: con ACI 318, el menor entre As mín y 4/3·As del análisis; con E.060, siempre As mín. */
-export const asMinExigido = (asCalc: number, min: number, aci: boolean): number => (aci ? Math.min(min, (4 / 3) * asCalc) : min);
+/**
+ * Regla 4/3 del acero mínimo (E.060 10.5.3), igual que DetalladorContinuo._permite_4_3: siempre en vigas sin
+ * responsabilidad sísmica; en las sísmicas (la E.060-2009 la excluye en 21.4.4.1 y 21.5.2.1) según la opción del
+ * proyecto «Regla 4/3 en vigas sísmicas», activada por defecto.
+ */
+export const permite43 = (sistema: SistemaEstructural, regla43 = true): boolean => sistema === "no_sismica" || regla43;
+
+/** Mínimo que se exige a la sección: con la regla 4/3, el menor entre As mín y 4/3·As del análisis; sin ella, siempre As mín. */
+export const asMinExigido = (asCalc: number, min: number, con43: boolean): number => (con43 ? Math.min(min, (4 / 3) * asCalc) : min);
 
 export interface SeparacionCorte {
   /** cm; null si Vs > 2.1√f'c·b·d y la sección no se puede diseñar. */
@@ -55,10 +64,6 @@ export function limitesConfinamiento(sistema: SistemaEstructural, norma: "2009" 
   if (sistema === "porticos") return norma === "2019" ? { multDb: 6, topeCm: 15, usa24de: false, d4Min15: false } : { multDb: 8, topeCm: 30, usa24de: true, d4Min15: false };
   return norma === "2019" ? { multDb: 8, topeCm: 30, usa24de: true, d4Min15: false } : { multDb: 10, topeCm: 30, usa24de: true, d4Min15: true };
 }
-
-/** Texto de la norma elegida para las memorias. */
-export const textoNorma = (c: { norma_e060?: string; criterios_aci?: boolean }): string =>
-  `Norma de diseño: NTE E.060 (${c.norma_e060 ?? "2009"}) Concreto Armado (Perú)${c.criterios_aci !== false ? ", con criterios del ACI 318" : ""}.`;
 
 /** As requerido para Mu (tonf-m), sección simplemente reforzada (cm²). NaN si la sección no alcanza. */
 export function asRequerido(Mu: number, b: number, d: number, fc: number, fy: number): number {

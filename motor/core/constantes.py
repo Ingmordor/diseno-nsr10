@@ -30,5 +30,15 @@ SEPARACION_CAPAS = 2.50           # cm, separación libre entre capas (E.060 7.6
 REC_LIBRE_DEFAULT = 4.00          # cm, recubrimiento libre al estribo
 REC_ANCLAJE_APOYO = 0.05          # m, recubrimiento del extremo de barra dentro del apoyo
 DX_GANCHO_CONCENTRICO = 0.022     # m, separación entre ganchos concéntricos de un apoyo extremo
+# m, separación visible entre ganchos anidados de un apoyo (se lee en el plano, como en los de Luis): se usa si ningún
+# gancho pierde su ldh; si no, la de DX_GANCHO_CONCENTRICO
+PASO_GANCHOS = 0.05
 HOLGURA_PATAS = 0.02              # m, separación mínima entre las puntas de las patas superior e inferior
 FACTOR_EMPALME_CLASE_B = 1.30     # E.060 12.15.1: empalme por traslapo clase B = 1.3 Ld
+
+# Pata del gancho típico de viga chata (m): cabe en el peralte de losa (detalle típico de Luis, 15 cm)
+PATA_GANCHO_CHATA: float = 0.15
+
+# Anclaje corto de un bastón en un apoyo extremo ancho (placa): solo si Ld (o ldh) cabe con este margen antes del fondo;
+# si no, la barra llega al fondo con su gancho como siempre (m)
+HOLGURA_ANCLAJE_CORTO: float = 0.10

@@ -1,8 +1,9 @@
 // Qué no cumple un pórtico y dónde: da contenido a la alerta «!» de la planta y a los avisos del detallado.
 
 import { calcularBloquesTramo } from "../engine/bloquesTramo";
-import { recalcularCapacidad, verificarCapas, verificarGanchos, type Recalculo } from "../engine/capacidad";
+import { recalcularCapacidad, verificarCapas, verificarGanchos, verificarGeometriaPorticos, type Recalculo } from "../engine/capacidad";
 import type { EdicionBarra, EdicionEstribo, PayloadDiseno, SistemaEstructural, Verificacion } from "../types/beamDTO";
+import { sistemaTramo } from "./sistemaViga";
 import { explicarFalla, fallaCortante, fallaResistencia, nombreAmbito, type MotivoFalla } from "./mensajesFalla";
 
 /** Separación de estribos (m) bajo la cual no se pueden armar y vaciar en la práctica. */
@@ -38,9 +39,12 @@ const fallaDe = (p: PayloadDiseno, v: Verificacion): FallaViga => {
   const apoyo = /^Apoyo (\d+) /.exec(v.ambito);
   const tramoIdx = p.tramos_render.findIndex((t) => t.nombre === v.ambito);
   const t = tramoIdx >= 0 ? tramoIdx : null, a = apoyo ? Number(apoyo[1]) : null;
+  // Lo que falla en la cara de un apoyo (ρ máx, ϕMn, barras que no caben) se marca sobre ese apoyo, no a media luz: allí
+  // el punto quedaba junto al rótulo de la corrida y parecía ser de ella. El id sigue siendo del tramo
+  const cara = t !== null ? /(?:cara|lado) (izq|der)\b/.exec(v.descripcion) : null;
   return {
     tramoIdx: t,
-    apoyoIdx: a,
+    apoyoIdx: a ?? (cara ? t! + (cara[1] === "der" ? 1 : 0) : null),
     esFlexion: /^ϕMn[-+] ≥ Mu/.test(v.descripcion),
     ...conId(explicarFalla(nombreAmbito(v.ambito), v.descripcion, cifra(v.descripcion, v.valor), cifra(v.descripcion, v.limite), v.norma), t, a),
   };
@@ -58,7 +62,7 @@ function fallasEditadas(p: PayloadDiseno, rec: Recalculo, c: ContextoEdicion): F
     });
     const vu = Math.max(bl.corte.vuDer, bl.corte.vuIzq);
     if (bl.corte.phiVn < vu - 1e-3) {
-      out.push({ tramoIdx: bl.k, apoyoIdx: null, ...conId(fallaCortante(bl.k + 1, bl.corte.phiVn, vu, bl.corte.vuDer >= bl.corte.vuIzq ? "der" : "izq"), bl.k, null) });
+      out.push({ tramoIdx: bl.k, apoyoIdx: null, ...conId(fallaCortante(bl.k + 1, bl.corte.phiVn, vu, bl.corte.vuDer >= bl.corte.vuIzq ? "der" : "izq", sistemaTramo(p.tramos_render[bl.k], c.sistema)), bl.k, null) });
     }
   });
   verificarCapas(p, rec.barras, c.edB).forEach((v) => out.push(fallaDe(p, v)));
@@ -67,7 +71,7 @@ function fallasEditadas(p: PayloadDiseno, rec: Recalculo, c: ContextoEdicion): F
 
 /** Lo que se informa en ámbar sin ser falla de la viga: gancho que no cabe, estribos muy juntos y tercera capa. */
 export function avisosDeViga(p: PayloadDiseno, rec: Recalculo): FallaViga[] {
-  const avisos = verificarGanchos(p, rec.barras).filter((v) => !v.cumple).map((v) => fallaDe(p, v));
+  const avisos = [...verificarGanchos(p, rec.barras), ...verificarGeometriaPorticos(p, rec.barras)].filter((v) => !v.cumple).map((v) => fallaDe(p, v));
   rec.estribos.forEach((er) => {
     if (er.viga_chata) return;
     const seps = [er.Snc, ...(er.n_confinados > 0 ? [er.So] : []), ...((er.n_transicion ?? 0) > 0 ? [er.S_transicion ?? er.Snc] : [])].filter((s) => s > 0);
@@ -89,7 +93,7 @@ export function avisosDeViga(p: PayloadDiseno, rec: Recalculo): FallaViga[] {
     avisos.push({
       tramoIdx: t, apoyoIdx: null,
       ...conId({
-        texto: `${t !== null ? `Tramo ${t + 1}: ` : ""}${b.cantidad}ø${b.diametro} en tercera capa: no es recomendable. Lo normal son dos capas; usa un diámetro mayor si puedes.`,
+        texto: `${t !== null ? `Tramo ${t + 1}: ` : ""}${b.cantidad}Ø${b.diametro} en tercera capa: no es recomendable. Lo normal son dos capas; usa un diámetro mayor si puedes.`,
         detalle: "", norma: "", lugar: { clave: `capa3_${b.id_barra}`, zona: "baston", cara: b.cara, x: xm },
       }, t, null),
     });
@@ -115,7 +119,33 @@ export function fallasDeViga(p: PayloadDiseno, rec: Recalculo, c: ContextoEdicio
       });
     }
   });
-  return fallas;
+  return conAceroMaximo(p, fallas);
+}
+
+/** Donde «agregar barras» no sirve, el mensaje dice por qué y qué hacer: abajo al centro de un tramo cuya sección no
+ *  alcanza ni con el acero máximo (el motor ya colocó ρmáx·b·d y probó A'), o junto a un apoyo donde los bastones que
+ *  faltan no caben en 2 capas con los diámetros permitidos (con el diámetro que el motor propone). */
+function conAceroMaximo(p: PayloadDiseno, fallas: FallaViga[]): FallaViga[] {
+  const tramos = (p.detallado?.tramos ?? []) as { balancin?: { seccion_insuficiente?: boolean } }[];
+  const conAp = p.viga.config.considerar_as_compresion === true;
+  const texto = conAp
+    ? "Ya tiene el acero máximo de la sección, contando el acero en compresión A' (E.060 10.3.4): no admite más barras. Aumenta el peralte, el ancho o f'c."
+    : "Ya tiene el acero máximo de la sección (ρmáx·b·d, E.060 10.3.4) y con acero en compresión A' haría falta más acero del que cabe: no admite más barras. Aumenta el peralte, el ancho o f'c.";
+  // Bastones que no caben en 2 capas con los diámetros permitidos: el motor propone el diámetro con que sí caben
+  const sinEspacio = ((p.detallado?.advertencias ?? []) as string[]).filter((a) => a.includes("no caben en 2 capas"));
+  const propuesta = (f: FallaViga): string | null => {
+    if (f.tramoIdx === null) return null;
+    const ap = [p.apoyos_render[f.tramoIdx], p.apoyos_render[f.tramoIdx + 1]].filter(Boolean).map((a) => `Apoyo ${a.label},`);
+    const altura = /arriba|superior/.test(f.texto) ? "arriba" : "abajo";
+    const a = sinEspacio.find((q) => ap.some((x) => q.startsWith(x)) && q.includes(`, ${altura}:`));
+    return a ? a.slice(a.indexOf(":") + 2).replace(/^./, (c) => c.toUpperCase()) : null;
+  };
+  return fallas.map((f) => {
+    const prop = propuesta(f);
+    if (prop) return { ...f, texto: f.texto.replace(/Agrega barras[^.]*\./, prop) };
+    if (f.tramoIdx === null || !tramos[f.tramoIdx]?.balancin?.seccion_insuficiente || !/abajo|inferior/.test(f.texto)) return f;
+    return { ...f, texto: f.texto.replace(/Agrega barras[^.]*\./, texto) };
+  });
 }
 
 const SIN_BARRAS: Record<string, EdicionBarra> = {}, SIN_ESTRIBOS: Record<number, EdicionEstribo> = {};

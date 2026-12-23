@@ -3,8 +3,9 @@ import { useMemo, useState } from "react";
 import { idsGrupo, mismaGeometria, useBeamStore } from "../../store/useBeamStore";
 import type { Edificio, VigaEdificio } from "../../types/beamDTO";
 import { VentanaModal } from "./VentanaModal";
+import { gruposEtabs, gruposPisosVigentes } from "../../lib/pisosEtabs";
 
-const GRUPOS = ["Independiente", "Típico 1", "Típico 2", "Típico 3"];
+const GRUPOS = ["Independiente", "Típico 1", "Típico 2", "Típico 3", "Típico 4", "Típico 5"];
 
 function SelectorGrupo({ valor, onCambio }: { valor: string; onCambio: (v: string) => void }) {
   return (
@@ -55,7 +56,9 @@ export function ModalPisosTipicos() {
   const ge0 = useBeamStore((s) => s.gruposEjes);
   const aplicar = useBeamStore((s) => s.aplicarGrupos);
   const cerrar = useBeamStore((s) => s.cerrarModal);
-  const [gp, setGp] = useState<Record<string, string>>({ ...gp0 });
+  // Sin pisos típicos elegidos, los de ETABS (el modelo ya se diseña con ellos)
+  const [gp, setGp] = useState<Record<string, string>>(() => (ed ? { ...gruposPisosVigentes(ed, gp0) } : { ...gp0 }));
+  const etabs = ed ? gruposEtabs(ed) : {};
   const [ge, setGe] = useState<Record<string, string>>({ ...ge0 });
   const ejes = useMemo(() => {
     if (!ed) return [];
@@ -75,10 +78,12 @@ export function ModalPisosTipicos() {
   const sueltos = fueraDeGrupo(ed, gp, ge);
 
   return (
-    <VentanaModal titulo="Pisos y ejes típicos" ancho={410} onCerrar={cerrar} maximizable={false} minimizable={false}
+    <VentanaModal titulo="Pisos y ejes típicos" ancho={470} onCerrar={cerrar} maximizable={false} minimizable={false}
                   pie={<>
+                    <button type="button" className="sb-btn" disabled={!Object.keys(etabs).length} onClick={() => setGp(etabs)}
+                            title={Object.keys(etabs).length ? "Pisos similares definidos en ETABS (Story Data)" : "El modelo no trae pisos similares de ETABS: reimpórtelo"}>Copiar de ETABS</button>
                     <button type="button" className="sb-btn" onClick={() => setGp(detectarPisos(ed))}>Detectar</button>
-                    <button type="button" className="sb-btn" onClick={() => { setGp({}); setGe({}); }}>Todo aparte</button>
+                    <button type="button" className="sb-btn" onClick={() => { setGp(Object.fromEntries(ed.niveles.map((n) => [n.nombre, "Independiente"]))); setGe({}); }}>Todo aparte</button>
                     <div className="flex-1" />
                     <button type="button" className="sb-btn w-[76px]" onClick={() => void aplicar(gp, ge)}>Aceptar</button>
                     <button type="button" className="sb-btn w-[76px]" onClick={cerrar}>Cancelar</button>

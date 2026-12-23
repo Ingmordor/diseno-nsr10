@@ -4,10 +4,12 @@ Qué hace `enviar_seccion`:
 1. Unidades kgf-cm-C (14).
 2. Concreto: material nuevo con f'c y Ec de la app; la parte no lineal queda como SAP la define por defecto
    (Mander, ε'c = 2·f'c/Ec, εu = 0.005, pendiente final −0.1). Se lee lo que SAP asigna y solo se cambia f'c.
+   Con esos materiales, el M-φ del SD y el de la app (curvatura.py) dan la misma tabla.
 3. Acero: material de refuerzo nuevo con fy y Es; fu = 1.5·fy y lo demás por defecto de SAP («Simple»,
    εsh = 0.01, εsu = 0.09). Esperados (fye, fue) = 1.1 × nominales, como SAP.
 4. Tamaños de barra con los nombres de la app (3/8", 1/2", ...).
-5. Sección SD: un polígono por contorno (material concreto, curva por defecto) y una barra puntual por barra.
+5. Sección SD: un polígono por contorno (material concreto, curva por defecto; el de un núcleo cerrado, partido en
+   polígonos sin hueco) y una barra puntual por barra.
    En el SD el eje local 2 es +Y y el 3 es −X (verificado en SAP v24: «Angle from X to 2-Axis = 90»), así que
    cada punto (x2, x3) de la app va a (X, Y)_SD = (−x3, x2). Origen en el centroide.
 6. Área de las barras: SetReinfSingle deja BarArea = 0 (el SD no ve el acero, la superficie queda deshabilitada y
@@ -147,7 +149,7 @@ def enviar_seccion(sec: SeccionMuro, mat: MaterialesMuro, nombre: str = "", m: A
         if not _ok(pf.SetSDSection(ns, nc, 2)):          # 2 = columna de concreto (verificación)
             raise RuntimeError(f"SAP2000 no creó la sección '{ns}'.")
         sd = pf.SDShape
-        for k, poly in enumerate(sec.poligonos, start=1):
+        for k, poly in enumerate(sec.poligonos_macizos, start=1):   # sin huecos: un núcleo cerrado va en varias piezas
             X = [-p[1] for p in poly]                      # X_SD = −x3
             Y = [p[0] for p in poly]                       # Y_SD = x2
             r = sd.SetPolygon(ns, f"Muro{k}", nc, "Default", len(X), X, Y, [0.0] * len(X), -1, False, "")

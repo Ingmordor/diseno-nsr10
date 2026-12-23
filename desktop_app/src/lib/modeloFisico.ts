@@ -27,6 +27,10 @@ export interface PiezaViga {
   /** Tramo del pórtico (índice) al que pertenece la pieza; null en las secundarias. */
   tramo: number | null;
   label: string;
+  /** Nombre de la viga en el modelo («B23»; vacío si el modelo no lo trae). */
+  nombre: string;
+  /** Sección del modelo («VS1-05»; vacía si el modelo no la trae): la que llevan los planos en planta. */
+  nombreSeccion: string;
   seccion: string;
   /** Sección (m). */
   b: number;
@@ -55,7 +59,7 @@ const TOL_LINEA = 0.10;       // m: desplazamiento máximo entre ejes de una mis
 
 /** Eje en bruto de una viga antes de resolver encuentros: de a hacia a + u·L. */
 interface Eje {
-  tipo: PiezaViga["tipo"]; id: string; tramo: number | null; label: string; seccion: string;
+  tipo: PiezaViga["tipo"]; id: string; tramo: number | null; label: string; nombre: string; nombreSeccion: string; seccion: string;
   a: P2; u: P2; n: P2; L: number; b: number; h: number;
   /** Eje analítico (antes de correrlo por la excentricidad) y cara superior respecto al nivel. */
   ejeAnalitico: [number, number, number, number]; dz: number;
@@ -174,12 +178,12 @@ function ejesDelNivel(ed: Edificio, nivel: string, offs: Record<string, OffsetAp
     v.viga.tramos.forEach((t, k) => {
       const a: P2 = [v.x1 + u[0] * centros[k], v.y1 + u[1] * centros[k]];
       const b: P2 = [v.x1 + u[0] * centros[k + 1], v.y1 + u[1] * centros[k + 1]];
-      nuevo({ tipo: "portico", id: v.id_viga, tramo: k, label: `${v.label} T${k + 1}`, seccion: `V${Math.round(t.b)}x${Math.round(t.h)}`,
+      nuevo({ tipo: "portico", id: v.id_viga, tramo: k, label: `${v.label} T${k + 1}`, nombre: v.etiquetas?.[k] ?? "", nombreSeccion: v.secciones?.[k] ?? "", seccion: `V${Math.round(t.b)}x${Math.round(t.h)}`,
               a, b: (t.b || v.b) / 100, h: (t.h || v.h) / 100, dz: v.dz_superior ?? 0 }, b, v.excentricidad ?? 0);
     });
   });
   (ed.vigas_secundarias ?? []).filter((s) => s.nivel === nivel).forEach((s) => {
-    nuevo({ tipo: "secundaria", id: s.id, tramo: null, label: s.label, seccion: s.seccion, a: [s.x1, s.y1], b: s.b / 100, h: s.h / 100,
+    nuevo({ tipo: "secundaria", id: s.id, tramo: null, label: s.label, nombre: s.label, nombreSeccion: s.seccion, seccion: s.seccion, a: [s.x1, s.y1], b: s.b / 100, h: s.h / 100,
             dz: s.dz_superior ?? 0 }, [s.x2, s.y2], s.excentricidad ?? 0);
   });
   return ejes;
@@ -277,7 +281,7 @@ function construirNivel(ed: Edificio, nivel: string, offs: Record<string, Offset
     });
     partes.filter((p) => p.s1 - p.s0 >= MIN_PIEZA).forEach((p) => {
       vigas.push({
-        tipo: e.tipo, id: e.id, tramo: e.tramo, label: e.label, seccion: e.seccion, b: e.b, h: e.h,
+        tipo: e.tipo, id: e.id, tramo: e.tramo, label: e.label, nombre: e.nombre, nombreSeccion: e.nombreSeccion, seccion: e.seccion, b: e.b, h: e.h,
         poligono: contorno(e, p.s0, p.s1, p.d0, p.d1), largo: p.s1 - p.s0, eje: e.ejeAnalitico, dz: e.dz,
       });
     });
@@ -290,7 +294,7 @@ function construirNivel(ed: Edificio, nivel: string, offs: Record<string, Offset
  * que cubren las columnas (movidas en planta) y los muros (unidos) del modelo físico que se solapan con el apoyo
  * analítico. Sin nada físico ahí, se conserva el analítico.
  */
-export function carasApoyos(ed: Edificio, v: VigaEdificio, apoyos: { x_inicio: number; x_fin: number }[],
+export function carasApoyos(ed: Edificio, v: VigaEdificio, apoyos: { x_inicio: number; x_fin: number; tipo?: string }[],
                             offs: Record<string, OffsetApoyo> = {}): [number, number][] {
   const m = modeloFisico(ed, v.nivel, offs);
   const L = Math.hypot(v.x2 - v.x1, v.y2 - v.y1) || 1;
@@ -298,6 +302,7 @@ export function carasApoyos(ed: Edificio, v: VigaEdificio, apoyos: { x_inicio: n
   const a: P2 = [v.x1 - u[1] * exc, v.y1 + u[0] * exc];    // eje físico: las abscisas no cambian
   const tramos = [...m.columnas.values(), ...m.muros.contornos.values()].flatMap((poli) => cortesRobustos(a, u, poli));
   return apoyos.map((ap) => {
+    if (ap.tipo === "viga" || ap.tipo === "libre") return [ap.x_inicio, ap.x_fin];   // no es columna ni placa
     const tocan = tramos.filter((t) => t.s1 >= ap.x_inicio - 0.03 && t.s0 <= ap.x_fin + 0.03);
     return tocan.length ? [Math.min(...tocan.map((t) => t.s0)), Math.max(...tocan.map((t) => t.s1))] : [ap.x_inicio, ap.x_fin];
   });

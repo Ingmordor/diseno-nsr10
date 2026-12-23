@@ -14,10 +14,13 @@ class DisenoCortante:
     def __init__(self, materiales: Materiales, seccion: GeometriaSeccion,
                  L_n: float, sistema_estructural: str = "porticos",
                  factor_servicio_vg: float = 1.25, formula_vc: str = "simplificada",
-                 norma_e060: str = "2009", criterios_aci: bool = False, vc_cero_confinamiento: bool = False):
+                 norma_e060: str = "2009", criterios_aci: bool = False, vc_cero_confinamiento: bool = False,
+                 L_capacidad: Optional[float] = None):
         self.mat = materiales
         self.sec = seccion
         self.L_n = float(L_n)
+        # Luz con la que se reparten los momentos en el cortante por capacidad: la del modelo o la libre (config)
+        self.L_cap = float(L_capacidad) if L_capacidad else self.L_n
         self.sistema = sistema_estructural.lower().strip()
         self.factor_vg = float(factor_servicio_vg)
         self.formula_vc = formula_vc.lower().strip()
@@ -67,7 +70,7 @@ class DisenoCortante:
                                     momentos_probables: Optional[Tuple[float, float, float, float]] = None,
                                     V25_izq: Optional[float] = None, V25_der: Optional[float] = None) -> dict:
         """
-        Calcula el cortante de diseño Vu según capacidad sismorresistente (E.060 Art. 21.4.3 / 21.5.3).
+        Calcula el cortante de diseño Vu según capacidad sismorresistente (E.060 Art. 21.4.3 / 21.5.4.1).
         - Muros y dual I: Vu = máx(Vu análisis, mín(Ve con Mn, V con sismo × 2.5)).
         - Pórticos y dual II: Vu = máx(Vu análisis, Ve con Mpr).
         ``momentos_probables`` = (Mpr- izq, Mpr+ der, Mpr+ izq, Mpr- der) en pórticos; sin ellos se usa 1.25·Mn.
@@ -85,8 +88,8 @@ class DisenoCortante:
         if momentos_probables is not None and self.sistema == "porticos":
             Mn_cap_izq_neg, Mn_cap_der_pos, Mn_cap_izq_pos, Mn_cap_der_neg = momentos_probables
 
-        V1_cap = (Mn_cap_izq_neg + Mn_cap_der_pos) / self.L_n
-        V2_cap = (Mn_cap_izq_pos + Mn_cap_der_neg) / self.L_n
+        V1_cap = (Mn_cap_izq_neg + Mn_cap_der_pos) / self.L_cap
+        V2_cap = (Mn_cap_izq_pos + Mn_cap_der_neg) / self.L_cap
 
         Vei_1 = Vg_izq + V1_cap
         Ved_1 = Vg_der - V1_cap
@@ -238,6 +241,47 @@ class DisenoCortante:
             return 0.95
         return 0.8
 
+    @staticmethod
+    def estribaje_gravedad(So_cm: float, n_conf: int) -> Tuple[float, int, float]:
+        """Estribaje de una viga de gravedad a partir del sísmico del cap. 21 (criterio del proyecto): a la separación
+        de confinamiento se le suman 2.5 cm, el grupo lleva 3 estribos menos y el resto va al doble de esa separación.
+        1@.05, 9@.10, rto@.20 → 1@.05, 6@.125, rto@.25. Devuelve (separación del grupo, estribos del grupo, resto), en cm."""
+        s = So_cm + 2.5
+        return s, max(0, int(n_conf) - 3), 2.0 * s
+
+    def estribos_gravedad(self, nom_est: str, n_ramas: int, db_long: float, d_corte: float, L_n: float, Vu_cara: float,
+                          vu_fuera: Any) -> Tuple[int, float, float]:
+        """Estribos de una viga de gravedad en un edificio sísmico: los del cap. 21 de este sistema (``self.sistema``)
+        pasados por ``estribaje_gravedad`` y, donde el cortante lo pide (Vu > ϕVc; con h > 25 cm, Vu > ϕVc/2, E.060
+        11.5.6.1), cerrados a la separación de 11.5. ``Vu_cara``: cortante de diseño junto al apoyo; ``vu_fuera(x)``:
+        el mayor a x m de las caras. Devuelve (estribos del grupo, su separación, resto) en cm; un grupo de 0: una
+        sola separación."""
+        base = self.espaciamientos_normativos(nom_est, n_ramas, 0.0, db_long, d_corte)
+        s_grupo, n, s_resto = self.estribaje_gravedad(base["So_adop"], base["cant_conf"])
+        vc = self.resistencia_concreto_simplificada(d_corte)
+        umbral = self.phi_v * vc * (1.0 if self.sec.h <= 25.0 + 1.0e-9 else 0.5)
+
+        def pide(v: float) -> Optional[float]:
+            if v <= umbral + 1.0e-9:
+                return None
+            return max(2.5, math.floor(self.separacion_por_corte(v, vc, nom_est, n_ramas, db_long, d_corte) / 2.5 + 1.0e-9) * 2.5)
+
+        if n > 0:
+            req = pide(Vu_cara)
+            if req is not None and req < s_grupo:
+                n, s_grupo = int(math.ceil(n * s_grupo / req - 1.0e-9)), req          # el grupo cubre el mismo largo
+            x_e = 0.05 + n * s_grupo / 100.0
+            req = pide(vu_fuera(x_e)) if 2.0 * x_e < L_n else None
+            if req is not None:
+                s_resto = min(s_resto, req)
+            if s_resto <= s_grupo + 1.0e-9 or 2.0 * x_e >= L_n:
+                n, s_resto = 0, min(s_resto, s_grupo)
+        if n == 0:
+            req = pide(Vu_cara)
+            if req is not None:
+                s_resto = min(s_resto, req)
+        return n, (s_grupo if n else 0.0), s_resto
+
     # Extensiones para vigas continuas
     @staticmethod
     def es_viga_chata(h_cm: float, h_max_chata: float = 25.0) -> bool:
@@ -265,6 +309,7 @@ class DisenoCortante:
         for _ in range(max(0, n_trans)):
             izq.append(izq[-1] + s_trans)
         izq = [x for x in izq if x <= L_n / 2.0 + 1.0e-9]
+        izq = DisenoCortante.suavizar_centro(izq, L_n, s_resto)
         der = [L_n - x for x in izq]
         x_a, x_b = izq[-1], der[-1]
         hueco = x_b - x_a
@@ -275,3 +320,25 @@ class DisenoCortante:
             centro = [x_a + paso * k for k in range(1, n_esp)]
         todas = sorted(set(round(x, 4) for x in izq + centro + der))
         return [x for x in todas if 0.0 < x < L_n]
+
+    @staticmethod
+    def suavizar_centro(izq: List[float], L_n: float, s_resto: float) -> List[float]:
+        """
+        Mitad izquierda de los estribos (la derecha es su espejo) sin un hueco central más chico que el espacio vecino:
+        cuando las zonas de las dos caras se encuentran al centro, el último estribo de cada lado dejaba un hueco corto
+        (hasta 3 cm) y ϕVn saltaba hacia arriba al centro. Si el espacio que queda con un solo estribo al centro no pasa
+        el del resto (s_resto), los dos centrales se vuelven uno; si no, los últimos espacios se reparten iguales.
+        """
+        if len(izq) < 2:
+            return izq
+        hueco = L_n - 2.0 * izq[-1]
+        s_prev = izq[-1] - izq[-2]
+        if hueco > s_resto + 1.0e-9 or hueco >= s_prev - 1.0e-6:
+            return izq
+        if s_prev + hueco / 2.0 <= s_resto + 1.0e-9:
+            return izq[:-1] + [L_n / 2.0]          # el par central se vuelve uno, al centro (el espejo lo repite)
+        # Repartir iguales los m espacios previos de cada lado y el central, hasta no bajar del 90 % del espacio
+        m = min(len(izq) - 1, max(1, int(math.ceil((0.9 * s_prev - hueco) / (0.2 * s_prev) - 1.0e-9))))
+        x0 = izq[-m - 1]
+        paso = (L_n - 2.0 * x0) / (2 * m + 1)
+        return izq[:-m] + [x0 + paso * k for k in range(1, m + 1)]

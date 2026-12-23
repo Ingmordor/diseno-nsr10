@@ -16,12 +16,14 @@ estilo es idéntico al plano de vigas.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .cuadro import (Celda, aci_diametro, agrupar_pisos, ancho_rotulo_acero, ancho_rotulo_estribos, dibujar_cuadro,
+from .cuadro import (Celda, agrupar_pisos, ancho_rotulo_acero, ancho_rotulo_estribos, dibujar_cuadro,
                      rotulo_acero, rotulo_estribos)
-from .autocad_engine import (H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_ESTRIBOS,
+from .autocad_engine import (H_TXT_ACERO, H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CONCRETO, LAY_COTAS, LAY_ESTRIBOS,
                              LAY_TEXTO_GEN, LAY_TITULOS, GeneradorPlanoAutoCAD)
+from .fuente import ancho_romans
 from .dxf_documento import DocumentoDXF
 
 Punto = Tuple[float, float, float]
@@ -41,10 +43,10 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
 
     # ------------------------------------------------------------------
     def _polilinea(self, pts: Sequence[Tuple[float, float]], capa: str, cerrada: bool = False) -> None:
-        for (x1, y1), (x2, y2) in zip(pts[:-1], pts[1:]):
-            self.linea(x1, y1, x2, y2, capa)
-        if cerrada and len(pts) > 2:
-            self.linea(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1], capa)
+        """Contorno de la sección y estribos como una sola polilínea cada uno."""
+        if cerrada and len(pts) > 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-9:
+            pts = list(pts[:-1])
+        self.polilinea(list(pts), capa, cerrada=cerrada and len(pts) > 2)
 
     def dibujar_seccion_columna(self, r: Dict[str, Any], x0: float, y0: float) -> Tuple[float, float]:
         """Sección con su esquina inferior izquierda en (x0, y0). Devuelve (ancho, alto) dibujados (m)."""
@@ -63,9 +65,7 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
             self._polilinea([P(x, y) for x, y in p["puntos"]], LAY_ACERO, cerrada=False)
         for b in s["barras"]:
             bx, by = P(b["x"], b["y"])
-            self.color_forzado = aci_diametro(str(b.get("d") or ""))       # del color de su diámetro
             self.circulo_cad(bx, by, max(0.006, b["db"] / 2 * k), LAY_ACERO)
-        self.color_forzado = None
         ancho, alto = (cx1 - cx0) * k, (cy1 - cy0) * k
         if not s["circular"]:
             self.cotas_seccion(x0, y0, ancho, alto, x0 + ancho + 0.12)     # b y h: las mismas cotas que los cortes de viga
@@ -98,7 +98,7 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
 
     # Bloque de una columna (m). De arriba abajo: nombre, designación + acero y estribos, centrados sobre la sección y
     # con la misma distancia entre líneas; luego la sección con sus cotas.
-    _INTERLINEA = 0.15             # entre las baselines de los tres textos (equidistantes)
+    _INTERLINEA = 0.085            # entre las baselines de los textos (≈ 1.9 alturas de texto: renglones juntos)
     _SEP_TEXTO_SECCION = 0.30      # de la sección a la baseline del último texto
     _MARGEN_COTA_ABAJO = 0.40      # cota de b y su texto
     _COTA_ABAJO_CELDA = 0.24       # cota de b y su texto, sin holgura (la celda ya tiene la suya)
@@ -113,7 +113,7 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
         cx0, cy0, cx1, cy1 = r["seccion"]["caja"]
         k = self.escala_secciones / 100.0
         titulo, acero, estribos = self._textos(r)
-        ancho_txt = max(len(titulo) * H_TXT_TITULO * 0.62, len(acero) * H_TXT_GEN * 0.62, len(estribos) * H_TXT_GEN * 0.62)
+        ancho_txt = max(ancho_romans(titulo, H_TXT_TITULO), ancho_romans(acero, H_TXT_ACERO), ancho_romans(estribos, H_TXT_ACERO))
         return (cx1 - cx0) * k, (cy1 - cy0) * k, ancho_txt
 
     def dibujar_columna(self, r: Dict[str, Any], xc: float, y_cima: float, titulo: bool = True) -> None:
@@ -123,10 +123,11 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
         self.dibujar_seccion_columna(r, xc - ancho_sec / 2.0, y_cima - alto_sec)
         nombre, acero, estribos = self._textos(r)
         y3 = y_cima + self._SEP_TEXTO_SECCION                      # estribos
-        self.draw_text_compact(estribos, xc, y3, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
-        self.draw_text_compact(acero, xc, y3 + self._INTERLINEA, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+        self.draw_text_compact(estribos, xc, y3, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
+        self.draw_text_compact(acero, xc, y3 + self._INTERLINEA, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
         if titulo:
-            self.draw_text_compact(nombre, xc, y3 + 2 * self._INTERLINEA, LAY_TITULOS, h_text=H_TITULO_COLUMNA, align="center")
+            # El título, más alto, con su propio aire sobre el renglón del acero
+            self.draw_text_compact(nombre, xc, y3 + self._INTERLINEA + 0.15, LAY_TITULOS, h_text=H_TITULO_COLUMNA, align="center")
 
     def dibujar_plano_columnas(self, resultados: List[Dict[str, Any]], punto: Optional[Punto] = None,
                                conectar: bool = True) -> Dict[str, Any]:
@@ -161,14 +162,15 @@ class GeneradorPlanoColumnasAutoCAD(GeneradorPlanoAutoCAD):
         ancho_sec, alto_sec, _ = self._medidas(r)
         s, conf = r["seccion"], r["confinamiento"]
         n_est, n_grap = self._juego(r)
-        ancho_txt = max(ancho_rotulo_acero(s["texto_acero"]), ancho_rotulo_estribos(n_est, n_grap, conf["texto"]))
-        alto = alto_sec + self._COTA_ABAJO_CELDA + 0.10 + self._INTERLINEA + H_TXT_GEN
+        h, f = self.alturas.get(H_TXT_ACERO, H_TXT_ACERO), self.factor_ancho    # los del estilo: lo que de verdad ocupa
+        ancho_txt = max(ancho_rotulo_acero(s["texto_acero"], h, f), ancho_rotulo_estribos(n_est, n_grap, conf["texto"], h, f))
+        alto = alto_sec + self._COTA_ABAJO_CELDA + 0.10 + self._INTERLINEA + H_TXT_ACERO
         firma = (s["designacion"], s["texto_acero"], conf["texto"], tuple(round(float(v), 1) for v in s["caja"]))
 
         def dibujar(xc: float, yc: float) -> None:
             y_top = yc + alto / 2
             self.dibujar_seccion_columna(r, xc - ancho_sec / 2.0, y_top - alto_sec)
-            y = y_top - alto_sec - self._COTA_ABAJO_CELDA - 0.10 - H_TXT_GEN / 2
+            y = y_top - alto_sec - self._COTA_ABAJO_CELDA - 0.10 - H_TXT_ACERO / 2
             rotulo_acero(self, s["texto_acero"], xc, y)
             rotulo_estribos(self, n_est, n_grap, conf["texto"], xc, y - self._INTERLINEA)
 

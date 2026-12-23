@@ -32,9 +32,10 @@ class DisenoFlexion:
 
     @property
     def rho_max(self) -> float:
-        """Cuantía máxima permitida según sistema estructural."""
+        """Cuantía máxima: 0.75·ρb en todo elemento en flexión (E.060 10.3.4) y, en pórticos y dual II, además
+        ≤ 0.025 (21.5.2.1, que solo excluye el 10.5.3, no el 10.3.4)."""
         if self.sistema in ("porticos", "dual2", "especial"):
-            return 0.025
+            return min(0.025, 0.75 * self.rho_balanceada)
         return 0.75 * self.rho_balanceada
 
     def _as_para_momento(self, Mu_tonm: float, d_val: float) -> float:
@@ -71,14 +72,15 @@ class DisenoFlexion:
             as_rigente = max(As_calc, As_min_val)
         return round(as_rigente, 3), round(As_calc, 3)
 
-    def calcular_phiMn_exacto(self, As_t: float, d_t: float, As_c: float, d_c: float) -> float:
+    def calcular_phiMn_exacto(self, As_t: float, d_t: float, As_c: float = 0.0, d_c: float = 0.0) -> float:
         """
-        Calcula la resistencia nominal multiplicada por phi (phi*Mn) en tonf-m.
-        Considera equilibrio y compatibilidad de deformaciones si considerar_compresion es True.
+        ϕMn (tonf-m) solo con el acero en tracción: a = As·fy/(0.85·f'c·b), Mn = As·fy·(d − a/2) (criterio de Luis,
+        2026-12-17). El acero en compresión cuenta solo donde la sección lo exige: con A' considerado y el As en tracción
+        por encima del As máx simplemente reforzado (ρmáx·b·d), equilibrio y compatibilidad con A' (E.060 10.3.4).
         """
         if As_t <= 0.0:
             return 0.0
-        if not self.considerar_compresion or As_c <= 0.0:
+        if not self.considerar_compresion or As_c <= 0.0 or As_t <= self.As_max(d_t) + 1.0e-6:
             a = (As_t * self.mat.fy) / (0.85 * self.mat.fc * self.sec.b)
             Mn = As_t * self.mat.fy * (d_t - a / 2.0)
             return (self.phi_f * Mn) / 1.0e5
@@ -146,6 +148,17 @@ class DisenoFlexion:
         """As máximo (cm²) según la cuantía máxima del sistema estructural."""
         return self.rho_max * self.sec.b * d_val
 
+    def As_max_doble(self, d_val: float, As_c: float, d_c: float) -> float:
+        """As máximo en tracción con A' en compresión (E.060 10.3.4): 0.75·Asb más la porción de Asb que equilibra A'
+        (sin el 0.75), As'·f's/fy con f's de la falla balanceada; en pórticos y dual II, ≤ 0.025·b·d (21.5.2.1)."""
+        b, fy = self.sec.b, self.mat.fy
+        cb = 0.003 / (0.003 + fy / self.mat.Es) * d_val
+        fs_b = min(fy, max(0.0, 0.003 * self.mat.Es * (cb - d_c) / cb)) if cb > 0 else 0.0
+        As_max = 0.75 * self.rho_balanceada * b * d_val + max(0.0, As_c) * fs_b / fy
+        if self.sistema in ("porticos", "dual2", "especial"):
+            As_max = min(As_max, 0.025 * b * d_val)
+        return As_max
+
     def phiMn_maximo_simple(self, d_val: float) -> float:
         """ϕMn (tonf-m) de la sección simplemente reforzada con la cuantía máxima."""
         return self.calcular_phiMn_exacto(self.As_max(d_val), d_val, 0.0, 0.0)
@@ -172,11 +185,14 @@ class DisenoFlexion:
             res["suficiente"] = False
             res["As_req"] = res["As_max"] if As_req < 0 else As_req
             return res
-        # Acero en compresión: M2 = Mu − ϕMn(ρmax), asumiendo fluencia de As'
+        # Acero en compresión: M2 = Mu − ϕMn(ρmax) con un par As2 (tracción) y A' (compresión); A' con su f's en la
+        # sección con ρmax (c = a/β1): A' = As2·fy/f's. Si A' quedara en tracción (c ≤ d'), la sección no alcanza
         M2 = (Mu_abs - Mu_lim) * 1.0e5
         As2 = M2 / (self.phi_f * self.mat.fy * (d_val - d_comp))
-        res.update({"As_req": round(res["As_max"] + As2, 3), "As_comp_req": round(As2, 3),
-                    "requiere_compresion": True})
+        c = res["As_max"] * self.mat.fy / (0.85 * self.mat.fc * self.sec.b) / self.mat.beta1
+        fs_p = min(self.mat.fy, 0.003 * self.mat.Es * (c - d_comp) / c) if c > 0 else 0.0
+        res.update({"As_req": round(res["As_max"] + As2, 3), "requiere_compresion": True,
+                    "As_comp_req": round(As2 * self.mat.fy / fs_p, 3) if fs_p > 0 else math.inf, "suficiente": fs_p > 0})
         return res
 
     def verificar_cuantia(self, As: float, d_val: float) -> Dict[str, Any]:

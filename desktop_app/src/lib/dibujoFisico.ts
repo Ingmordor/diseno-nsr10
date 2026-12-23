@@ -20,9 +20,13 @@ import { carasApoyos } from "./modeloFisico";
 
 type Intervalo = { x_inicio: number; x_fin: number };
 
+/** Columna o placa (no una viga de apoyo ni la punta de un voladizo). */
+export const esApoyoVertical = (a: { tipo?: string }): boolean => a.tipo !== "viga" && a.tipo !== "libre";
+
 export interface MapaAbscisas {
-  /** Abscisa física de una analítica; `desdeDerecha`: dentro de un apoyo interior, se mide desde su cara derecha. */
-  x: (xa: number, desdeDerecha?: boolean) => number;
+  /** Abscisa física de una analítica; `desdeDerecha`: dentro de un apoyo interior, se mide desde su cara derecha;
+   *  `anclada`: el extremo de una barra anclada dentro de un apoyo extremo se mide desde su cara interior. */
+  x: (xa: number, desdeDerecha?: boolean, anclada?: boolean) => number;
   /** Abscisa analítica de una física (clics sobre el dibujo). */
   inv: (xf: number) => number;
   /** Las caras reales coinciden con las analíticas: no hay nada que mover. */
@@ -36,7 +40,7 @@ export function mapaAbscisas(a: Intervalo[], f: Intervalo[]): MapaAbscisas {
   const n = a.length;
   const identidad = n !== f.length || a.every((q, i) => Math.abs(q.x_inicio - f[i].x_inicio) < 5e-4 && Math.abs(q.x_fin - f[i].x_fin) < 5e-4);
   if (identidad || n === 0) return { x: (xa) => xa, inv: (xf) => xf, identidad: true };
-  const x = (xa: number, desdeDerecha = false): number => {
+  const x = (xa: number, desdeDerecha = false, anclada = false): number => {
     // Una cara analítica va a su cara física
     for (let i = 0; i < n; i++) {
       if (Math.abs(xa - a[i].x_inicio) < 1e-4) return f[i].x_inicio;
@@ -46,8 +50,9 @@ export function mapaAbscisas(a: Intervalo[], f: Intervalo[]): MapaAbscisas {
     if (xa >= a[n - 1].x_fin) return f[n - 1].x_fin + (xa - a[n - 1].x_fin);
     for (let i = 0; i < n; i++) {
       if (xa >= a[i].x_inicio - EPS && xa <= a[i].x_fin + EPS) {
-        if (i === 0) return f[0].x_inicio + (xa - a[0].x_inicio);           // apoyo extremo: desde la cara exterior
-        if (i === n - 1) return f[i].x_fin - (a[i].x_fin - xa);
+        // Apoyo extremo: desde la cara exterior (gancho al fondo); la barra anclada dentro, desde la cara por donde entra
+        if (i === 0) return anclada ? f[0].x_fin - (a[0].x_fin - xa) : f[0].x_inicio + (xa - a[0].x_inicio);
+        if (i === n - 1) return anclada ? f[i].x_inicio + (xa - a[i].x_inicio) : f[i].x_fin - (a[i].x_fin - xa);
         return desdeDerecha ? f[i].x_fin - (a[i].x_fin - xa) : f[i].x_inicio + (xa - a[i].x_inicio);
       }
       if (i < n - 1 && xa > a[i].x_fin && xa < a[i + 1].x_inicio) {
@@ -80,7 +85,8 @@ const arriba05 = (v: number) => Math.ceil(v / 0.05 - 1e-6) * 0.05;
 /** Barra en el modelo físico: extremos desde sus caras reales, trazo y largo de corte (redondeado a 0.05 m) al día. */
 export function barraFisica(b: BarraDespiece, m: MapaAbscisas): BarraDespiece {
   if (m.identidad) return b;
-  const x0 = m.x(b.x_inicio, true), x1 = m.x(b.x_fin, false);
+  const anclada = (modo: string) => modo === "anclado_ld" || modo === "anclado_gancho";
+  const x0 = m.x(b.x_inicio, true, anclada(b.anclaje_inicio)), x1 = m.x(b.x_fin, false, anclada(b.anclaje_fin));
   const d0 = x0 - b.x_inicio, d1 = x1 - b.x_fin;
   const medio = (b.x_inicio + b.x_fin) / 2;
   const geometria_svg = b.geometria_svg.map(([x, y]) => [x + (x <= medio ? d0 : d1), y]);
@@ -135,6 +141,9 @@ export function completarPayloadFisico(p: PayloadDiseno, pVis: PayloadDiseno): {
       barras_despiece: p.barras_despiece.map((b) => barraFisica(b, mapa)),
       estribos_render: p.estribos_render.map((e) => ({ ...e, x_estribos: e.x_estribos.map((x) => mapa.x(x)), zonas_confinamiento: e.zonas_confinamiento.map((z) => z.map((x) => mapa.x(x))) })),
       secciones_transversales: seccionesFisicas(p.secciones_transversales, mapa),
+      // Suspensión de las vigas que llegan: con el mismo mapa que los estribos del tramo
+      ...(p.suspensiones ? { suspensiones: p.suspensiones.map((s) => ({ ...s, x_inicio: mapa.x(s.x_inicio), x_fin: mapa.x(s.x_fin),
+        ...(s.x_estribos ? { x_estribos: s.x_estribos.map((x) => mapa.x(x)) } : {}) })) } : {}),
       geometria_global: { ...p.geometria_global, largo_total: Math.max(p.geometria_global.largo_total, fin) },
     },
   };
@@ -148,6 +157,8 @@ export function desplazarApoyosRender(p: PayloadDiseno, v: VigaEdificio, ed: Edi
   const continua = apoyosContinuanArriba(ed, v, p.apoyos_render);
   const caras = carasApoyos(ed, v, p.apoyos_render, offs);
   return p.apoyos_render.map((a, i) => {
+    // Viga de apoyo o punta de voladizo: no es un elemento vertical, queda donde la ubicó el diseño
+    if (!esApoyoVertical(a)) return { ...a, continua_arriba: false };
     const [x0, x1] = caras[i];
     const d = (x0 + x1 - a.x_inicio - a.x_fin) / 2;
     return { ...a, x_inicio: x0, x_fin: x1, eje_x: a.eje_x + d, ancho: x1 - x0, continua_arriba: continua[i] };
@@ -161,7 +172,9 @@ export function desplazarApoyosRender(p: PayloadDiseno, v: VigaEdificio, ed: Edi
 export function dibujoFisico(p: PayloadDiseno, v: VigaEdificio, ed: Edificio, offs: Record<string, OffsetApoyo>): { pVis: PayloadDiseno; mapa: MapaAbscisas } {
   const apoyos_render = desplazarApoyosRender(p, v, ed, offs);
   const tramos_render = p.tramos_render.map((t, k) => ({ ...t, x_inicio: apoyos_render[k]?.x_fin ?? t.x_inicio, x_fin: apoyos_render[k + 1]?.x_inicio ?? t.x_fin }));
-  return completarPayloadFisico(p, { ...p, apoyos_render, tramos_render, vigas_cruzadas: vigasCruzadas(ed, v, p.tramos_render) });
+  // Las vigas que cruzan los tramos y, del motor, las vigas de apoyo (cortadas en el extremo de la viga)
+  const vigas_cruzadas = [...vigasCruzadas(ed, v, p.tramos_render), ...(p.vigas_cruzadas ?? [])].sort((a, b) => a.x_inicio - b.x_inicio);
+  return completarPayloadFisico(p, { ...p, apoyos_render, tramos_render, vigas_cruzadas });
 }
 
 /** Payload para dibujar (ver `dibujoFisico`). */

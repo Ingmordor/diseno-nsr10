@@ -29,6 +29,11 @@ def factores_capacidad_sismica(sistema: str) -> tuple[float, float]:
     return 0.0, 0.0
 
 
+def curvas_tramo(cfg: Any, t: "TramoContinuo") -> tuple[str, float]:
+    """(sistema, factor de momentos) con que se arman las curvas de diseño del tramo: por gravedad, sin cap. 21 ni 1.25."""
+    return ("no_sismica", 1.0) if t.gravedad else (cfg.sistema_estructural, cfg.factor_sismo)
+
+
 class TramoContinuo:
     """
     Tramo de viga continua: geometría, sección, materiales, referencias a sus apoyos
@@ -44,8 +49,11 @@ class TramoContinuo:
         self.L_n: float = float(dto.L_n)
         self.apoyo_izq: NudoApoyo = apoyo_izq
         self.apoyo_der: NudoApoyo = apoyo_der
+        # Luz del elemento en el modelo (de nudo a nudo); sin dato, de eje a eje de los apoyos
+        self.L_modelo: float = float(dto.L_modelo) if dto.L_modelo > 0.0 else \
+            self.L_n + 0.5 * (apoyo_izq.dimension_paralela + apoyo_der.dimension_paralela)
 
-        self.materiales: Materiales = Materiales(fc=dto.fc, fy=dto.fy, Es=dto.Es)
+        self.materiales: Materiales = Materiales(fc=dto.fc, fy=dto.fy, Es=dto.Es, Ec=dto.Ec)
         self.seccion: GeometriaSeccion = GeometriaSeccion(b=dto.b, h=dto.h, rec_sup=rec_cg_sup,
                                                           rec_inf=rec_cg_inf, rec_libre=dto.rec)
 
@@ -61,6 +69,7 @@ class TramoContinuo:
         self.casos: Dict[str, Dict[str, Any]] = dto.casos
         self.caso_sismo: str = dto.caso_sismo
         self.liberado: Dict[str, bool] = {"izq": bool(dto.liberado_izq), "der": bool(dto.liberado_der)}
+        self.gravedad: bool = False        # solo por gravedad (tramo chato o viga no sísmica): lo fija VigaContinua
 
         if abs(self.x_local[-1] - self.L_n) > 0.05 or abs(self.x_local[0]) > 0.05:
             raise ValueError(f"{self.nombre}: las estaciones x deben ir de 0 a L_n={self.L_n:.2f} m "
@@ -112,7 +121,8 @@ class TramoContinuo:
     def cortante_sismo_25(self, lado: str, distancia: float = 0.0) -> Optional[float]:
         """
         |V| (tonf) a una distancia de la cara con el sismo del pórtico × 2.5 (E.060 21.4.3 b):
-        el mayor de 1.25(CM+CV) ± 2.5 CS y 0.9 CM ± 2.5 CS. None si el modelo no trae fuerzas por caso.
+        el mayor de 1.25(CM+CV) ± 2.5 CS y 0.9 CM ± 2.5 CS; con sismo vertical, ± CSV sin amplificar (como columnas).
+        None si el modelo no trae fuerzas por caso.
         """
         cm, cv = self.casos.get("CM"), self.casos.get("CV")
         sismos = [self.casos[c] for c in ([self.caso_sismo] if self.caso_sismo in self.casos else ("SX", "SY")) if c in self.casos]
@@ -122,7 +132,9 @@ class TramoContinuo:
         en = lambda serie: float(np.interp(x, self.x_local, serie))  # noqa: E731
         vs = max(max(abs(en(s["V_max"])), abs(en(s["V_min"]))) for s in sismos)
         vcm, vcv = en(cm["V_max"]), en(cv["V_max"])
-        return max(abs(1.25 * (vcm + vcv)), abs(0.9 * vcm)) + 2.5 * vs
+        sz = self.casos.get("SZ")
+        vsz = max(abs(en(sz["V_max"])), abs(en(sz["V_min"]))) if sz else 0.0
+        return max(abs(1.25 * (vcm + vcv)), abs(0.9 * vcm)) + 2.5 * vs + vsz
 
     def torsion_cara(self, lado: str) -> float:
         """|Tu| máximo (tonf-m) en la cara indicada."""
@@ -175,8 +187,10 @@ class TramoContinuo:
             "k1": k1,
             "k2": k2,
             "Mmax_caras": Mmax_caras,
-            "Mneg_izq": float(np.max(Mneg_dis[tercio_izq])),
-            "Mneg_der": float(np.max(Mneg_dis[tercio_der])),
+            # En la punta de un voladizo el momento es nulo (articulación): su cara se verifica con el valor en la cara,
+            # no con el mayor del tercio, que es el negativo que crece hacia el empotramiento
+            "Mneg_izq": float(Mneg_dis[0] if self.apoyo_izq.es_libre else np.max(Mneg_dis[tercio_izq])),
+            "Mneg_der": float(Mneg_dis[-1] if self.apoyo_der.es_libre else np.max(Mneg_dis[tercio_der])),
             # El positivo de la cara es el del diagrama en la cara (ya con M+ ≥ k1·M- del cap. 21): el mayor de un
             # tercio extremo suele ser el del vano, que cubre el balancín donde el diagrama supera a la corrida
             "Mpos_izq": float(Mpos_dis[0]),
@@ -208,6 +222,7 @@ class TramoContinuo:
             "id_tramo": self.id_tramo,
             "nombre": self.nombre,
             "L_n": self.L_n,
+            "L_modelo": self.L_modelo,
             "x_inicio_global": self.x_inicio_global,
             "x_fin_global": self.x_fin_global,
             "apoyo_izq": self.apoyo_izq.indice,

@@ -1,24 +1,29 @@
-import { ChevronLeft, ChevronRight, Maximize, RotateCcw, Trash2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
+import { teclaParaVista } from "../modals/VentanaModal";
+import { ChevronLeft, ChevronRight, Maximize, Redo2, Trash2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { modoBackend } from "../../api/backend";
-import { fmt2 } from "../../lib/geometria";
+import { fmt2, leerNumero, nombreCombo } from "../../lib/geometria";
+import { dcPlaca, estadoPlaca } from "../../store/useMuroStore";
 import { useBeamStore } from "../../store/useBeamStore";
 import {
-  AREA_BARRA, DIAMETROS_MURO, esDibujada, tramoContinuo, textoUbicacion, useMuroStore,
+  AREA_BARRA, DIAMETROS_MURO, claveSub, esDibujada, tramoContinuo, textoUbicacion, useMuroStore,
   type FiltroFranjaMuro, type ModoLienzoMuro, type PestanaMuro, type SubseccionMuro,
 } from "../../store/useMuroStore";
-import type { ArmadoHorizontalMuro, CargaMuro, CurvaMC, CurvaPM, PanelMuro, PuntoMC, ResultadoMuro, SeccionMuro, ZonaBordeMuro } from "../../types/muroDTO";
+import type { ArmadoHorizontalMuro, CargaMuro, GrapasAlma, CurvaMC, CurvaPM, PanelMuro, PuntoMC, ResultadoMuro, SeccionMuro, ZonaBordeMuro } from "../../types/muroDTO";
 import { Cargando } from "../ui/Cargando";
 import { BarraMenus, BotonHerramienta, Separador, type ItemMenu } from "../ui/MenuDesplegable";
+import { IcoArmadoAuto, IcoRestablecer } from "../ui/Iconos";
+import { Flotante, HostFlotantes, type Anfitrion } from "../ui/Flotante";
+import { Divisor, PestanaPlegada, useDivision } from "../ui/DivisionPaneles";
 import { abrirSeccionArchivo, abrirSeccionDibujada, abrirSeccionNueva, cargarSeccionesEjemplo, guardarSeccion } from "../../lib/seccionDibujada";
 import { COLOR_SECCION } from "../../lib/coloresSeccion";
 import { type PiezaDibujo } from "../../lib/piezasTransversales";
-import { diametroCm, geometriaZona, piezasDeZona } from "../../lib/piezasMuro";
+import { diametroCm, geometriaZona, piezasAlma, piezasDeZona } from "../../lib/piezasMuro";
 import { extensionPanel } from "../../store/useMuroStore";
 import { type AnclajeHorizontal, type BarraHorizontalMuro, armadoHorizontal, mallaHorizontal, textoAnclaje } from "../../lib/mallaHorizontalMuro";
 import { gruposBorde, planoMuro } from "../../lib/planoMuro";
-import { alasACI, rectangulosSubseccion, seccionDeSubseccion, subseccionACI, type SubseccionDiseno, type TramoSubseccion } from "../../lib/subseccionMuro";
+import { CRITERIOS_ALA, alasEfectivas, rectangulosSubseccion, seccionDeSubseccion, subseccionNorma, subseccionesDe, subseccionesNorma, type CriterioAla, type SubseccionDiseno, type TramoSubseccion } from "../../lib/subseccionMuro";
 import { BotonVistaAutocad, VistaPlanoMuro } from "./VistaPlanoMuro";
 import { FONDO_AUTOCAD, setVistaAutocadFiel, tintaAutocad, useVistaAutocadFiel } from "../../lib/estiloAutocad";
 import { COTA_FILA, COTA_SEP, Cota, CotaAlineada } from "./cotasSeccion";
@@ -26,11 +31,14 @@ import { FondoCuadricula } from "./FondoCuadricula";
 import { ElevacionMuro } from "./AlzadoMuro";
 import { separacionesExternas, textoSeparacion } from "../../lib/separacionesSeccion";
 import { FiltroCasillas, Td, Th } from "./ColumnaView";
-import { DiagramaPMDiseno, Ejes2D, FS, InteraccionBiaxial, Leyenda, escalas, useTamano, type ContornoCombinacion } from "./graficosComunes";
-import { CasoBorde, GraficoInterseccionCorte, Lienzo, NOMBRE_CASO_BORDE, SeccionAreasCorte } from "./graficosMuro";
+import { DiagramaPMDiseno, Ejes2D, FS, HALO, InteraccionBiaxial, Leyenda, Marca, escalas, rangoLibre, useTamano, type ContornoCombinacion } from "./graficosComunes";
+import { CasoBorde, GraficoInterseccionCorte, Lienzo, NOMBRE_CASO_BORDE, SUBTITULO_PM, limitesSeccion, nombrePano, numeroPano, rotuloBordeTexto } from "./graficosMuro";
+import { anchoTexto } from "./AlzadoEstribos";
 
 const COLOR_EJE2 = "#16a34a", COLOR_EJE3 = "#2563eb", COLOR_C = "#ea8a1a";
-const COLOR_ANG: Record<number, string> = { 0: "#3b82f6", 180: "#f97316", 90: "#16a34a", 270: "#a855f7" };
+/** Fluencia en el M-φ: el azul de la tracción del acero (traccion de PALETA_APP). */
+const COLOR_FLUENCIA = "#3b82f6";
+const COLOR_ANG: Record<number, string> = { 0: "#3b82f6", 180: "#f97316", 90: "#be185d", 270: "#a855f7" };
 
 // ---------------------------------------------------------------------------
 // Popovers flotantes del lienzo: Zona Confinada, Malla, Verificador, Ejes
@@ -82,8 +90,7 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
   const alas = gruposBorde(sec).find((g) => g.some((q) => q.id === z.id)) ?? [z];
   const m2 = (v: number) => (v / 100).toFixed(2).replace(/^0/, "");
   return (
-    <div className="absolute left-2 top-7 z-20 w-[225px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[10px] shadow-lg"
-         onClick={(e) => e.stopPropagation()}>
+    <Flotante ancho={225} className="text-[10px]" onClick={(e) => e.stopPropagation()}>
       <div className="mb-1.5 flex items-center justify-between border-b border-[var(--sb-border)] pb-1">
         <span className="font-semibold text-[var(--sb-brand)]">Zona confinada · {z.id} ({z.tipo})</span>
         <button type="button" className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]" onClick={() => ms.seleccionarZona(null)}>✕</button>
@@ -92,7 +99,7 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
         <div className="mb-1.5 flex flex-wrap gap-1">
           {alas.map((q, i) => (
             <button key={q.id} type="button" onClick={() => ms.seleccionarZona(q.id)}
-                    className={`rounded-[3px] border px-1.5 py-[1px] font-mono ${q.id === z.id ? "border-[var(--sb-select)] bg-[var(--sb-select)] text-white" : "border-[var(--sb-border)] text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]"}`}>
+                    className={`rounded-[3px] border px-1.5 py-[1px] tabular-nums ${q.id === z.id ? "border-[var(--sb-select)] bg-[var(--sb-select)] text-white" : "border-[var(--sb-border)] text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]"}`}>
               Ala {i + 1} · {m2(q.largo)}×{m2(q.espesor)}
             </button>
           ))}
@@ -101,24 +108,24 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
       <div className="grid grid-cols-3 gap-1.5 mb-1.5">
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">b (cm)</span>
-          <EntradaNum step={5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={z.espesor} min={10}
+          <EntradaNum step={5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={z.espesor} min={10}
                  alCambiar={(v) => ms.editarZona(z.id, { espesor: v })} />
         </label>
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">L (cm)</span>
-          <EntradaNum step={5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={z.largo} min={15}
+          <EntradaNum step={5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={z.largo} min={15}
                  alCambiar={(v) => ms.editarZona(z.id, { largo: v })} />
         </label>
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">r libre (cm)</span>
-          <EntradaNum step={0.5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={z.rec_libre ?? 2.5} min={1}
+          <EntradaNum step={0.5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={z.rec_libre ?? 2.5} min={1}
                  alCambiar={(v) => ms.editarZona(z.id, { rec_libre: v })} />
         </label>
       </div>
       {z.centro !== undefined && z.centro !== null && (
         <label className="mb-1.5 flex items-center justify-between">
           <span className="text-[var(--sb-text-dim)]">Centro desde el inicio del paño (cm)</span>
-          <EntradaNum step={5} className="sb-input h-[19px] w-[56px] px-1 font-mono" disabled={!editable} valor={z.centro} min={0}
+          <EntradaNum step={5} className="sb-input h-[19px] w-[56px] px-1 tabular-nums" disabled={!editable} valor={z.centro} min={0}
                       alCambiar={(v) => ms.editarZona(z.id, { centro: v })} />
         </label>
       )}
@@ -132,7 +139,7 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
         </label>
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">s estribo (cm)</span>
-          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={z.s_estribo ?? 12.5} min={5}
+          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={z.s_estribo ?? 12.5} min={5}
                  alCambiar={(v) => ms.editarZona(z.id, { s_estribo: v }, false)} />
         </label>
       </div>
@@ -161,7 +168,7 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
                     onChange={(e) => ms.editarZona(z.id, { d_borde_L: e.target.value })}>
               {DIAMETROS_MURO.map((d) => <option key={d} value={d}>{d}</option>)}
             </select>
-            <EntradaNum step={2.5} className="sb-input h-[19px] w-[42px] px-1 font-mono" disabled={!editable} valor={z.s_L ?? 15} min={5}
+            <EntradaNum step={2.5} className="sb-input h-[19px] w-[42px] px-1 tabular-nums" disabled={!editable} valor={z.s_L ?? 15} min={5}
                    alCambiar={(v) => ms.editarZona(z.id, { s_L: v })} />
           </div>
         </div>
@@ -172,12 +179,12 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
                     onChange={(e) => ms.editarZona(z.id, { d_borde_b: e.target.value })}>
               {DIAMETROS_MURO.map((d) => <option key={d} value={d}>{d}</option>)}
             </select>
-            <EntradaNum step={2.5} className="sb-input h-[19px] w-[42px] px-1 font-mono" disabled={!editable} valor={z.s_b ?? 15} min={5}
+            <EntradaNum step={2.5} className="sb-input h-[19px] w-[42px] px-1 tabular-nums" disabled={!editable} valor={z.s_b ?? 15} min={5}
                    alCambiar={(v) => ms.editarZona(z.id, { s_b: v })} />
           </div>
         </div>
       </div>
-      <div className="mb-1.5 flex items-center justify-between border-t border-[var(--sb-border)] pt-1 font-mono text-[9.5px]">
+      <div className="mb-1.5 flex items-center justify-between border-t border-[var(--sb-border)] pt-1 tabular-nums text-[9.5px]">
         <span>As: {fmt2(As)} cm² ({barrasZ.length}b)</span>
         <span>Ac: {fmt2(Ac)} cm²</span>
         <span className="font-semibold text-[var(--sb-brand)]">ρ: {rho.toFixed(2)}%</span>
@@ -198,7 +205,7 @@ function PopoverZona({ z, sec, editable }: { z: ZonaBordeMuro; sec: SeccionMuro;
           Eliminar
         </button>
       </div>
-    </div>
+    </Flotante>
   );
 }
 
@@ -208,7 +215,15 @@ const OPCIONES_ARMADO_H: { id: ArmadoHorizontalMuro; et: string; desc: string }[
   { id: "exterior", et: "Por fuera · 1:6", desc: "Por fuera de la malla vertical: antes del borde se dobla con pendiente 1:6 para quedar por dentro de sus barras (la vertical va un Ø horizontal más adentro)" },
 ];
 
-function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: ResultadoMuro; editable: boolean; enLinea?: boolean }) {
+/** La malla de un paño: dentro de la tarjeta de CORTE o en su propia ventana flotante. */
+function Envoltura({ enLinea, children }: { enLinea: boolean; children: ReactNode }) {
+  const parar = (e: React.MouseEvent) => e.stopPropagation();
+  return enLinea
+    ? <div className="mt-1.5 border-t border-[var(--sb-border)] pt-1.5 text-[10px]" onClick={parar}>{children}</div>
+    : <Flotante ancho={220} lado="der" className="text-[10px]" onClick={parar}>{children}</Flotante>;
+}
+
+function PopoverMalla({ p, sec, r, editable, enLinea = false }: { p: PanelMuro; sec: SeccionMuro; r?: ResultadoMuro; editable: boolean; enLinea?: boolean }) {
   const ms = useMuroStore(useShallow((q) => ({ agregarZonaEnPanel: q.agregarZonaEnPanel, editarPanelMalla: q.editarPanelMalla, seleccionarPanel: q.seleccionarPanel, setArmadoHorizontal: q.setArmadoHorizontal,
     espesorPanel: q.espesorPanel, quitarPanel: q.quitarPanel, dibujada: esDibujada(q.muroActivo), nPaneles: q.muroActivo ? q.secciones[q.muroActivo]?.paneles.length ?? 0 : 0 })));
   const fc = r?.cuantias.filas.find((f) => f.panel === p.id);
@@ -219,16 +234,15 @@ function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: R
   const rhoT = ((cort * (AREA_BARRA[dH] ?? 0.71)) / (p.t * sH)) * 100;
   return (
     // En CORTE va dentro de la tarjeta de corte (debajo de sus datos): así las dos ventanas nunca se montan
-    <div className={enLinea ? "mt-1.5 border-t border-[var(--sb-border)] pt-1.5 text-[10px]" : "absolute right-2 top-8 z-20 w-[220px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[10px] shadow-lg"}
-         onClick={(e) => e.stopPropagation()}>
+    <Envoltura enLinea={enLinea}>
       <div className="mb-1.5 flex items-center justify-between border-b border-[var(--sb-border)] pb-1">
-        <span className="font-semibold text-[var(--sb-brand)]">Malla de alma · Paño {p.id} (t={p.t} cm)</span>
+        <span className="font-semibold text-[var(--sb-brand)]">Malla de alma · {nombrePano(sec, p.id)} (t = {cm1(p.t)} cm)</span>
         <button type="button" className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]" onClick={() => ms.seleccionarPanel(null)}>✕</button>
       </div>
       {ms.dibujada && (
         <div className="mb-1.5 flex items-center justify-between gap-1 border-b border-[var(--sb-border)] pb-1.5">
           <span className="text-[var(--sb-text-dim)]">Espesor t (cm) · largo {fmt2(Math.hypot(p.x2 - p.x1, p.y2 - p.y1) / 100)} m</span>
-          <EntradaNum step={5} className="sb-input h-[19px] w-[46px] px-1 font-mono" disabled={!editable} valor={p.t} min={5} alCambiar={(v) => void ms.espesorPanel(p.id, v)} />
+          <EntradaNum step={5} className="sb-input h-[19px] w-[46px] px-1 tabular-nums" disabled={!editable} valor={p.t} min={5} alCambiar={(v) => void ms.espesorPanel(p.id, v)} />
           <button type="button" className="sb-btn h-[19px] px-1.5 text-[var(--sb-fail)]" disabled={!editable || ms.nPaneles < 2}
                   title="Quitar este paño y sus elementos de borde" onClick={() => void ms.quitarPanel(p.id)}>Quitar</button>
         </div>
@@ -251,7 +265,7 @@ function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: R
         </label>
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">s vert. (cm)</span>
-          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={sV} min={5}
+          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={sV} min={5}
                  alCambiar={(v) => ms.editarPanelMalla(p.id, { s_malla_v: v })} />
         </label>
       </div>
@@ -265,7 +279,7 @@ function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: R
         </label>
         <label className="flex flex-col">
           <span className="text-[var(--sb-text-dim)]">s horiz. (cm)</span>
-          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 font-mono" disabled={!editable} valor={sH} min={5}
+          <EntradaNum step={2.5} className="sb-input h-[19px] px-1 tabular-nums" disabled={!editable} valor={sH} min={5}
                  alCambiar={(v) => ms.editarPanelMalla(p.id, { s_malla_h: v }, false)} />
         </label>
       </div>
@@ -287,7 +301,17 @@ function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: R
           {OPCIONES_ARMADO_H.map((o) => <option key={o.id} value={o.id} title={o.desc}>{o.et}</option>)}
         </select>
       </div>
-      <div className="flex items-center justify-between border-t border-[var(--sb-border)] pt-1 font-mono text-[9.5px]">
+      <div className="mb-1.5 flex items-center justify-between">
+        <span className="text-[var(--sb-text-dim)]">Grapas del alma</span>
+        <select className="sb-input h-[19px] w-[110px]" disabled={!editable} value={p.grapas_alma ?? "ninguna"}
+                title="Confinan la malla vertical; se exigen si ρl > 1 % (E.060 11.10.9)"
+                onChange={(e) => ms.editarPanelMalla(p.id, { grapas_alma: e.target.value as GrapasAlma }, false)}>
+          <option value="ninguna">Sin grapas</option>
+          <option value="alternadas">Alternadas</option>
+          <option value="continuas">Continuas</option>
+        </select>
+      </div>
+      <div className="flex items-center justify-between border-t border-[var(--sb-border)] pt-1 tabular-nums text-[9.5px]">
         <span className={rhoL >= 0.25 ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}>ρl = {rhoL.toFixed(3)}%</span>
         <span className={rhoT >= 0.25 ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}>ρt = {rhoT.toFixed(3)}%</span>
         <span className="text-[var(--sb-text-dim)]">mín {((fc?.rho_v_min ?? 0.0025) * 100).toFixed(2)}%</span>
@@ -296,32 +320,32 @@ function PopoverMalla({ p, r, editable, enLinea = false }: { p: PanelMuro; r?: R
         <button type="button" className="sb-btn h-[18px] flex-1" disabled={!editable} onClick={() => ms.agregarZonaEnPanel(p.id, 0)}>+ Zona ini</button>
         <button type="button" className="sb-btn h-[18px] flex-1" disabled={!editable} onClick={() => ms.agregarZonaEnPanel(p.id, 1)}>+ Zona fin</button>
       </div>
-    </div>
+    </Envoltura>
   );
 }
 
-function TarjetaVerificarBorde({ z, r, pendiente, derecha }: { z: ZonaBordeMuro; r?: ResultadoMuro; pendiente: boolean; derecha: boolean }) {
+function TarjetaVerificarBorde({ z, sec, r, pendiente, derecha }: { z: ZonaBordeMuro; sec: SeccionMuro; r?: ResultadoMuro; pendiente: boolean; derecha: boolean }) {
   const ms = useMuroStore(useShallow((q) => ({ setVerificarZona: q.setVerificarZona })));
   // Lo verifica el motor (diseno.verificar_transversal) con lo colocado: aquí solo se muestra
   const tb = pendiente ? undefined : r?.transversal_bordes.find((q) => q.zona === z.id);
   return (
-    <div className={`absolute ${derecha ? "right-2" : "left-2"} top-11 z-20 w-[240px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[9.5px] shadow-lg`}
-         onClick={(e) => e.stopPropagation()}>
+    <Flotante ancho={240} lado={derecha ? "der" : "izq"} className="text-[9.5px]" onClick={(e) => e.stopPropagation()}>
       <div className="mb-1 flex items-center justify-between border-b border-[var(--sb-border)] pb-1">
-        <span className="font-semibold text-[var(--sb-brand)]">Verificar · {z.id} ({fmt2(z.espesor)}×{fmt2(z.largo)} cm)</span>
+        <span className="font-semibold text-[var(--sb-brand)]">Verificar · {z.id} ({cm1(z.espesor)} × {cm1(z.largo)} cm)</span>
         <button type="button" className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]" onClick={() => ms.setVerificarZona(false)}>✕</button>
       </div>
-      {!tb ? <div className="py-1 text-[var(--sb-text-dim)]">Calcule (↻) para verificar el estribo colocado.</div> : <>
-        <div className="mb-1 font-mono">{tb.n_estribos_cerrados}□{tb.estribos_extra ? ` + ${tb.estribos_extra} compl.` : ""}{tb.grapas || tb.grapas_extra ? ` + ${tb.grapas + (tb.grapas_extra ?? 0)} grapas` : ""} Ø{tb.estribo} @{fmt2(tb.s_prov)} cm</div>
+      {!tb ? <div className="py-1 text-[var(--sb-text-dim)]">Pulse «Calcular» para verificar el estribo colocado.</div> : <>
+        {/* El rótulo del plano (misma cuenta de estribos y grapas que el dibujo, la tabla y la memoria) */}
+        <div className="mb-1">{rotuloBordeTexto([z], sec)[1]}</div>
         <table className="w-full"><tbody>{tb.checks.map((c) => (
           <tr key={c.nombre} className="border-b border-[var(--sb-border)]/40">
             <td className="py-0.5 pr-2">{c.nombre}</td>
-            <td className="py-0.5 pr-1 text-right font-mono">{fmt2(c.valor)} {c.cond} {fmt2(c.limite)}</td>
+            <td className="py-0.5 pr-1 text-right tabular-nums">{fmt2(c.valor)} {c.cond} {fmt2(c.limite)}</td>
             <td className="py-0.5 text-right"><span className={c.cumple ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}>{c.cumple ? "✓" : "✕"}</span></td>
           </tr>
         ))}</tbody></table>
       </>}
-    </div>
+    </Flotante>
   );
 }
 
@@ -369,24 +393,21 @@ const unicos = (v: number[]) => [...v].sort((p, q) => p - q).filter((x, i, l) =>
 /** Vistas del lienzo agrupadas: un botón por grupo y, en el grupo activo, sus variantes. */
 const GRUPOS_VISTA: { id: string; et: string; desc: string; modos: { id: ModoLienzoMuro; et: string; desc: string }[] }[] = [
   {
-    id: "bordes", et: "BORDES", desc: "Elementos de borde: zonas confinadas, profundidad del eje neutro c / Lconf y verificación de estribos",
+    id: "bordes", et: "BORDES", desc: "Elementos de borde",
     modos: [
-      { id: "conf", et: "Zonas", desc: "Zonas confinadas y cuantías del alma; arrastre el rombo para cambiar L de una zona" },
-      { id: "franja", et: "Eje neutro", desc: "Profundidad del eje neutro c y longitud Lconf por dirección" },
-      { id: "armado", et: "Estribos", desc: "Estribos cerrados, grapas 135° y verificador normativo de la zona elegida" },
+      { id: "conf", et: "ZONAS", desc: "Zonas confinadas" },
+      { id: "franja", et: "EJE NEUTRO", desc: "Eje neutro c y Lconf" },
+      { id: "armado", et: "ESTRIBOS", desc: "Estribos y grapas de la zona" },
     ],
   },
-  { id: "corte", et: "CORTE", desc: "Paños resistentes a corte V2 / V3 y capacidad ΣφVn", modos: [{ id: "corte", et: "", desc: "" }] },
-  { id: "subsec", et: "SUBSEC", desc: "Subsección de diseño: alma y ancho de ala efectivo (ACI 318-19 18.10.5.2)", modos: [{ id: "subsec", et: "", desc: "" }] },
+  { id: "corte", et: "CORTE", desc: "Paños resistentes a corte", modos: [{ id: "corte", et: "", desc: "" }] },
+  { id: "subsec", et: "SUBSEC", desc: "Subsecciones", modos: [{ id: "subsec", et: "", desc: "" }] },
+  { id: "barras", et: "BARRAS", desc: "Barras longitudinales", modos: [{ id: "barras", et: "", desc: "" }] },
   {
-    id: "barras", et: "BARRAS", desc: "Barras longitudinales por rol (borde, malla vertical, libres) con su cantidad y área de acero",
-    modos: [{ id: "barras", et: "", desc: "" }],
-  },
-  {
-    id: "plano", et: "AUTOCAD", desc: "El plano de la placa tal como sale a AutoCAD, y su detalle de armado",
+    id: "plano", et: "AUTOCAD", desc: "Plano de la placa",
     modos: [
-      { id: "cad", et: "Plano", desc: "Igual al plano de AutoCAD: sección, armado, cotas y rótulos (solo lectura)" },
-      { id: "despiece", et: "Detalle de armado", desc: "Acero horizontal por dentro o por fuera, anclajes, separación entre barras y llamadas de acero" },
+      { id: "cad", et: "PLANO", desc: "Plano de AutoCAD" },
+      { id: "despiece", et: "DETALLE", desc: "Detalle de armado" },
     ],
   },
 ];
@@ -396,7 +417,7 @@ const GRUPOS_VISTA: { id: string; et: string; desc: string; modos: { id: ModoLie
 // ---------------------------------------------------------------------------
 function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
   const ms = useMuroStore(useShallow((q) => ({ dBarraNueva: q.dBarraNueva, setDBarraNueva: q.setDBarraNueva, agregarZonaIntermedia: q.agregarZonaIntermedia, agregarBarra: q.agregarBarra, agregarPieza: q.agregarPieza, quitarPieza: q.quitarPieza, restaurarGrapas: q.restaurarGrapas, agregarZonaEnPanel: q.agregarZonaEnPanel, barraSel: q.barraSel, cambiarDiametro: q.cambiarDiametro, editarZona: q.editarZona, filtroFranja: q.filtroFranja, herramienta: q.herramienta, materiales: q.materiales, modoLienzo: q.modoLienzo, muroActivo: q.muroActivo, ocupado: q.ocupado, setArmadoHorizontal: q.setArmadoHorizontal,
-    opciones: q.opciones, subsecciones: q.subsecciones, setSubseccionDiseno: q.setSubseccionDiseno, grupoDe: q.grupoDe,
+    opciones: q.opciones, subsecciones: q.subsecciones, setSubsecciones: q.setSubsecciones, subActiva: q.subActiva, setSubActiva: q.setSubActiva, grupoDe: q.grupoDe,
     agregarPanel: q.agregarPanel, espesorNuevo: q.espesorNuevo, setEspesorNuevo: q.setEspesorNuevo, armadoAutomatico: q.armadoAutomatico, enviarSap: q.enviarSap, panelSel: q.panelSel, pendiente: q.pendiente, quitarBarras: q.quitarBarras, subseccion: q.subseccion, setSubseccion: q.setSubseccion, rotarEjesAnalisis: q.rotarEjesAnalisis, seleccionarBarras: q.seleccionarBarras, seleccionarPanel: q.seleccionarPanel, seleccionarZona: q.seleccionarZona, setFiltroFranja: q.setFiltroFranja, setHerramienta: q.setHerramienta, setModoLienzo: q.setModoLienzo, setTipoFranja: q.setTipoFranja, tipoFranja: q.tipoFranja, verificarZona: q.verificarZona, zonaSel: q.zonaSel })));
   const [ref, { w, h }] = useTamano<HTMLDivElement>();
   const setMensaje = useBeamStore((q) => q.setMensaje);
@@ -418,18 +439,21 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
 
   const pts = sec.poligonos.flat();
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-  const [xmin, xmax, ymin, ymax] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  // Sección nueva (sin paños): un lienzo de 4 × 2 m alrededor del origen para empezar a dibujar
+  const [xmin, xmax, ymin, ymax] = pts.length ? [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)] : [-200, 200, -100, 100];
   // Márgenes (px): cotas abajo y a la derecha, como en columnas; arriba, los rótulos del despiece o las cotas de c / Lconf
   // DESPIECE: separación entre barras, fuera de la sección y sin repetir lo simétrico (misma regla que en columnas); las
   // cotas de la sección y los rótulos se corren hacia afuera para darle lugar
   const sepMuro = useMemo(() => (modo === "despiece" && verSep
     ? separacionesExternas(sec.barras.map((b) => ({ x: b.x, y: b.y, db: diametroCm(b.d) })), 2.5, 3) : null), [modo, verSep, sec.barras]);
   // DESPIECE: acero horizontal del alma (por dentro o por fuera de la vertical) y su anclaje en cada elemento de borde
-  const { fc, fy } = ms.materiales;
+  // f'c de esta placa (su material de ETABS o el escrito) y el fy del proyecto
+  const fcMuro = useMuroStore((q) => (q.muroActivo ? q.opciones[q.grupoDe[q.muroActivo] ?? q.muroActivo]?.fc ?? q.opciones[q.muroActivo]?.fc : null));
+  const fc = fcMuro ?? ms.materiales.fc, fy = ms.materiales.fy;
   const mallaH = useMemo(() => (modo === "despiece" ? mallaHorizontal(sec, fc, fy) : []), [modo, sec, fc, fy]);
   const anclajesH = useMemo(() => {
-    // Uno por elemento de borde (el más desfavorable de sus barras): primero los que no desarrollan, luego los ganchos
-    const peso = (a: AnclajeHorizontal) => (a.cumple ? 0 : 2) + (a.tipo === "gancho" ? 1 : 0);
+    // Uno por elemento de borde (el más desfavorable de sus barras): primero los que no desarrollan
+    const peso = (a: AnclajeHorizontal) => (a.cumple ? 0 : 1);
     const porZona = new Map<string, AnclajeHorizontal>();
     mallaH.flatMap((b) => b.anclajes).forEach((a) => {
       if (!a.zona) return;
@@ -439,9 +463,9 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
     return [...porZona.values()];
   }, [mallaH]);
   const fallasH = anclajesH.filter((a) => !a.cumple);
-  // En CORTE y BARRAS la tarjeta de resultados ocupa el borde izquierdo: la sección se corre a su derecha
-  const mIzq = (modo === "franja" ? 70 : 28) + (modo === "corte" || modo === "barras" || modo === "subsec" ? 246 : 0);
-  const mDer = 70;
+  // La sección va al centro del panel, con el mismo tamaño en todas las vistas (la tarjeta de CORTE, SUBSEC y BARRAS
+  // flota sobre la esquina): al cambiar de vista no salta ni se achica
+  const mIzq = 70, mDer = 70;
   // En DESPIECE la tarjeta del acero horizontal ocupa la esquina superior izquierda: la sección baja lo que ella mide
   const mSup = modo === "franja" ? 112 : modo === "conf" ? 80 : 54;
   const mInf = modo === "franja" ? 150 : 74;
@@ -571,7 +595,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
   const editable = modoBackend() === "electron";
   const zonaActiva = sec.zonas.find((z) => z.id === ms.zonaSel) ?? (modo === "armado" ? sec.zonas[0] : undefined);
   const panelActivo = sec.paneles.find((p) => p.id === ms.panelSel);
-  const piezas = useMemo(() => sec.zonas.flatMap((z) => piezasDeZona(z, sec)), [sec]);
+  const piezas = useMemo(() => [...sec.zonas.flatMap((z) => piezasDeZona(z, sec)), ...piezasAlma(sec)], [sec]);
   // Paños que llegan a un borde de extremo (encuentro en L o T) y aún no tienen pierna: dónde puede crecer el elemento
   const piernasNuevas = useMemo(() => {
     const out: { panel: string; extremo: 0 | 1 | null; s: number; punto: number[]; ancho: number }[] = [];
@@ -603,11 +627,12 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
   // Subsección de diseño (alma y alas efectivas): la guardada o la del ACI por defecto; la del patrón vale para su grupo
   const idPatron = ms.muroActivo ? (ms.grupoDe[ms.muroActivo] ?? ms.muroActivo) : "";
   const hw = (ms.opciones[idPatron]?.hm ?? 15) * 100;
-  const subGuardada = ms.subsecciones[idPatron];
-  const sub = useMemo(() => subGuardada ?? subseccionACI(sec, hw), [subGuardada, sec, hw]);
-  const secSub = useMemo(() => seccionDeSubseccion(sec, sub, hw), [sec, sub, hw]);
-  // Las franjas de c se miden desde la fibra extrema de lo que se diseñó (la subsección si está activa)
-  const ptsDiseno = useMemo(() => (subGuardada?.activa ? secSub.poligonos.flat() : pts), [subGuardada, secSub, pts]);
+  const subsGuardadas = ms.subsecciones[idPatron];
+  const subs = useMemo(() => { const g = subseccionesDe(subsGuardadas); return g.length ? g : subseccionesNorma(sec, hw); }, [subsGuardadas, sec, hw]);
+  const sub = subs.find((q) => q.id === ms.subActiva) ?? subs[0];          // la que se mira (o la primera, para dibujarla)
+  const secSub = useMemo(() => (sub ? seccionDeSubseccion(sec, sub, hw) : null), [sec, sub, hw]);
+  // Las franjas de c son las de la sección completa (las subsecciones son análisis aparte)
+  const ptsDiseno = pts;
 
   // Franjas de eje neutro / longitud de confinamiento para el modo FRANJA y vista general
   const franjasActivas = useMemo(() => {
@@ -734,7 +759,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
   };
   useEffect(() => {
     const tecla = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).tagName === "INPUT" || (e.target as HTMLElement).tagName === "SELECT") return;
+      if (!teclaParaVista(e)) return;
       if ((e.key === "Delete" || e.key === "Backspace") && ms.barraSel.length) ms.quitarBarras(ms.barraSel);
       if ((e.key === "Delete" || e.key === "Backspace") && piezaSelRef.current) quitarPiezaSel();
       if (e.key === "Escape") { ms.seleccionarBarras([]); ms.seleccionarZona(null); ms.seleccionarPanel(null); ms.setHerramienta("seleccion"); setPiezaSel(null); setPrimera(null); }
@@ -780,18 +805,16 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
     { titulo: "Archivo", items: [
       it("Nueva sección", () => void abrirSeccionNueva()), it("Abrir…", () => void abrirSeccionArchivo()), it("Guardar", () => void guardarSeccion()),
       it("Secciones de ejemplo", () => void cargarSeccionesEjemplo()), sep,
-      it("Exportar a AutoCAD / DXF", () => useBeamStore.getState().abrirModal("dxf")),
-      it("Enviar a SAP2000 (Section Designer)", () => { setMensaje("Creando la sección en SAP2000…"); void ms.enviarSap().then(setMensaje); }, { deshabilitado: !editable || ms.ocupado }),
-      it("Memoria de cálculo", () => useBeamStore.getState().abrirModal("memoria_muro"), { deshabilitado: !r }),
+      it("Enviar a SAP2000", () => { setMensaje("Creando la sección en SAP2000…"); void ms.enviarSap().then(setMensaje); }, { deshabilitado: !editable || ms.ocupado }),
     ] },
     { titulo: "Dibujar", items: [
-      it("Paño con línea (eje y espesor)", herr("linea"), { marcado: ms.herramienta === "linea", deshabilitado: soloLectura }),
-      it("Paño con rectángulo (dos esquinas)", herr("rect"), { marcado: ms.herramienta === "rect", deshabilitado: soloLectura }),
+      it("Paño con línea", herr("linea"), { marcado: ms.herramienta === "linea", deshabilitado: soloLectura }),
+      it("Paño con rectángulo", herr("rect"), { marcado: ms.herramienta === "rect", deshabilitado: soloLectura }),
     ] },
     { titulo: "Agregar", items: [
-      it("Elemento de borde (clic en el paño)", herr("zona"), { marcado: ms.herramienta === "zona", deshabilitado: !editable || soloLectura }),
-      it("Estribo (dos barras opuestas)", herr("estribo"), { marcado: ms.herramienta === "estribo", deshabilitado: !editable || soloLectura }),
-      it("Grapa (dos barras enfrentadas)", herr("grapa"), { marcado: ms.herramienta === "grapa", deshabilitado: !editable || soloLectura }),
+      it("Elemento de borde", herr("zona"), { marcado: ms.herramienta === "zona", deshabilitado: !editable || soloLectura }),
+      it("Estribo", herr("estribo"), { marcado: ms.herramienta === "estribo", deshabilitado: !editable || soloLectura }),
+      it("Grapa", herr("grapa"), { marcado: ms.herramienta === "grapa", deshabilitado: !editable || soloLectura }),
       it("Barra libre", herr("barra"), { marcado: ms.herramienta === "barra", deshabilitado: !editable || soloLectura }),
     ] },
     { titulo: "Armado", items: [
@@ -803,7 +826,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
     ] },
     { titulo: "Ver", items: [
       it("Ejes 2-3 y centroide", alternarEjes, { marcado: verEjes }),
-      it("Cotas de separación entre barras", alternarSep, { marcado: verSep }),
+      it("Separación entre barras", alternarSep, { marcado: verSep }),
     ] },
   ];
   const cinta = (
@@ -821,6 +844,11 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
           <button type="button" className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]" title="Terminar (Esc)" onClick={() => ms.setHerramienta("seleccion")}>✕</button>
         </span>
       )}
+      {/* Como en columnas: calcula con la sección, cargas y parámetros actuales */}
+      <button type="button" className="sb-btn sb-btn-primary ml-1.5 !h-[18px] !px-2 !text-[10px] disabled:opacity-40" disabled={ms.ocupado}
+              title="Calcula diagramas, M-φ y verificaciones con la sección actual" onClick={() => void useMuroStore.getState().calcular()}>
+        {ms.ocupado ? "Calculando…" : "Calcular"}
+      </button>
     </div>
   );
   const conPiezas = modo !== "corte" && modo !== "barras";
@@ -892,7 +920,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
     <div ref={ref} className="relative min-h-0 w-full flex-1 select-none overflow-hidden" onMouseUp={() => setDragZona(null)}>
       {modo === "cad" && <BotonVistaAutocad fiel={fiel} onCambiar={setVistaAutocadFiel} />}
       {w > 0 && (
-        <svg width={w} height={h} onClick={clic}
+        <svg width={w} height={h} onClick={clic} className={dibujando ? "[&_*]:pointer-events-none" : undefined}
              style={{ cursor: ["barra", "zona", "estribo", "grapa"].includes(ms.herramienta) ? "crosshair" : dragZona ? "ew-resize" : arrastre.current?.movio ? "grabbing" : "default" }}
              onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); if ((e.button === 0 || e.button === 1) && !dragZona) { seMovio.current = false; arrastre.current = { x: e.clientX, y: e.clientY, ox: vista.ox, oy: vista.oy, movio: false }; } }}
              onDoubleClick={() => setVista({ z: 1, ox: 0, oy: 0 })}
@@ -917,7 +945,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
           ))}
 
           {/* Modo CORTE: subsecciones de diseño por dirección. Con una dirección elegida, los paños que resisten esa dirección se
-              resaltan (azul, con su φVn) y los demás quedan con borde rojo punteado: no entran en esa verificación */}
+              resaltan (azul, con su ϕVn) y los demás quedan con borde rojo punteado: no entran en esa verificación */}
           {modo === "corte" && sec.paneles.map((p) => {
             const L = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) || 1;
             const ux = (p.x2 - p.x1) / L, uy = (p.y2 - p.y1) / L;
@@ -934,6 +962,8 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
             const ax = p.x1 + ux * s0, ay = p.y1 + uy * s0, bx = p.x1 + ux * s1, by = p.y1 + uy * s1;
             const mx = X((ax + bx) / 2), my = Y((ay + by) / 2);
             const poly = [[ax + nx, ay + ny], [bx + nx, by + ny], [bx - nx, by - ny], [ax - nx, ay - ny]];
+            // Rótulo «Paño 1 · ϕVn 42.10 tonf» en una caja a la medida de su texto
+            const rot = `${nombrePano(sec, p.id)} · ϕVn ${fmt2(infoP?.phiVn ?? 0)} tonf`, aRot = anchoTexto(rot, FS - 0.5) + 12;
             return (
               <g key={`corte-${p.id}`} style={{ cursor: "pointer" }} onClick={(e) => { e.stopPropagation(); ms.seleccionarPanel(p.id); }}>
                 {enSub
@@ -941,8 +971,8 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
                   : <polygon points={poly.map((q) => P(q).join(",")).join(" ")} fill="none" stroke="#dc2626" strokeWidth={1.1} strokeDasharray="3 3" />}
                 {enSub && (
                   <>
-                    <rect x={mx - 48} y={my - 10} width={96} height={20} rx={3} fill="var(--sb-bg)" stroke={col} strokeWidth={1} />
-                    <text x={mx} y={my + 3} textAnchor="middle" fontSize={FS - 0.5} fontWeight={600} fill={col}>{p.id}: φVn {fmt2(infoP?.phiVn ?? 0)} t</text>
+                    <rect x={mx - aRot / 2} y={my - 9} width={aRot} height={18} rx={3} fill="var(--sb-bg)" stroke={col} strokeWidth={0.8} />
+                    <text x={mx} y={my + 3} textAnchor="middle" fontSize={FS - 0.5} fontWeight={600} fill={col}>{rot}</text>
                   </>
                 )}
               </g>
@@ -953,7 +983,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
           {modo === "subsec" && (
             <g pointerEvents="none">
               {sec.poligonos.map((pg, i) => <polygon key={`sf${i}`} points={pg.map((q) => P(q).join(",")).join(" ")} fill="var(--sb-bg)" fillOpacity={0.55} />)}
-              {secSub.poligonos.map((pg, i) => <polygon key={`ss${i}`} points={pg.map((q) => P(q).join(",")).join(" ")} fill="rgba(37,99,235,0.16)" stroke="#2563eb" strokeWidth={1.4} />)}
+              {secSub?.poligonos.map((pg, i) => <polygon key={`ss${i}`} points={pg.map((q) => P(q).join(",")).join(" ")} fill="rgba(37,99,235,0.16)" stroke="#2563eb" strokeWidth={1.4} />)}
             </g>
           )}
 
@@ -976,11 +1006,12 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
           {conPiezas && piezas.map((p) => {
             const pts = p.puntos.map((q) => P(q).join(",")).join(" ");
             const elegida = piezaSel === p.nombre;
-            const clicable = editable && edita && ms.herramienta === "seleccion";
+            // Las grapas del alma salen de la opción del paño: no se eligen ni se borran una a una
+            const clicable = editable && edita && ms.herramienta === "seleccion" && !/-GA\d+$/.test(p.nombre);
             return (
               <g key={p.nombre}>
                 <polyline points={pts} fill="none" stroke={elegida ? "var(--sb-select)" : colorPiezaMuro(p)}
-                          strokeWidth={Math.max(1.1, p.db * k * 0.55) + (elegida ? 1.6 : 0)} strokeLinejoin="round" strokeLinecap="round" pointerEvents="none" />
+                          strokeWidth={Math.max(0.35, p.db * k * 0.55) + (elegida ? 1.6 : 0)} strokeLinejoin="round" strokeLinecap="round" pointerEvents="none" />
                 {clicable && (
                   <polyline points={pts} fill="none" stroke="transparent" strokeWidth={Math.max(8, p.db * k * 0.55 + 6)} strokeLinejoin="round" strokeLinecap="round"
                             style={{ cursor: "pointer" }}
@@ -1136,8 +1167,8 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
 
           {/* Barras longitudinales: negras, como en columnas */}
           {sec.barras.map((b) => {
-            // BARRAS: punto de tamaño fijo (no se agranda con el zoom); en los demás modos, a escala real como los estribos
-            const rr = modo === "barras" ? 3 : Math.max(2.6, (diametroCm(b.d) / 2) * k);
+            // A escala real en todos los modos, como los estribos: al alejar la sección el acero se achica con ella
+            const rr = Math.max(0.6, (diametroCm(b.d) / 2) * k);
             const [bx, by] = P([b.x, b.y]);
             return (
               <g key={b.id} style={{ cursor: edita ? "pointer" : "default" }}
@@ -1181,7 +1212,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
                 {inicioDib && ms.herramienta === "linea" && <line x1={P(inicioDib)[0]} y1={P(inicioDib)[1]} x2={fx} y2={fy} stroke="#2563eb" strokeWidth={0.8} />}
                 {punteroDib.iman ? <rect x={fx - 4} y={fy - 4} width={8} height={8} fill="none" stroke="#ea8a1a" strokeWidth={1.4} />
                   : <circle cx={fx} cy={fy} r={3} fill="#2563eb" />}
-                {texto && <text x={fx + 8} y={fy - 8} fontSize={FS} fill="#2563eb" stroke="var(--sb-bg)" strokeWidth={3} paintOrder="stroke">{texto}</text>}
+                {texto && <text x={fx + 8} y={fy - 8} fontSize={FS} fill="#2563eb" stroke="var(--sb-bg)" strokeWidth={2.6} strokeLinejoin="round" paintOrder="stroke">{texto}</text>}
               </g>
             );
           })()}
@@ -1200,47 +1231,50 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
         <span><span className="mr-1 inline-block h-2 w-3 border border-dashed" style={{ borderColor: COLOR_SECCION.borde }} />Borde</span>
       </div>}
 
-      {/* SUBSEC: alma y ancho de ala efectivo de cada ala (ACI por defecto, editable) */}
+      {/* SUBSEC: una subsección por alma, con el ancho de ala efectivo de cada paño que le llega (norma o editado) */}
       {modo === "subsec" && (() => {
-        const alas = alasACI(sec, sub.alma, hw);
-        const cambiar = (c: Partial<SubseccionDiseno>) => ms.setSubseccionDiseno({ ...sub, ...c });
-        const tramo = (id: string, c: Partial<TramoSubseccion>) => cambiar({ tramos: { ...sub.tramos, [id]: { ...(sub.tramos[id] ?? { incluido: true, ala: null }), ...c } } });
+        if (!sub) return <Flotante ancho={236} className="text-[9.5px]"><div className="font-semibold text-[var(--sb-brand)]">SUBSECCIONES</div>Un solo paño: no hay alas.</Flotante>;
+        const alas = alasEfectivas(sec, sub.alma, hw, sub.criterio);
+        const guardar = (nueva: SubseccionDiseno) => ms.setSubsecciones(subs.map((q) => (q.id === nueva.id ? nueva : q)));
+        const tramo = (id: string, c: Partial<TramoSubseccion>) => guardar({ ...sub, tramos: { ...sub.tramos, [id]: { ...(sub.tramos[id] ?? { incluido: true, ala: null }), ...c } } });
+        const segunNorma = (criterio: CriterioAla) => guardar(subseccionNorma(sec, hw, sub.alma, criterio, sub.id, sub.cargas));
+        const boton = (activo: boolean) => `h-[18px] flex-1 rounded-[2px] px-1 font-semibold ${activo ? "bg-[var(--sb-brand)] text-white" : "border border-[var(--sb-border)] text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)]"}`;
+        const mAlma = (q: SubseccionDiseno) => { const p = sec.paneles.find((x) => x.id === q.alma); return p ? fmt2(Math.hypot(p.x2 - p.x1, p.y2 - p.y1) / 100) : "-"; };
         return (
-          <div className="absolute left-2 top-11 z-10 w-[236px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[9.5px] shadow-md">
-            <div className="mb-1 font-semibold text-[var(--sb-brand)]">SUBSECCIÓN DE DISEÑO</div>
-            <label className="mb-1 flex items-center gap-1.5">
-              <input type="checkbox" className="sb-check" disabled={!editable} checked={!!subGuardada?.activa} onChange={(e) => cambiar({ activa: e.target.checked })} />
-              <span>Diseñar con la subsección (P-M, eje neutro, bordes, corte)</span>
-            </label>
-            <div className="mb-1 flex items-center justify-between">
-              <span className="text-[var(--sb-text-dim)]">Alma</span>
-              <select className="sb-input h-[18px] w-[110px]" disabled={!editable} value={sub.alma}
-                      onChange={(e) => ms.setSubseccionDiseno({ ...subseccionACI(sec, hw, e.target.value), activa: !!subGuardada?.activa })}>
-                {sec.paneles.map((q) => <option key={q.id} value={q.id}>{q.id} ({fmt2(Math.hypot(q.x2 - q.x1, q.y2 - q.y1) / 100)} m)</option>)}
-              </select>
+          <Flotante ancho={236} className="text-[9.5px]">
+            <div className="mb-1 font-semibold text-[var(--sb-brand)]">SUBSECCIONES</div>
+            <div className="mb-1 flex gap-1">
+              {subs.map((q) => (
+                <button key={q.id} type="button" title={`Alma de ${mAlma(q)} m`} className={boton(q.id === sub.id)}
+                        onClick={() => { if (!subseccionesDe(subsGuardadas).length) ms.setSubsecciones(subs); ms.setSubActiva(q.id); }}>{q.id} · {mAlma(q)} m</button>
+              ))}
+            </div>
+            <div className="mb-1 flex items-center gap-1">
+              <span className="w-[62px] text-[var(--sb-text-dim)]">Ala efectiva</span>
+              {(Object.keys(CRITERIOS_ALA) as CriterioAla[]).map((c) => (
+                <button key={c} type="button" disabled={!editable} title={CRITERIOS_ALA[c].ref} className={boton(sub.criterio === c)} onClick={() => segunNorma(c)}>{CRITERIOS_ALA[c].nombre}</button>
+              ))}
             </div>
             <table className="mb-1 w-full">
-              <thead><tr className="text-[var(--sb-text-dim)]"><th className="text-left font-normal">Paño</th><th className="font-normal">Entra</th><th className="text-right font-normal">Ala (cm)</th><th className="text-right font-normal">ACI</th></tr></thead>
+              <thead><tr className="text-[var(--sb-text-dim)]"><th className="text-left font-normal">Paño</th><th className="font-normal">Entra</th><th className="text-right font-normal">Ala (cm)</th><th className="text-right font-normal">Norma</th></tr></thead>
               <tbody>{alas.map((a) => {
-                const t = sub.tramos[a.panel] ?? { incluido: a.conectado, ala: a.alaACI };
+                const t = sub.tramos[a.panel] ?? { incluido: a.conectado, ala: a.alaNorma };
                 return (
                   <tr key={a.panel} title={a.motivo}>
-                    <td className="pr-1">{a.panel}{a.esAlma ? " (alma)" : ""}</td>
+                    <td className="pr-1">{a.esAlma ? "Alma" : `${fmt2(a.L / 100)} m`}</td>
                     <td className="text-center"><input type="checkbox" className="sb-check" disabled={!editable || a.esAlma} checked={a.esAlma || t.incluido} onChange={(e) => tramo(a.panel, { incluido: e.target.checked })} /></td>
-                    <td className="text-right">{a.alaACI === null ? <span className="text-[var(--sb-text-dim)]">completo</span>
-                      : <EntradaNum step={5} className="sb-input h-[17px] w-[52px] px-1 text-right font-mono" disabled={!editable || !t.incluido} valor={t.ala ?? a.alaACI} min={0}
+                    <td className="text-right">{a.alaNorma === null ? <span className="text-[var(--sb-text-dim)]">completo</span>
+                      : <EntradaNum step={5} className="sb-input h-[17px] w-[52px] px-1 text-right tabular-nums" disabled={!editable || !t.incluido} valor={t.ala ?? a.alaNorma} min={0}
                                     alCambiar={(v) => tramo(a.panel, { ala: v })} />}</td>
-                    <td className="text-right font-mono text-[var(--sb-text-dim)]">{a.alaACI === null ? "—" : fmt2(a.alaACI)}</td>
+                    <td className="text-right tabular-nums text-[var(--sb-text-dim)]">{a.alaNorma === null ? "—" : fmt2(a.alaNorma)}</td>
                   </tr>
                 );
               })}</tbody>
             </table>
-            <div className="mb-1 text-[8.5px] text-[var(--sb-text-dim)]">
-              Ala efectiva desde la cara del alma = mín(½ distancia libre al alma vecina, 0.25·hw), hw = {fmt2(hw / 100)} m (ACI 318-19 18.10.5.2). Pase el mouse por un paño para ver qué gobierna.
+            <div className="text-[8.5px] text-[var(--sb-text-dim)]">
+              Ala desde la cara del alma = mín(½ distancia libre al alma vecina, {CRITERIOS_ALA[sub.criterio].k.toFixed(2)}·hm), hm = {fmt2(hw / 100)} m ({CRITERIOS_ALA[sub.criterio].ref}).
             </div>
-            <button type="button" className="sb-btn h-[18px] w-full" disabled={!editable}
-                    onClick={() => ms.setSubseccionDiseno({ ...subseccionACI(sec, hw, sub.alma), activa: !!subGuardada?.activa })}>Alas según ACI</button>
-          </div>
+          </Flotante>
         );
       })()}
 
@@ -1286,7 +1320,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
           <div className="mb-1.5 grid grid-cols-4 gap-1">
             {[0, 90, 180, 270].map((ang) => (
               <button key={ang} type="button" disabled={!editable || ms.ocupado}
-                      className={`sb-btn h-[19px] font-mono ${Math.round(sec.angulo) % 360 === ang ? "sb-btn-primary" : ""}`}
+                      className={`sb-btn h-[19px] tabular-nums ${Math.round(sec.angulo) % 360 === ang ? "sb-btn-primary" : ""}`}
                       onClick={() => { setPopEjes(false); void ms.rotarEjesAnalisis(ang); }}>
                 {ang}°
               </button>
@@ -1297,22 +1331,26 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
 
       {/* Ayuda del dibujo de paños, con el espesor del paño nuevo */}
       {dibujando && (
-        <div className="absolute left-2 top-[44px] z-20 flex items-center gap-1.5 rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-[2px] text-[10px] text-[var(--sb-text-dim)] shadow-sm">
-          <span>{ms.herramienta === "linea"
-            ? (inicioDib ? "Clic en el fin del paño (encadena el siguiente)" : "Clic en el inicio del eje del paño")
-            : (inicioDib ? "Clic en la esquina opuesta" : "Clic en una esquina del rectángulo")} · imán a extremos y ejes · Shift: ángulo libre · Esc: terminar</span>
-          {ms.herramienta === "linea" && <>
-            <span>e (cm)</span>
-            <EntradaNum step={5} className="sb-input h-[17px] w-[44px] px-1 font-mono" valor={ms.espesorNuevo} min={5} alCambiar={(v) => ms.setEspesorNuevo(v)} />
-          </>}
-        </div>
+        <Flotante ancho={250} className="text-[10.5px]">
+          <div className="mb-1 font-semibold">{ms.herramienta === "linea" ? "Paño con línea" : "Paño con rectángulo"}</div>
+          <div className="text-[var(--sb-text-dim)]">{ms.herramienta === "linea"
+            ? (inicioDib ? "Clic en el fin del paño" : "Clic en el inicio del eje del paño")
+            : (inicioDib ? "Clic en la esquina opuesta" : "Clic en una esquina")}</div>
+          {ms.herramienta === "linea" && (
+            <label className="mt-1.5 flex items-center gap-1.5"><span className="w-[70px]">Espesor (cm)</span>
+              <EntradaNum step={5} className="sb-input h-[18px] w-[50px] px-1 tabular-nums" valor={ms.espesorNuevo} min={5} alCambiar={(v) => ms.setEspesorNuevo(v)} />
+            </label>
+          )}
+          <div className="mt-1.5 text-[9.5px] leading-tight text-[var(--sb-text-dim)]">Imán a extremos y caras · Shift: ángulo libre · Esc: terminar</div>
+        </Flotante>
       )}
 
       {/* Ayuda de la herramienta de estribo / grapa */}
       {(ms.herramienta === "estribo" || ms.herramienta === "grapa") && (
-        <div className="pointer-events-none absolute left-2 top-[44px] z-20 rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-[2px] text-[10px] text-[var(--sb-text-dim)] shadow-sm">
-          {ms.herramienta === "estribo" ? "Estribo" : "Grapa"}: {primera ? "elija la segunda barra" : ms.herramienta === "estribo" ? "elija dos barras en esquinas opuestas" : "elija dos barras enfrentadas"} · Esc cancela
-        </div>
+        <Flotante ancho={230} className="text-[10.5px]">
+          <div className="mb-1 font-semibold">{ms.herramienta === "estribo" ? "Estribo" : "Grapa"}</div>
+          <div className="text-[var(--sb-text-dim)]">{primera ? "Elija la segunda barra" : ms.herramienta === "estribo" ? "Elija dos barras en esquinas opuestas" : "Elija dos barras enfrentadas"} · Esc cancela</div>
+        </Flotante>
       )}
 
       {/* Pieza transversal elegida: eliminarla (Supr) */}
@@ -1322,7 +1360,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
         const hechaAMano = Boolean(z?.extras?.some((e) => e.nombre === piezaSel));
         return (
           <div className="absolute right-2 top-7 z-20 flex items-center gap-1.5 rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-[2px] text-[10.5px] shadow-sm">
-            <span className="font-mono">{piezaSel} · {principal ? "estribo de la zona" : /-G\d+$/.test(piezaSel) && !hechaAMano ? "grapa" : hechaAMano ? "dibujada a mano" : "pieza"}</span>
+            <span className="tabular-nums">{piezaSel} · {principal ? "estribo de la zona" : /-G\d+$/.test(piezaSel) && !hechaAMano ? "grapa" : hechaAMano ? "dibujada a mano" : "pieza"}</span>
             <button type="button" className="sb-btn h-[18px] px-1.5 text-[var(--sb-fail)]" disabled={!editable || principal}
                     title={principal ? "El estribo principal se ajusta con «Estribos cerr.» en la zona" : "Eliminar (Supr)"} onClick={quitarPiezaSel}>Eliminar</button>
             <button type="button" aria-label="Cerrar" className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]" onClick={() => setPiezaSel(null)}>✕</button>
@@ -1333,7 +1371,7 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
       {/* Barra de edición cuando hay barras puntuales seleccionadas */}
       {selBarras.length > 0 && (
         <div className="absolute right-2 top-7 z-20 flex items-center gap-1.5 rounded-[3px] border border-[var(--sb-border)] bg-[var(--sb-bg)] px-1.5 py-[2px] text-[10.5px] shadow-sm">
-          <span className="font-mono">{selBarras.length} barra{selBarras.length > 1 ? "s" : ""} · As {fmt2(selBarras.reduce((a, b) => a + (AREA_BARRA[b.d] ?? 0), 0))} cm²</span>
+          <span className="tabular-nums">{selBarras.length} barra{selBarras.length > 1 ? "s" : ""} · As {fmt2(selBarras.reduce((a, b) => a + (AREA_BARRA[b.d] ?? 0), 0))} cm²</span>
           <select className="sb-input h-[18px] text-[10.5px]" disabled={!editable} value={selBarras.every((b) => b.d === selBarras[0].d) ? selBarras[0].d : ""}
                   onChange={(e) => ms.cambiarDiametro(ms.barraSel, e.target.value)}>
             <option value="" disabled>Ø</option>
@@ -1344,9 +1382,9 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
       )}
 
       {/* Popovers contextuales según el modo y elemento seleccionado */}
-      {modo === "conf" && zonaActiva && ms.zonaSel && <PopoverZona z={zonaActiva} sec={sec} editable={editable} />}
-      {(modo === "conf" || (modo === "corte" && !r)) && panelActivo && <PopoverMalla p={panelActivo} r={r} editable={editable} />}
-      {modo === "armado" && ms.verificarZona && zonaActiva && <TarjetaVerificarBorde z={zonaActiva} r={r} pendiente={!!ms.muroActivo && !!ms.pendiente[ms.muroActivo]}
+      {modo === "conf" && zonaActiva && ms.zonaSel && <PopoverZona key={zonaActiva.id} z={zonaActiva} sec={sec} editable={editable} />}
+      {(modo === "conf" || (modo === "corte" && !r)) && panelActivo && <PopoverMalla key={panelActivo.id} p={panelActivo} sec={sec} r={r} editable={editable} />}
+      {modo === "armado" && ms.verificarZona && zonaActiva && <TarjetaVerificarBorde key={zonaActiva.id} z={zonaActiva} sec={sec} r={r} pendiente={!!ms.muroActivo && !!ms.pendiente[ms.muroActivo]}
                                                                    derecha={X(zonaActiva.poligono.reduce((a, q) => a + q[0], 0) / Math.max(1, zonaActiva.poligono.length)) < w / 2} />}
 
       {/* Modo BARRAS: cantidad y área de acero por rol */}
@@ -1359,25 +1397,25 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
         }).filter((f) => f.n > 0);
         const total = filas.reduce((a, f) => a + f.As, 0);
         return (
-          <div className="pointer-events-none absolute left-2 top-11 z-10 w-[236px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[9.5px] shadow-md">
+          <Flotante ancho={236} className="text-[9.5px]">
             <div className="mb-1 font-semibold text-[var(--sb-brand)]">BARRAS · ACERO LONGITUDINAL POR ROL</div>
             {filas.map((f) => (
               <div key={f.rol} className="mb-1 border-b border-[var(--sb-border)]/40 pb-0.5">
                 <div className="flex items-center justify-between">
                   <span className="flex items-center gap-1 font-semibold"><span className="inline-block h-2 w-2 rounded-full" style={{ background: ROLES_BARRA[f.rol].color }} />{ROLES_BARRA[f.rol].nombre}</span>
-                  <span className="font-mono">{f.n} barras</span>
+                  <span className="tabular-nums">{f.n} barras</span>
                 </div>
-                <div className="flex justify-between font-mono text-[var(--sb-text-dim)]"><span>{f.texto}</span><span>As = {fmt2(f.As)} cm² ({total > 0 ? ((f.As / total) * 100).toFixed(0) : 0} %)</span></div>
+                <div className="flex justify-between tabular-nums text-[var(--sb-text-dim)]"><span>{f.texto}</span><span>As = {fmt2(f.As)} cm² ({total > 0 ? ((f.As / total) * 100).toFixed(0) : 0} %)</span></div>
               </div>
             ))}
-            <div className="flex justify-between font-mono font-semibold"><span>Total</span><span>{sec.barras.length} barras · As = {fmt2(total)} cm²</span></div>
-          </div>
+            <div className="flex justify-between tabular-nums font-semibold"><span>Total</span><span>{sec.barras.length} barras · As = {fmt2(total)} cm²</span></div>
+          </Flotante>
         );
       })()}
 
-      {/* Modo CORTE: subsección de diseño por dirección y su ΣφVn */}
+      {/* Modo CORTE: subsección de diseño por dirección y su ΣϕVn */}
       {modo === "corte" && r && (
-        <div data-sin-zoom className="sb-scroll absolute left-2 top-11 z-10 max-h-[calc(100%-84px)] w-[236px] overflow-auto rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-2 text-[9.5px] shadow-md">
+        <Flotante ancho={236} className="sb-scroll max-h-[calc(100%-24px)] overflow-auto text-[9.5px]">
           <div className="mb-1 font-semibold text-[var(--sb-brand)]">CORTE · SUBSECCIÓN DE DISEÑO</div>
           <div className="mb-1.5 flex gap-[2px]">
             {([["todas", "Todas"], ["2", "Eje 2 · V2"], ["3", "Eje 3 · V3"]] as [SubseccionMuro, string][]).map(([v, et]) => (
@@ -1391,22 +1429,21 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
             const col = ej === "2" ? COLOR_EJE2 : COLOR_EJE3;
             const peor = c.filas.reduce((a, q) => (q.dc > a.dc ? q : a), c.filas[0]);
             return (
-              <div key={ej} className="mb-1.5 border-b border-[var(--sb-border)]/40 pb-1 font-mono">
+              <div key={ej} className="mb-1.5 border-b border-[var(--sb-border)]/40 pb-1 tabular-nums">
                 <div className="flex items-center justify-between">
-                  <span style={{ color: col, fontWeight: 600 }}>Eje {ej} ({c.paneles.length} paño{c.paneles.length > 1 ? "s" : ""}: {c.paneles.map((q) => q.panel).join(", ")})</span>
+                  <span style={{ color: col, fontWeight: 600 }}>Eje {ej} · {c.paneles.length > 1 ? "paños" : "paño"} {c.paneles.map((q) => numeroPano(sec, q.panel)).join(", ")}</span>
                   <span className={c.cumple ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}>D/C {fmt2(c.dc)}</span>
                 </div>
                 <div className="mt-0.5 grid grid-cols-2 gap-x-2 text-[var(--sb-text-dim)]">
-                  <span>lm = {fmt2(c.lm)} cm</span><span>Vc = {fmt2(c.Vc)} t</span>
-                  <span>Vs = {fmt2(c.Vs)} t</span><span>Vn máx = {fmt2(c.Vn_max)} t</span>
+                  <span>lm = {fmt2(c.lm / 100)} m</span><span>Vc = {fmt2(c.Vc)} tonf</span>
+                  <span>Vs = {fmt2(c.Vs)} tonf</span><span>Vn máx = {fmt2(c.Vn_max)} tonf</span>
                 </div>
-                <div>ΣφVn = <b>{fmt2(c.phiVn)} t</b>{peor ? <span className="text-[var(--sb-text-dim)]"> · Vu = {fmt2(peor.Vu)} t ({peor.combo})</span> : null}</div>
+                <div>ΣϕVn = <b>{fmt2(c.phiVn)} tonf</b>{peor ? <span className="text-[var(--sb-text-dim)]"> · Vu = {fmt2(peor.Vu)} tonf ({nombreCombo(peor.combo)})</span> : null}</div>
               </div>
             );
           })}
-          <div className="text-[8.5px] text-[var(--sb-text-dim)]">Azul: paños de la subsección. Rojo punteado: no entran en esa dirección. Clic en un paño para cambiar su eje resistente o su armadura horizontal.</div>
-          {panelActivo && <PopoverMalla p={panelActivo} r={r} editable={editable} enLinea />}
-        </div>
+          {panelActivo && <PopoverMalla p={panelActivo} sec={sec} r={r} editable={editable} enLinea />}
+        </Flotante>
       )}
 
       {/* Modo FRANJA: selector superior y tabla inferior de profundidades del eje neutro c y Lconf */}
@@ -1416,12 +1453,12 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
             <span className="font-semibold text-[var(--sb-text-dim)]">Ángulo:</span>
             {(["todos", "M3", "M2", "0", "180", "90", "270", "biaxial"] as FiltroFranjaMuro[]).map((f) => (
               <button key={f} type="button" onClick={() => ms.setFiltroFranja(f)}
-                      className={`rounded-[2px] px-1 py-0.5 font-mono ${ms.filtroFranja === f ? "bg-[var(--sb-brand)] text-white" : "hover:bg-[var(--sb-hover-ui)]"}`}>
+                      className={`rounded-[2px] px-1 py-0.5 tabular-nums ${ms.filtroFranja === f ? "bg-[var(--sb-brand)] text-white" : "hover:bg-[var(--sb-hover-ui)]"}`}>
                 {f === "todos" ? "Todos" : f === "biaxial" ? "Biaxial" : ["0", "90", "180", "270"].includes(f) ? `${f}°` : f}
               </button>
             ))}
             <span className="mx-0.5 text-[var(--sb-border)]">|</span>
-            <button type="button" onClick={() => ms.setTipoFranja(ms.tipoFranja === "c" ? "lconf" : "c")} className="sb-btn h-[17px] px-1.5 font-mono">
+            <button type="button" onClick={() => ms.setTipoFranja(ms.tipoFranja === "c" ? "lconf" : "c")} className="sb-btn h-[17px] px-1.5 tabular-nums">
               Ver: {ms.tipoFranja === "c" ? "c (eje neutro)" : "Lconf"}
             </button>
           </div>
@@ -1436,20 +1473,21 @@ function EditorSeccion({ sec, r }: { sec: SeccionMuro; r?: ResultadoMuro }) {
               </thead>
               <tbody>
                 {r.bordes.planos.map((pl) => (
-                  <tr key={pl.theta} className="font-mono hover:bg-[var(--sb-hover-ui)]" style={{ cursor: "pointer" }}
+                  <tr key={pl.theta} className="tabular-nums hover:bg-[var(--sb-hover-ui)]" style={{ cursor: "pointer" }}
                       onClick={() => ms.setFiltroFranja(String(pl.theta) as FiltroFranjaMuro)}>
                     <td className="px-1 font-semibold" style={{ color: COLOR_ANG[pl.theta] ?? COLOR_C }}>{pl.theta}° ({pl.lado})</td>
-                    <td className="px-1 text-right">{fmt2(pl.lm)}</td>
+                    {/* Medidas en cm como en Verificaciones: 30, 17.5 */}
+                    <td className="px-1 text-right">{cm1(pl.lm)}</td>
                     <td className="px-1 font-sans" title={pl.critico.sin_momento ? "Ninguna combinación sísmica flexiona hacia este lado: c se calcula con la de mayor Pu" : undefined}>
-                      {pl.critico.combo}{pl.critico.sin_momento && <span className="text-[var(--sb-text-dim)]"> · sin momento</span>}
+                      {nombreCombo(pl.critico.combo)}{pl.critico.sin_momento && <span className="text-[var(--sb-text-dim)]"> · sin momento</span>}
                     </td>
-                    <td className="px-1 text-right font-semibold">{fmt2(pl.critico.c)}</td>
-                    <td className="px-1 text-right">{fmt2(pl.c_lim)}</td>
+                    <td className="px-1 text-right font-semibold">{cm1(pl.critico.c)}</td>
+                    <td className="px-1 text-right">{cm1(pl.c_lim)}</td>
                     <td className="px-1 text-center"><span className={pl.requiere ? "text-[var(--sb-label-orange)]" : "text-[var(--sb-ok)]"}>{pl.requiere ? "Sí" : "No"}</span></td>
-                    <td className="px-1 text-right">{fmt2(pl.lb_actual ?? 0)}</td>
-                    <td className="px-1 text-right">{fmt2(pl.c_medio ?? pl.critico.c / 2)}</td>
-                    <td className="px-1 text-right">{fmt2(pl.c_menos_01lw ?? Math.max(0, pl.critico.c - 0.1 * pl.lm))}</td>
-                    <td className="px-1 text-right font-semibold">{pl.requiere ? fmt2(pl.l_conf) : "-"}</td>
+                    <td className="px-1 text-right">{cm1(pl.lb_actual ?? 0)}</td>
+                    <td className="px-1 text-right">{cm1(pl.c_medio ?? pl.critico.c / 2)}</td>
+                    <td className="px-1 text-right">{cm1(pl.c_menos_01lw ?? Math.max(0, pl.critico.c - 0.1 * pl.lm))}</td>
+                    <td className="px-1 text-right font-semibold">{pl.requiere ? cm1(pl.l_conf) : "-"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1496,10 +1534,10 @@ function DiagramaPMMuro({ r, eje }: { r: ResultadoMuro; eje: "M3" | "M2" }) {
   const P = useMemo(() => [...red.P, ...[...red.P].reverse()], [red]);
   const puntos = useMemo(() => r.flexocompresion.filas.map((f) => ({
     clave: `${f.combo}|${f.ubicacion}`, M: f[eje], P: f.P, dc: f.dc,
-    texto: `${f.combo} (${f.ubicacion}): Pu = ${fmt2(f.P)} tonf · M3 = ${fmt2(f.M3)} · M2 = ${fmt2(f.M2)} tonf·m · D/C = ${fmt2(f.dc)}`,
+    texto: `${nombreCombo(f.combo)} (${textoUbicacion(f.ubicacion)}): Pu = ${fmt2(f.P)} tonf · M3 = ${fmt2(f.M3)} · M2 = ${fmt2(f.M2)} tonf·m · D/C = ${fmt2(f.dc)}`,
   })), [r, eje]);
   return <DiagramaPMDiseno M={M} P={P} puntos={puntos} etM={`${eje} (tonf·m)`}
-                           titulo={`P - ${eje}`} subtitulo={eje === "M3" ? "EN EL PLANO DEL MURO" : "FUERA DEL PLANO"} />;
+                           titulo={`P-${eje}`} subtitulo={SUBTITULO_PM[eje].toUpperCase()} />;
 }
 
 /** Pares de demanda y capacidad por combinación (método radial, como ETABS): la capacidad está sobre el mismo rayo de la
@@ -1522,7 +1560,7 @@ function TablaParesMuro({ r }: { r: ResultadoMuro }) {
             <tr><Th izq>Combinación</Th><Th izq>Extremo</Th><Th>Pu</Th><Th>Mu3</Th><Th>Mu2</Th><Th>ϕPn</Th><Th>ϕMn3</Th><Th>ϕMn2</Th><Th>D/C</Th><Th izq>Estado</Th></tr>
             <tr className="border-b border-[var(--sb-border)]">
               <th className="px-1 py-[2px] font-normal">
-                <FiltroCasillas titulo="Filtrar por combinación" todas="Todas" opciones={combos.map((c) => ({ valor: c, texto: c }))} fuera={sinCombos} onCambio={setSinCombos} />
+                <FiltroCasillas titulo="Filtrar por combinación" todas="Todas" opciones={combos.map((c) => ({ valor: c, texto: nombreCombo(c) }))} fuera={sinCombos} onCambio={setSinCombos} />
               </th>
               <th className="px-1 py-[2px] font-normal">
                 <FiltroCasillas titulo="Filtrar por extremo" todas="Todos" opciones={extremos.map((u) => ({ valor: u, texto: nombreExtremo(u) }))} fuera={sinExtremos} onCambio={setSinExtremos} />
@@ -1533,13 +1571,13 @@ function TablaParesMuro({ r }: { r: ResultadoMuro }) {
           <tbody>
             {filas.map((f) => (
               <tr key={`${f.ubicacion}-${f.combo}`} className={Math.abs(f.dc - gob) < 1e-4 ? "bg-[var(--sb-hover-ui)]" : ""}>
-                <Td izq>{f.combo}</Td><Td izq>{nombreExtremo(f.ubicacion)}</Td>
+                <Td izq>{nombreCombo(f.combo)}</Td><Td izq>{nombreExtremo(f.ubicacion)}</Td>
                 <Td>{fmt2(f.P)}</Td><Td>{fmt2(f.M3)}</Td><Td>{fmt2(f.M2)}</Td>
                 <Td>{cap(f.phiPn)}</Td><Td>{cap(f.phiM3)}</Td><Td>{cap(f.phiM2)}</Td>
                 <Td mal={f.dc > 1} fuerte>{f.dc.toFixed(3)}</Td><Td izq mal={f.dc > 1}>{f.dc <= 1 ? "Cumple" : "No cumple"}</Td>
               </tr>
             ))}
-            {!todos.length && <tr><Td izq>Sin pares: cargue las fuerzas del muro.</Td></tr>}
+            {!todos.length && <tr><Td izq>Sin pares: cargue las fuerzas de la placa.</Td></tr>}
             {todos.length > 0 && !filas.length && <tr><td colSpan={10} className="px-1.5 py-1 text-[var(--sb-text-dim)]">Ningún par con este filtro.</td></tr>}
           </tbody>
         </table>
@@ -1559,7 +1597,7 @@ function InteraccionMuro({ r }: { r: ResultadoMuro }) {
     const niveles = Array.from({ length: N + 1 }, (_, i) => pMax - ((pMax - pMin) * i) / N);
     const filas = curvas.length ? [...curvas, curvas[0]].map((c) => niveles.map((P) => contornoEn(c, P) ?? [0, 0])) : [];
     const contornos: ContornoCombinacion[] = r.flexocompresion.filas.map((f) => ({
-      etiqueta: `${f.combo} (${f.ubicacion})`, P: f.P, Mx: f.M3, My: f.M2, dc: f.dc, puntos: contornoA(curvas, f.P),
+      etiqueta: `${nombreCombo(f.combo)} (${textoUbicacion(f.ubicacion)})`, P: f.P, Mx: f.M3, My: f.M2, dc: f.dc, puntos: contornoA(curvas, f.P),
     }));
     const gob = contornos.reduce<ContornoCombinacion | undefined>((a, b) => (!a || b.dc > a.dc ? b : a), undefined);
     return {
@@ -1598,21 +1636,26 @@ function PanelBordes({ r }: { r: ResultadoMuro }) {
   const planos = [...r.bordes.planos].sort((a, b) => ORDEN_CASOS.indexOf(a.theta) - ORDEN_CASOS.indexOf(b.theta));
   const k = r.bordes.factor ?? 1;
   const cols = w >= 640 ? 2 : 1;
-  const alto = Math.max(330, (h - 26) / Math.max(1, Math.ceil(planos.length / cols)));
+  // Una placa larga y delgada en un caso ±2 no llena un panel alto: el caso toma el alto de su dibujo (sección a lo ancho,
+  // cotas y deformaciones), sin franjas vacías arriba y abajo; los casos ±3 siguen llenando el panel
+  const L = limitesSeccion(r.seccion), prop = (L.ymax - L.ymin) / ((L.xmax - L.xmin) || 1);
+  const ideal = Math.max(...planos.map((pl) => (pl.theta === 0 || pl.theta === 180 ? (w / cols - 48) * prop + 300 : Infinity)), 0);
+  const alto = Math.min(Math.max(330, (h - 26) / Math.max(1, Math.ceil(planos.length / cols))), Math.max(300, ideal));
   return (
     <div ref={ref} className="sb-scroll h-full overflow-auto">
       <div className="sticky top-0 z-[1] border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[3px] text-[10px]">
-        <b>Elementos de borde (E.060 21.9.7.4):</b> δu/hm = {r.bordes.delta_hm.toFixed(4)}{k !== 1 ? ` · factor ${k} (ACI 318-19 18.10.6.2)` : ""} · c lím = lm / (600·{k !== 1 ? `${k}·` : ""}δu/hm) · Lc = máx(c − 0.1 lm, c/2) · c con εc = 0.003 a la Pu de la combinación crítica
+        δu/hm = {r.bordes.delta_hm.toFixed(4)}{k !== 1 ? ` · k = ${k}` : ""}
       </div>
       {!planos.length && <div className="p-3 text-[11px] text-[var(--sb-text-dim)]">Sin combinaciones sísmicas: no se evalúan bordes.</div>}
       <div className="grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
         {planos.map((pl) => (
           <div key={pl.theta} className="border-b border-r border-[var(--sb-border)]" style={{ height: alto }}>
             <div className="flex h-full flex-col">
-              <div className="min-h-0 flex-1"><Lienzo>{(cw, ch) => <CasoBorde r={r} pl={pl} w={cw} h={ch} />}</Lienzo></div>
+              <div className="min-h-0 flex-1"><Lienzo>{(cw, ch) => <CasoBorde r={r} pl={pl} w={cw} h={ch} subtitulo={false} />}</Lienzo></div>
               <div className="shrink-0 px-2 pb-1 text-[10px] text-[var(--sb-text-dim)]" title={NOMBRE_CASO_BORDE[pl.theta]}>
-                {pl.critico.combo} · Pu = {fmt2(pl.critico.P)} tonf · Mu = {fmt2(pl.critico.M)} tonf·m{pl.h_conf ? ` · altura del borde ${fmt2(pl.h_conf / 100)} m` : ""}
-                {pl.requiere && <span className={pl.lb_cumple === false ? "font-semibold text-[var(--sb-fail)]" : "text-[var(--sb-ok)]"}> · zona modelada {fmt2(pl.lb_actual ?? 0)} cm {pl.lb_cumple === false ? "< Lc" : "≥ Lc"}</span>}
+                c = {cm1(pl.critico.c)} cm · c lím = {cm1(pl.c_lim)} cm · {pl.requiere
+                  ? <span className={pl.lb_cumple === false ? "font-semibold text-[var(--sb-fail)]" : "text-[var(--sb-text)]"}>requiere borde: Lc = {cm1(pl.l_conf)} cm{pl.lb_cumple === false ? ` > ${cm1(pl.lb_actual ?? 0)} cm modelados` : ""}</span>
+                  : "no requiere borde"}
               </div>
             </div>
           </div>
@@ -1636,7 +1679,7 @@ function PanelCortante({ r }: { r: ResultadoMuro }) {
   };
   return (
     <div className="flex h-full flex-col">
-      <div className="flex min-h-0 flex-[3]">
+      <div className="flex min-h-0 flex-1">
         {ejes.map((eje, i) => {
           const c = r.corte[eje], j = fila(eje), f = c.filas[j];
           return (
@@ -1644,17 +1687,15 @@ function PanelCortante({ r }: { r: ResultadoMuro }) {
               <div className="flex shrink-0 items-center gap-1 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[2px] text-[10px]">
                 <span className="font-semibold">V{eje}</span>
                 <select className="sb-input h-[17px] min-w-0 flex-1 text-[10px]" value={j} onChange={(e) => setSel({ ...sel, [eje]: Number(e.target.value) })}>
-                  {c.filas.map((q, k) => <option key={k} value={k}>{q.combo} ({q.ubicacion}) · Vu {fmt2(q.Vu)} · D/C {fmt2(q.dc)}{k === c.gobernante ? " · gobierna" : ""}</option>)}
+                  {c.filas.map((q, k) => <option key={k} value={k}>{nombreCombo(q.combo)} ({textoUbicacion(q.ubicacion)}) · Vu {fmt2(q.Vu)} · D/C {fmt2(q.dc)}</option>)}
                 </select>
-                {f && <span className={`shrink-0 font-semibold ${f.dc > 1 ? "text-[var(--sb-fail)]" : "text-[var(--sb-ok)]"}`}>Vu {fmt2(f.Vu)} · ϕVn {fmt2(c.phiVn)} · D/C {fmt2(f.dc)}</span>}
+                {/* ϕVn de la combinación (con tracción axial, Vc reducido por 11.10.6): el del D/C que se lee al lado */}
+                {f && <span className={`shrink-0 font-semibold ${f.dc > 1 ? "text-[var(--sb-fail)]" : "text-[var(--sb-ok)]"}`}>Vu = {fmt2(f.Vu)} tonf · ϕVn = {fmt2(f.phiVn ?? c.phiVn)} tonf · D/C {fmt2(f.dc)}</span>}
               </div>
               <div className="min-h-0 flex-1">{f && <Lienzo>{(w, h) => <GraficoInterseccionCorte r={r} eje={eje} f={f} w={w} h={h} />}</Lienzo>}</div>
             </div>
           );
         })}
-      </div>
-      <div className="flex min-h-[150px] flex-[2] border-t border-[var(--sb-border)]">
-        {ejes.map((eje, i) => <div key={eje} className={`min-w-0 flex-1 ${i ? "border-l border-[var(--sb-border)]" : ""}`}><Lienzo>{(w, h) => <SeccionAreasCorte r={r} eje={eje} w={w} h={h} />}</Lienzo></div>)}
       </div>
     </div>
   );
@@ -1675,46 +1716,115 @@ function CurvaMomento({ c, phiMax }: { c: CurvaMC; phiMax: number | null }) {
   const borde = sig && ultimo ? { phi: tope, M: ultimo.M + ((sig.M - ultimo.M) * (tope - ultimo.phi)) / ((sig.phi - ultimo.phi) || 1) } : null;
   const traza = borde ? [...pts, borde] : pts;
   const ys = traza.map((p) => p.M);
-  const ejeX = [0, tope], ejeY = [Math.min(0, ...ys), Math.max(...ys, 1e-6) * 1.08];
-  const e = escalas(w, h, ejeX, ejeY, { l: 46, r: 14, t: 22, b: 34 });
+  // Eje vertical con aire y en marca redonda, como los P-M (rangoLibre); el horizontal llega al tope de la curva
+  // (los momentos casi nulos del arranque no abren un tramo negativo)
+  const mMax = Math.max(...ys, 1e-6);
+  const rango = rangoLibre([...ys.map((v) => (Math.abs(v) < 0.02 * mMax ? 0 : v)), mMax]);
+  // rangoLibre baja media marca bajo cero aunque no haya negativos: el eje arranca en 0 si la curva no baja de él
+  const ejeX = [0, tope], ejeY = [Math.min(...ys) >= -0.02 * mMax ? 0 : rango[0], rango[1]];
+  const e = escalas(w, h, ejeX, ejeY, { l: 46, r: 14, t: 34, b: 34 });
   const camMC = traza.map((p, i) => `${i ? "L" : "M"}${e.X(p.phi)},${e.Y(p.M)}`).join(" ");
   const visible = (p: PuntoMC | null | undefined): p is PuntoMC => !!p && p.phi <= tope + 1e-12;
-  const marca = (p: PuntoMC | null | undefined, color: string, forma: "o" | "d" | "t", texto: string) => visible(p) && (
-    <g>
-      {forma === "o" && <circle cx={e.X(p.phi)} cy={e.Y(p.M)} r={4} fill={color} />}
-      {forma === "d" && <rect x={e.X(p.phi) - 4} y={e.Y(p.M) - 4} width={8} height={8} fill={color} transform={`rotate(45 ${e.X(p.phi)} ${e.Y(p.M)})`} />}
-      {forma === "t" && <path d={`M${e.X(p.phi)},${e.Y(p.M) - 5} l5,8 h-10 z`} fill={color} />}
-      <title>{texto}</title>
-    </g>
+  // Marcas con la misma forma que su muestra en la leyenda (antes todas eran puntos en la leyenda)
+  const marca = (p: PuntoMC | null | undefined, color: string, forma: "o" | "d" | "s", texto: string) => visible(p) && (
+    <g><Marca x={e.X(p.phi)} y={e.Y(p.M)} r={forma === "d" ? 4 : 3.4} forma={forma} color={color} borde="var(--sb-bg)" /><title>{texto}</title></g>
+  );
+  // Leyenda abajo, en el primer hueco libre (esquina derecha, centro o barrido de izquierda a derecha): su caja no toca la
+  // curva, ni las guías punteadas de φy y εc, ni sus rótulos (la caja es opaca y taparía lo que cruce)
+  const anchoLey = 15 + anchoTexto("φy: fluencia", FS - 2) + 4, yLey = e.Y(ejeY[0]) - 38;
+  const cajaLey = (x: number) => ({ x0: x - 4, x1: x + anchoLey, y0: yLey - 6, y1: yLey + 29 });
+  const obstaculos: { x0: number; x1: number; y0: number; y1: number }[] = [];
+  for (let i = 1; i < traza.length; i++) {
+    // La curva en tramos cortos (cada ~3 px), para no saltar sobre la caja entre dos puntos lejanos
+    const a = traza[i - 1], b = traza[i], n = Math.max(1, Math.ceil(Math.hypot(e.X(b.phi) - e.X(a.phi), e.Y(b.M) - e.Y(a.M)) / 3));
+    for (let k = 0; k <= n; k++) {
+      const x = e.X(a.phi + ((b.phi - a.phi) * k) / n), y = e.Y(a.M + ((b.M - a.M) * k) / n);
+      obstaculos.push({ x0: x - 2, x1: x + 2, y0: y - 2, y1: y + 2 });
+    }
+  }
+  if (visible(c.fluencia)) {
+    const x = e.X(c.fluencia.phi), y = e.Y(c.fluencia.M);
+    obstaculos.push({ x0: x - 6, x1: x + 6, y0: y, y1: e.Y(ejeY[0]) }, { x0: x + 5, x1: x + 9 + anchoTexto("φy", FS - 1), y0: y - 6, y1: y + 6 });
+  }
+  if (visible(c.punto_003)) {
+    const x = e.X(c.punto_003.phi), y = e.Y(c.punto_003.M);
+    obstaculos.push({ x0: x - 6, x1: x + 6, y0: y, y1: e.Y(ejeY[0]) },
+      { x0: x + 5, x1: x + 9 + anchoTexto(`εc = 0.003 · c = ${fmt2(c.punto_003.c)} cm`, FS - 1), y0: y + 6, y1: y + 20 });
+  }
+  const libreLey = (x: number) => {
+    const q = cajaLey(x);
+    return q.x0 >= e.X(0) + 2 && q.x1 <= e.X(tope) - 2
+      && obstaculos.every((o) => o.x1 < q.x0 || o.x0 > q.x1 || o.y1 < q.y0 || o.y0 > q.y1);
+  };
+  const centroLey = (e.X(0) + e.X(tope)) / 2 - anchoLey / 2;
+  const candidatosLey = [e.X(tope) - anchoLey - 6, centroLey];
+  for (let x = e.X(0) + 8; x <= e.X(tope) - anchoLey; x += 4) candidatosLey.push(x);
+  const xLey = candidatosLey.find(libreLey) ?? centroLey;
+  // Guía punteada de un punto hasta el eje de φ
+  const guia = (p: PuntoMC | null | undefined, color: string) => visible(p) && (
+    <line x1={e.X(p.phi)} x2={e.X(p.phi)} y1={e.Y(ejeY[0])} y2={e.Y(p.M)} stroke={color} strokeDasharray="3 3" strokeWidth={0.8} />
   );
   return (
     <div ref={ref} className="relative h-full w-full">
       {w > 0 && traza.length > 1 && (
         <svg width={w} height={h}>
           <text x={w / 2} y={13} fontSize={FS} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>
-            Momento-curvatura · P = {fmt2(c.P)} tonf · θ = {c.theta}° · materiales por defecto de SAP2000
+            M-φ · P = {fmt2(c.P)} tonf · θ = {c.theta}°
           </text>
           <Ejes2D e={e} xs={ejeX} ys={ejeY} etX="φ (1/m)" etY="M (tonf·m)" />
-          <path d={camMC} fill="none" stroke="var(--sb-select)" strokeWidth={1.7} />
-          {marca(c.fluencia, "#3b82f6", "o", `Primera fluencia: φ = ${c.fluencia?.phi.toFixed(5)} · M = ${fmt2(c.fluencia?.M ?? 0)}`)}
+          {guia(c.fluencia, COLOR_FLUENCIA)}
+          {guia(c.punto_003, COLOR_C)}
+          {/* Curva con la tinta de las curvas de capacidad (gris pizarra), no con el color de selección */}
+          <path d={camMC} fill="none" stroke="var(--sb-phi)" strokeWidth={1.7} strokeLinejoin="round" />
+          {marca(c.maximo, "var(--sb-text)", "s", `M máx = ${fmt2(c.maximo?.M ?? 0)}`)}
+          {marca(c.fluencia, COLOR_FLUENCIA, "o", `φy = ${c.fluencia?.phi.toFixed(5)} · M = ${fmt2(c.fluencia?.M ?? 0)}`)}
           {marca(c.punto_003, COLOR_C, "d", `εc = 0.003: c = ${fmt2(c.punto_003?.c ?? 0)} cm · M = ${fmt2(c.punto_003?.M ?? 0)}`)}
-          {marca(c.maximo, "#16a34a", "t", `M máx = ${fmt2(c.maximo?.M ?? 0)}`)}
-          {marca(c.falla_concreto, "#2563eb", "o", `Falla del concreto (εc = εu, «Phi-Conc» de SAP): φ = ${c.falla_concreto?.phi.toFixed(5)} · M = ${fmt2(c.falla_concreto?.M ?? 0)}`)}
-          {marca(c.falla_acero, "#dc2626", "o", `Falla del acero (εs = εsu, «Phi-Steel» de SAP): φ = ${c.falla_acero?.phi.toFixed(5)} · M = ${fmt2(c.falla_acero?.M ?? 0)}`)}
           {visible(c.punto_003) && (
-            <g fontSize={FS - 1} fill={COLOR_C}>
-              <line x1={e.X(c.punto_003.phi)} x2={e.X(c.punto_003.phi)} y1={e.Y(0)} y2={e.Y(c.punto_003.M)} stroke={COLOR_C} strokeDasharray="3 3" strokeWidth={0.8} />
-              <text x={e.X(c.punto_003.phi) + 6} y={e.Y(c.punto_003.M) + 14}>εc = 0.003 · c = {fmt2(c.punto_003.c)} cm</text>
-            </g>
+            <text x={e.X(c.punto_003.phi) + 7} y={e.Y(c.punto_003.M) + 16} fontSize={FS - 1} fill={COLOR_C} {...HALO}>εc = 0.003 · c = {fmt2(c.punto_003.c)} cm</text>
           )}
-          <Leyenda x={w - 150} y={h - 92} items={[
-            { color: "#3b82f6", texto: "φy (primera fluencia)", punto: true }, { color: COLOR_C, texto: "εc = 0.003", punto: true },
-            { color: "#16a34a", texto: "M máx", punto: true }, { color: "#2563eb", texto: "Falla concreto (εu)", punto: true },
-            { color: "#dc2626", texto: "Falla acero (εsu)", punto: true },
+          {visible(c.fluencia) && (
+            <text x={e.X(c.fluencia.phi) + 7} y={e.Y(c.fluencia.M) + 4} fontSize={FS - 1} fill={COLOR_FLUENCIA} {...HALO}>φy</text>
+          )}
+          {/* Leyenda abajo, en el hueco libre de curva, guías y rótulos */}
+          <Leyenda x={xLey} y={yLey} items={[
+            { color: COLOR_FLUENCIA, texto: "φy: fluencia", punto: true }, { color: COLOR_C, texto: "εc = 0.003", punto: true, forma: "d" },
+            { color: "var(--sb-text)", texto: "M máx", punto: true, forma: "s" },
           ]} />
         </svg>
       )}
       {traza.length <= 1 && <div className="flex h-full items-center justify-center text-[11px] text-[var(--sb-text-dim)]">{c.fin || "Sin curva."}</div>}
+    </div>
+  );
+}
+
+/** Número con el formato de las tablas de SAP2000: «-4.579E-04» si es chico, hasta cuatro decimales si no. */
+const numSap = (v: number | undefined): string => {
+  if (v === undefined || v === null || !Number.isFinite(v)) return "-";
+  if (v === 0) return "0";
+  if (Math.abs(v) >= 0.01) return Number(v.toFixed(4)).toString();
+  const [m, e] = v.toExponential(3).split("e");
+  return `${m}E${e[0]}${e.slice(1).padStart(2, "0")}`;
+};
+
+/** La curva M-φ en tabla, fila por fila como «Details» del Section Designer (signos de SAP: compresión −), con la lectura
+ *  de εc = 0.003 intercalada entre las dos filas que la encierran. */
+function TablaMC({ c }: { c: CurvaMC }) {
+  const filas = c.puntos.filter((p): p is PuntoMC => !!p);
+  const p3 = c.punto_003;
+  const i3 = p3 ? filas.findIndex((p) => p.phi > p3.phi) : -1;
+  const fila = (p: PuntoMC, k: string, lectura = false) => (
+    <tr key={k} className={lectura ? "font-semibold" : ""} style={lectura ? { color: COLOR_C } : undefined}>
+      <Td>{numSap(-p.ec)}</Td><Td>{numSap(p.na ?? 0)}</Td><Td>{numSap(p.es)}</Td>
+      <Td>{numSap(-(p.Cc ?? 0))}</Td><Td>{numSap(-(p.Cs ?? 0))}</Td><Td>{numSap(p.Ts ?? 0)}</Td>
+      <Td>{numSap(p.phi)}</Td><Td>{numSap(p.M)}</Td>
+    </tr>
+  );
+  return (
+    <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
+      <table className="w-full whitespace-nowrap tabular-nums">
+        <thead><tr>{["εc", "E.N. (m)", "εs", "Cc (tonf)", "Cs (tonf)", "Ts (tonf)", "φ (1/m)", "M (tonf·m)"].map((t) => <Th key={t}>{t}</Th>)}</tr></thead>
+        <tbody>{filas.flatMap((p, i) => [...(p3 && i === i3 ? [fila(p3, "p3", true)] : []), fila(p, String(i))])}</tbody>
+      </table>
     </div>
   );
 }
@@ -1724,59 +1834,65 @@ function PanelMC({ r }: { r: ResultadoMuro }) {
   const c = r.momento_curvatura;
   const [P, setP] = useState(String(fmt2(c.P)));
   const [th, setTh] = useState(String(c.theta));
-  // Eje horizontal: automático (toda la curva) o hasta el φ máximo que se escriba
-  // undefined = sin elegir: la gráfica llega hasta 1.2·φu (un poco más allá de la primera falla)
-  const [elegido, setElegido] = useState<number | null | undefined>(undefined);
-  useEffect(() => { setP(String(fmt2(c.P))); setTh(String(c.theta)); setElegido(undefined); }, [c.P, c.theta]);
-  const fila = (k: ReactNode, v: ReactNode) => <tr><td className="pr-3 text-[var(--sb-text-dim)]">{k}</td><td className="text-right font-mono">{v}</td></tr>;
+  const n = 20;                                          // «No. of Points» de SAP, fijo
+  const [tabla, setTabla] = useState(false);
+  useEffect(() => { setP(String(fmt2(c.P))); setTh(String(c.theta)); }, [c.P, c.theta]);
+  // La curva siempre es la de P y θ que se ven: se recalcula al cambiar cualquiera de los dos (acepta coma decimal)
+  const calcular = (p: string, t: string) => {
+    const v = Number(p.replace(",", "."));
+    if (p.trim() === "" || !Number.isFinite(v)) { setP(String(fmt2(c.P))); return; }
+    if (Math.abs(v - c.P) > 0.005 || Number(t) !== c.theta || n !== (c.n ?? 20)) void ms.curvaMC(v, Number(t) || 0, n);
+  };
+  // Al cambiar de dirección se toma la Pu con que se verifica ese borde, para que c y εs sean los de la pestaña Bordes
+  const cambiarAngulo = (t: string) => {
+    const pu = r.bordes.planos.find((pl) => pl.theta === Number(t))?.critico.P;
+    const p = pu !== undefined ? String(fmt2(pu)) : P;
+    setTh(t); setP(p); calcular(p, t);
+  };
+  const fila = (k: ReactNode, v: ReactNode) => <tr><td className="pr-3 text-[var(--sb-text-dim)]">{k}</td><td className="text-right tabular-nums">{v}</td></tr>;
   const p3 = c.punto_003, py = c.fluencia, pm = c.maximo;
   const ult = c.falla_concreto && c.falla_acero ? (c.falla_concreto.phi < c.falla_acero.phi ? c.falla_concreto : c.falla_acero)
     : (c.falla_concreto ?? c.falla_acero ?? [...c.puntos].reverse().find(Boolean));
-  const phiFin = Math.max(...c.puntos.filter(Boolean).map((p) => p!.phi), 0);
-  const phiMax: number | null = elegido !== undefined ? elegido : ult ? Number((1.2 * ult.phi).toFixed(4)) : null;
-  const setPhiMax = (v: number | null) => setElegido(v);
-  const atajo = (et: string, v: number | null, titulo: string) => (
-    <button type="button" title={titulo} className={`sb-btn h-[18px] flex-1 px-1 text-[9.5px] ${(phiMax ?? null) === v ? "sb-btn-primary" : ""}`} onClick={() => setPhiMax(v)}>{et}</button>
-  );
+  // Rango de la gráfica automático: hasta 1.2·φu, un poco más allá de la primera falla
+  const phiMax: number | null = ult ? Number((1.2 * ult.phi).toFixed(4)) : null;
   return (
     <div className="flex h-full">
-      <div className="min-w-0 flex-1"><CurvaMomento c={c} phiMax={phiMax} /></div>
+      <div className="min-w-0 flex-1">{tabla ? <TablaMC c={c} /> : <CurvaMomento c={c} phiMax={phiMax} />}</div>
       <div className="sb-scroll w-[230px] shrink-0 overflow-auto border-l border-[var(--sb-border)] p-2 text-[10.5px]">
         <div className="mb-1 font-semibold">Carga y dirección</div>
         <div className="mb-1 flex items-center gap-1"><span className="w-[70px]">P (tonf, +comp)</span>
-          <input className="sb-input w-[70px] px-1 text-right font-mono" value={P} onChange={(e) => setP(e.target.value)} /></div>
+          <input className="sb-input w-[70px] px-1 text-right tabular-nums" value={P} onChange={(e) => setP(e.target.value)}
+                 onBlur={() => calcular(P, th)} onKeyDown={(e) => { if (e.key === "Enter") calcular(P, th); }} /></div>
         <div className="mb-1 flex items-center gap-1"><span className="w-[70px]">θ (°)</span>
-          <select className="sb-input w-[70px]" value={th} onChange={(e) => setTh(e.target.value)}>
+          <select className="sb-input w-[70px]" value={th} disabled={ms.ocupado} onChange={(e) => cambiarAngulo(e.target.value)}>
             {["0", "90", "180", "270"].concat(["0", "90", "180", "270"].includes(th) ? [] : [th]).map((v) => <option key={v} value={v}>{v}</option>)}
           </select></div>
-        <div className="mb-2 text-[9.5px] leading-tight text-[var(--sb-text-dim)]">θ como en SAP: 0° = +M3 (comprime +2), 180° = −M3, 90° = +M2 (comprime +3), 270° = −M2.</div>
-        <button type="button" className="sb-btn sb-btn-primary mb-2 w-full" disabled={ms.ocupado}
-                onClick={() => void ms.curvaMC(Number(P) || 0, Number(th) || 0)}>Calcular curva</button>
-        <div className="mb-1 border-t border-[var(--sb-border)] pt-1.5 font-semibold">Gráfica</div>
-        <div className="mb-1 flex items-center gap-1">
-          <span className="w-[70px]">φ máx (1/m)</span>
-          <EntradaNum step={0.005} min={0.0005} className="sb-input w-[70px] px-1 text-right font-mono" disabled={false}
-                      valor={phiMax ?? Number(phiFin.toFixed(4))} alCambiar={(v) => setPhiMax(v)} />
-        </div>
         <div className="mb-2 flex gap-1">
-          {atajo("Toda", null, "Toda la curva calculada")}
-          {ult && atajo("1.2·φu", Number((1.2 * ult.phi).toFixed(4)), "Hasta un poco más allá de la primera falla (φu)")}
-          {pm && atajo("2·φMmáx", Number((2 * pm.phi).toFixed(4)), "Hasta el doble de la curvatura del momento máximo")}
+          <button type="button" className={`sb-btn h-[18px] flex-1 px-1 text-[9.5px] ${!tabla ? "sb-btn-primary" : ""}`} onClick={() => setTabla(false)}>Gráfica</button>
+          <button type="button" className={`sb-btn h-[18px] flex-1 px-1 text-[9.5px] ${tabla ? "sb-btn-primary" : ""}`} onClick={() => setTabla(true)}>Tabla</button>
         </div>
+        <div className="mb-1 border-t border-[var(--sb-border)] pt-1.5 font-semibold">εc = 0.003</div>
         <table className="w-full"><tbody>
-          {fila("φy (1/m)", py ? py.phi.toFixed(5) : "-")}
-          {fila("My (tonf·m)", py ? fmt2(py.M) : "-")}
-          {fila("φ a εc=0.003", p3 ? p3.phi.toFixed(5) : "-")}
-          {fila("M a εc=0.003", p3 ? fmt2(p3.M) : "-")}
-          {fila(<b className="text-[var(--sb-text)]">c a εc=0.003 (cm)</b>, <b style={{ color: COLOR_C }}>{p3 ? fmt2(p3.c) : "-"}</b>)}
-          {fila("εs a εc=0.003", p3 ? p3.es.toFixed(5) : "-")}
-          {fila("M máx", pm ? fmt2(pm.M) : "-")}
-          {fila("Phi-Conc (εu)", c.falla_concreto ? `${c.falla_concreto.phi.toFixed(5)} · ${fmt2(c.falla_concreto.M)}` : "-")}
-          {fila("Phi-Steel (εsu)", c.falla_acero ? `${c.falla_acero.phi.toFixed(5)} · ${fmt2(c.falla_acero?.M)}` : "-")}
-          {fila("φu = primera falla", ult ? ult.phi.toFixed(5) : "-")}
-          {fila("μφ = φu/φy", ult && py ? fmt2(ult.phi / py.phi) : "-")}
+          {fila("φ (1/m)", p3 ? p3.phi.toFixed(5) : "-")}
+          {fila("M (tonf·m)", p3 ? fmt2(p3.M) : "-")}
+          {fila(<b className="text-[var(--sb-text)]">c (cm)</b>, <b style={{ color: COLOR_C }}>{p3 ? fmt2(p3.c) : "-"}</b>)}
+          {fila("εs", p3 ? p3.es.toFixed(5) : "-")}
+          {fila("Eje neutro (m)", p3?.na !== undefined ? p3.na.toFixed(4) : "-")}
         </tbody></table>
-        <div className="mt-2 text-[9.5px] leading-tight text-[var(--sb-text-dim)]">Fin: {c.fin}<br />c = 0.003/φ es la profundidad del eje neutro que se compara con lm/(600·δu/hm) (E.060 21.9.7.4).</div>
+        <details className="mt-1.5">
+          <summary className="cursor-pointer text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]">Más detalles</summary>
+          <table className="mt-1 w-full"><tbody>
+            {fila("φy (1/m)", py ? py.phi.toFixed(5) : "-")}
+            {fila("My (tonf·m)", py ? fmt2(py.M) : "-")}
+            {fila("M máx", pm ? fmt2(pm.M) : "-")}
+            {fila("Phi-Conc", c.falla_concreto ? `${c.falla_concreto.phi.toFixed(5)} · ${fmt2(c.falla_concreto.M)}` : "-")}
+            {fila("Phi-Steel", c.falla_acero ? `${c.falla_acero.phi.toFixed(5)} · ${fmt2(c.falla_acero?.M)}` : "-")}
+            {fila("φu", ult ? ult.phi.toFixed(5) : "-")}
+            {fila("μφ", ult && py ? fmt2(ult.phi / py.phi) : "-")}
+            {/* c con εc = 0.003 resuelto sin la tabla de 20 puntos: al que tiende SAP con más puntos */}
+            {c.c_directo ? fila("c directo (cm)", fmt2(c.c_directo)) : null}
+          </tbody></table>
+        </details>
       </div>
     </div>
   );
@@ -1786,50 +1902,87 @@ function PanelMC({ r }: { r: ResultadoMuro }) {
 // Tablas de diseño
 // ---------------------------------------------------------------------------
 const Ok = ({ v }: { v: boolean }) => <span className={v ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]"}>{v ? "✓" : "✕"}</span>;
-const Dc = ({ v }: { v: number }) => <span className={`font-mono ${v > 1 ? "text-[var(--sb-fail)]" : ""}`}>{fmt2(v)}</span>;
-const th = "border-b border-[var(--sb-border)] px-1.5 py-[2px] text-left font-semibold text-[var(--sb-text-dim)]";
-const td = "px-1.5 py-[1px] font-mono";
+/** Medidas en cm sin ceros de sobra: 30, 17.5. */
+const cm1 = (v: number) => `${+v.toFixed(1)}`;
+/** Tablas como las de columnas (Th, Td de ColumnaView), ajustadas a su contenido. */
+const TABLA = "border-collapse tabular-nums";
 
+/** Título de sección como en las verificaciones de columnas. */
 function Seccion({ titulo, children }: { titulo: string; children: ReactNode }) {
-  return <div className="mb-3"><div className="mb-1 text-[11px] font-semibold text-[var(--sb-brand)]">{titulo}</div>{children}</div>;
+  return <div className="mb-3"><div className="mb-1 font-semibold">{titulo}</div>{children}</div>;
 }
 
-function TablasDiseno({ r }: { r: ResultadoMuro }) {
+/** Línea de datos bajo un título: no ensancha el bloque (lo miden las tablas), se parte a su ancho. */
+const Nota = ({ children }: { children: ReactNode }) => <div className="mb-1 w-0 min-w-full text-[var(--sb-text-dim)]">{children}</div>;
+
+/** `sec`: la sección completa del editor. Paños y bordes se nombran siempre con ella, como en la elevación y en CORTE: la
+ *  de una subsección (r.seccion) es recortada, sus paños se filtran y la numeración se correría. */
+function TablasDiseno({ r, sec }: { r: ResultadoMuro; sec: SeccionMuro }) {
+  const zv = r.zona_vigas ?? [];
   return (
     <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
-      <Seccion titulo={`Flexocompresión biaxial (excentricidad constante) · D/C máx ${fmt2(r.flexocompresion.dc)}`}>
-        <table><thead><tr>{["Combinación", "Ubic.", "Pu", "Mu2", "Mu3", "D/C"].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
-          <tbody>{r.flexocompresion.filas.map((f, i) => <tr key={i}><td className="px-1.5">{f.combo}</td><td className="px-1.5">{f.ubicacion}</td><td className={td}>{fmt2(f.P)}</td><td className={td}>{fmt2(f.M2)}</td><td className={td}>{fmt2(f.M3)}</td><td className={td}><Dc v={f.dc} /></td></tr>)}</tbody></table>
-      </Seccion>
-      {Object.entries(r.corte).map(([eje, c]) => (
-        <Seccion key={eje} titulo={`Corte en dirección ${eje} (V${eje}, con M${eje === "2" ? "3" : "2"}) · ϕVn = ${fmt2(c.phiVn)} tonf · D/C ${fmt2(c.dc)}`}>
-          <div className="mb-1 text-[var(--sb-text-dim)]">Vc = {fmt2(c.Vc)} · Vs = {fmt2(c.Vs)} · Vn máx = 2.6√f'c·Acv = {fmt2(c.Vn_max)} tonf · {c.paneles.map((p) => `${p.panel}: lw ${fmt2(p.lw / 100)} m, αc ${fmt2(p.alfa_c)}, ρh ${(p.rho_h * 100).toFixed(3)} %, φVn ${fmt2(p.phiVn ?? 0)} t`).join(" · ")}</div>
-          <table><thead><tr>{["Combinación", "Ubic.", "Vua", "Mua", "Mn", "Mn/Mua", "Vu", "D/C"].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
-            <tbody>{c.filas.map((f, i) => <tr key={i}><td className="px-1.5">{f.combo}</td><td className="px-1.5">{f.ubicacion}</td><td className={td}>{fmt2(f.Vua)}</td><td className={td}>{fmt2(f.Mua)}</td><td className={td}>{f.Mn != null ? fmt2(f.Mn) : "-"}</td><td className={td}>{fmt2(f.factor)}</td><td className={td}>{fmt2(f.Vu)}</td><td className={td}><Dc v={f.dc} /></td></tr>)}</tbody></table>
+      {/* Un bloque centrado del ancho de la tabla mayor: títulos y tablas alineados a su izquierda */}
+      <div className="mx-auto w-fit max-w-full">
+        <Seccion titulo={`Flexocompresión biaxial (excentricidad constante) · D/C máx ${fmt2(r.flexocompresion.dc)}`}>
+          <table className={TABLA}><thead><tr><Th izq>Combinación</Th><Th izq>Extremo</Th><Th>Pu</Th><Th>Mu3</Th><Th>Mu2</Th><Th>D/C</Th></tr></thead>
+            <tbody>{r.flexocompresion.filas.map((f, i) => (
+              <tr key={i}><Td izq>{nombreCombo(f.combo)}</Td><Td izq>{textoUbicacion(f.ubicacion)}</Td><Td>{fmt2(f.P)}</Td><Td>{fmt2(f.M3)}</Td><Td>{fmt2(f.M2)}</Td><Td mal={f.dc > 1}>{fmt2(f.dc)}</Td></tr>
+            ))}</tbody></table>
         </Seccion>
-      ))}
-      <Seccion titulo={`Elementos de borde · δu/hm = ${r.bordes.delta_hm.toFixed(4)} (E.060 21.9.7.4 y 21.9.7.5)`}>
-        <table><thead><tr>{["Plano", "Lado comp.", "Combinación crítica", "Pu", "c (εc=0.003)", "c lím", "Requiere", "Lb act.", "L conf.", "σ", "0.2f'c"].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
-          <tbody>{r.bordes.planos.map((p, i) => <tr key={i}><td className="px-1.5">M{p.eje === "2" ? "3" : "2"}</td><td className="px-1.5">{p.lado}</td><td className="px-1.5">{p.critico.combo}</td><td className={td}>{fmt2(p.critico.P)}</td>
-            <td className={td}><b style={{ color: COLOR_C }}>{fmt2(p.critico.c)}</b></td><td className={td}>{fmt2(p.c_lim)}</td><td className="px-1.5"><span className={p.requiere ? "text-[var(--sb-label-orange)]" : "text-[var(--sb-ok)]"}>{p.requiere ? "Sí" : "No"}</span></td>
-            <td className={td}>{fmt2(p.lb_actual ?? 0)} cm</td><td className={td}><span className={p.lb_cumple === false ? "font-semibold text-[var(--sb-fail)]" : ""}>{p.requiere ? `${fmt2(p.l_conf)} cm` : "-"}</span></td><td className={td}>{fmt2(p.sigma_max ?? p.critico.sigma)}</td><td className={td}>{fmt2(p.sigma_lim)}</td></tr>)}</tbody></table>
-        {!r.bordes.planos.length && <div className="text-[var(--sb-text-dim)]">Sin combinaciones sísmicas: no se evalúan bordes.</div>}
-      </Seccion>
-      <Seccion titulo="Cuantías y espaciamientos (E.060 11.10)">
-        <table><thead><tr>{["Paño", "t", "ρh", "ρv", "ρv mín", "sv", "sh", "s máx", ""].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
-          <tbody>{r.cuantias.filas.map((f, i) => f.es_borde ? <tr key={i}><td className="px-1.5">{f.panel}</td><td className={td}>{fmt2(f.t)}</td><td colSpan={7} className="px-1.5 text-[var(--sb-text-dim)]">todo el paño es elemento de borde: sin alma (ver refuerzo transversal de bordes)</td></tr> : <tr key={i}><td className="px-1.5">{f.panel}</td><td className={td}>{fmt2(f.t)}</td><td className={td}>{(f.rho_h * 100).toFixed(3)} %</td><td className={td}>{(f.rho_v * 100).toFixed(3)} %</td><td className={td}>{(f.rho_v_min * 100).toFixed(3)} %</td><td className={td}>{fmt2(f.s_v)}</td><td className={td}>{fmt2(f.s_h)}</td><td className={td}>{fmt2(f.s_max)}</td><td className="px-1.5"><Ok v={f.cumple} /></td></tr>)}</tbody></table>
-      </Seccion>
-      <Seccion titulo="Refuerzo transversal de bordes (E.060 21.9.7.6 / ACI 318 18.10.6.4)">
-        <table><thead><tr>{["Zona", "b × L (cm)", "Colocado", "s máx", "Ash ⊥L req / prov", "Ash ⊥b req / prov", "hx / máx", ""].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
-          <tbody>{r.transversal_bordes.map((z) => {
-            const ash = (n: string) => z.checks.find((c) => c.nombre.startsWith(n));
-            const cel = (n: string) => { const c = ash(n); return c ? <span className={c.cumple ? "" : "font-semibold text-[var(--sb-fail)]"}>{fmt2(c.limite)} / {fmt2(c.valor)}</span> : "-"; };
-            return <tr key={z.zona}><td className="px-1.5">{z.zona}</td><td className={td}>{fmt2(z.b)} × {fmt2(z.L)}</td>
-              <td className={td}>{z.n_estribos_cerrados}□{z.grapas ? ` + ${z.grapas}G` : ""} Ø{z.estribo} @{fmt2(z.s_prov)}</td>
-              <td className={td}>{fmt2(z.s_max)}</td><td className={td}>{cel("Ash ⊥ L")}</td><td className={td}>{cel("Ash ⊥ b")}</td>
-              <td className={td}>{fmt2(z.hx)} / {fmt2(z.hx_max)}</td><td className="px-1.5"><Ok v={z.cumple} /></td></tr>;
-          })}</tbody></table>
-      </Seccion>
+        {Object.entries(r.corte).map(([eje, c]) => (
+          <Seccion key={eje} titulo={`Corte en dirección ${eje} (V${eje}, con M${eje === "2" ? "3" : "2"}) · ϕVn = ${fmt2(c.phiVn)} tonf · D/C ${fmt2(c.dc)}`}>
+            <Nota>
+              Acv = {(c.paneles.reduce((s, q) => s + q.t * q.d, 0) / 1e4).toFixed(3)} m² · Vc = {fmt2(c.Vc)} tonf · Vs = {fmt2(c.Vs)} tonf · Vn máx = {fmt2(c.Vn_max)} tonf
+              {c.paneles.map((p) => ` · ${nombrePano(sec, p.panel)}: lw = ${fmt2(p.lw / 100)} m, αc = ${fmt2(p.alfa_c)}, ρh = ${(p.rho_h * 100).toFixed(3)} %, ϕVn = ${fmt2(p.phiVn ?? 0)} tonf`).join("")}
+            </Nota>
+            <table className={TABLA}><thead><tr><Th izq>Combinación</Th><Th izq>Extremo</Th><Th>Vua</Th><Th>Mua</Th><Th>Mn</Th><Th>Factor</Th><Th>Vu</Th><Th>D/C</Th></tr></thead>
+              <tbody>{c.filas.map((f, i) => (
+                <tr key={i}><Td izq>{nombreCombo(f.combo)}</Td><Td izq>{textoUbicacion(f.ubicacion)}</Td><Td>{fmt2(f.Vua)}</Td><Td>{fmt2(f.Mua)}</Td><Td>{f.Mn != null ? fmt2(f.Mn) : "-"}</Td>
+                  <Td>{fmt2(f.factor)}</Td><Td>{fmt2(f.Vu)}</Td><Td mal={f.dc > 1}>{fmt2(f.dc)}</Td></tr>
+              ))}</tbody></table>
+          </Seccion>
+        ))}
+        <Seccion titulo={`Elementos de borde · δu/hm = ${r.bordes.delta_hm.toFixed(4)} (E.060 21.9.7.4 y 21.9.7.5)`}>
+          <table className={TABLA}><thead><tr><Th izq>Plano</Th><Th izq>Lado comp.</Th><Th izq>Combinación crítica</Th><Th>Pu</Th><Th>c</Th><Th>c lím</Th><Th izq>Requiere</Th><Th>Lb act.</Th><Th>L conf.</Th><Th>σ</Th><Th>0.2f'c</Th></tr></thead>
+            <tbody>{r.bordes.planos.map((p, i) => (
+              <tr key={i}><Td izq>M{p.eje === "2" ? "3" : "2"}</Td><Td izq>{p.lado}</Td><Td izq>{nombreCombo(p.critico.combo)}</Td><Td>{fmt2(p.critico.P)}</Td>
+                <Td fuerte><span style={{ color: COLOR_C }}>{cm1(p.critico.c)}</span></Td><Td>{cm1(p.c_lim)}</Td>
+                <Td izq><span className={p.requiere ? "text-[var(--sb-label-orange)]" : "text-[var(--sb-ok)]"}>{p.requiere ? "Sí" : "No"}</span></Td>
+                <Td>{cm1(p.lb_actual ?? 0)}</Td><Td mal={p.lb_cumple === false} fuerte={p.lb_cumple === false}>{p.requiere ? cm1(p.l_conf) : "-"}</Td>
+                <Td>{fmt2(p.sigma_max ?? p.critico.sigma)}</Td><Td>{fmt2(p.sigma_lim)}</Td></tr>
+            ))}</tbody></table>
+          {!r.bordes.planos.length && <div className="text-[var(--sb-text-dim)]">Sin combinaciones sísmicas: no se evalúan bordes.</div>}
+        </Seccion>
+        <Seccion titulo="Cuantías y espaciamientos (E.060 11.10)">
+          <table className={TABLA}><thead><tr><Th izq>Paño</Th><Th>t</Th><Th>ρh</Th><Th>ρv</Th><Th>ρv mín</Th><Th>sv</Th><Th>sh</Th><Th>s máx</Th><Th /></tr></thead>
+            <tbody>{r.cuantias.filas.map((f, i) => f.es_borde
+              ? <tr key={i}><Td izq>{numeroPano(sec, f.panel)}</Td><Td>{cm1(f.t)}</Td><td colSpan={7} className="border-b border-[var(--sb-border)] px-1.5 py-[2px] text-[var(--sb-text-dim)]">elemento de borde, sin alma</td></tr>
+              : <tr key={i}><Td izq>{numeroPano(sec, f.panel)}</Td><Td>{cm1(f.t)}</Td><Td>{(f.rho_h * 100).toFixed(3)} %</Td><Td>{(f.rho_v * 100).toFixed(3)} %</Td><Td>{(f.rho_v_min * 100).toFixed(3)} %</Td>
+                  <Td>{cm1(f.s_v)}</Td><Td>{cm1(f.s_h)}</Td><Td>{cm1(f.s_max)}</Td><Td izq><Ok v={f.cumple} /></Td></tr>)}</tbody></table>
+        </Seccion>
+        <Seccion titulo="Refuerzo transversal de bordes (E.060 21.9.7.6 / ACI 318 18.10.6.4)">
+          <table className={TABLA}><thead><tr><Th izq>Zona</Th><Th>b × L (cm)</Th><Th izq>Colocado</Th><Th>s máx</Th><Th>Ash ⊥L req / prov</Th><Th>Ash ⊥b req / prov</Th><Th>hx / máx</Th><Th /></tr></thead>
+            <tbody>{r.transversal_bordes.map((z) => {
+              const ash = (n: string) => z.checks.find((c) => c.nombre.startsWith(n));
+              const cel = (n: string) => { const c = ash(n); return c ? <span className={c.cumple ? "" : "font-semibold text-[var(--sb-fail)]"}>{fmt2(c.limite)} / {fmt2(c.valor)}</span> : "-"; };
+              // El rótulo del plano: la misma cuenta de estribos y grapas que el dibujo, el verificador y la memoria
+              const zona = sec.zonas.find((q) => q.id === z.zona);
+              return <tr key={z.zona}><Td izq>{z.zona}</Td><Td>{cm1(z.b)} × {cm1(z.L)}</Td>
+                <Td izq>{zona ? rotuloBordeTexto([zona], sec)[1] : "-"}</Td>
+                <Td>{cm1(z.s_max)}</Td><Td>{cel("Ash ⊥ L")}</Td><Td>{cel("Ash ⊥ b")}</Td>
+                <Td>{cm1(z.hx)} / {cm1(z.hx_max)}</Td><Td izq><Ok v={z.cumple} /></Td></tr>;
+            })}</tbody></table>
+        </Seccion>
+        {zv.length > 0 && (
+          <Seccion titulo="Zona bajo vigas (E.060 21.9.3.5)">
+            <table className={TABLA}><thead><tr><Th izq>Viga</Th><Th izq>Paño</Th><Th>b</Th><Th>Mu</Th><Th>ϕMn</Th><Th>D/C</Th><Th /></tr></thead>
+              <tbody>{zv.map((z, i) => (
+                <tr key={i}><Td izq>{z.viga}</Td><Td izq>{numeroPano(sec, z.panel)}</Td><Td>{cm1(z.b)}</Td><Td>{fmt2(z.Mu)}</Td><Td>{fmt2(z.phiMn)}</Td>
+                  <Td mal={z.dc > 1}>{fmt2(z.dc)}</Td><Td izq><Ok v={z.cumple} /></Td></tr>
+              ))}</tbody></table>
+          </Seccion>
+        )}
+      </div>
     </div>
   );
 }
@@ -1837,25 +1990,37 @@ function TablasDiseno({ r }: { r: ResultadoMuro }) {
 // ---------------------------------------------------------------------------
 // Cargas y parámetros
 // ---------------------------------------------------------------------------
-function TablaCargas({ id }: { id: string }) {
-  const ms = useMuroStore(useShallow((q) => ({ cargas: q.cargas, fuenteCargas: q.fuenteCargas, leerEtabs: q.leerEtabs, materiales: q.materiales, ocupado: q.ocupado, opciones: q.opciones, setCargas: q.setCargas, setMateriales: q.setMateriales, setOpciones: q.setOpciones })));
-  const cargas = ms.cargas[id] ?? [];
+/** `sub`: la subsección que se está mirando; sus cargas son propias (a mano) y los parámetros, los de la placa. */
+function TablaCargas({ id, sub }: { id: string; sub?: SubseccionDiseno }) {
+  const ms = useMuroStore(useShallow((q) => ({ cargas: q.cargas, fuenteCargas: q.fuenteCargas, leerEtabs: q.leerEtabs, materiales: q.materiales, ocupado: q.ocupado, opciones: q.opciones, resultados: q.resultados, setCargas: q.setCargas, setMateriales: q.setMateriales, setOpciones: q.setOpciones })));
+  const cargas = sub ? sub.cargas : ms.cargas[id] ?? [];
   const op = ms.opciones[id];
-  const fuente = ms.fuenteCargas[id];
+  // δu automático de cada dirección (en gris): el del último cálculo (ETABS × 0.75R o 0.85R, o 0.005·hm sin dato)
+  const deltaAuto = (d: "X" | "Y"): string => {
+    const pl = ms.resultados[id]?.bordes.planos.find((p) => p.direccion === d);
+    if (pl?.delta_u != null && pl.fuente_delta !== "manual") return pl.delta_u.toFixed(3);
+    return (d === "X" ? op?.desp_x : op?.desp_y) ? "ETABS" : "0.005hm";
+  };
+  const sismoDe = (c: CargaMuro): string => (c.direccion ?? (c.sismica ? "XY" : ""));
+  const setSismo = (i: number, v: string) => ms.setCargas(cargas.map((c, j) => (j === i ? { ...c, sismica: v !== "", direccion: v === "X" || v === "Y" ? v : null } : c)));
+  const fuente = sub ? "manual" : ms.fuenteCargas[id];
   const editar = (i: number, k: keyof CargaMuro, v: string | boolean) =>
-    ms.setCargas(cargas.map((c, j) => (j === i ? { ...c, [k]: typeof v === "boolean" || k === "combo" || k === "ubicacion" ? v : Number(v) } : c)));
+    ms.setCargas(cargas.map((c, j) => (j === i ? { ...c, [k]: typeof v === "boolean" || k === "combo" || k === "ubicacion" ? v : leerNumero(v, Number(c[k] ?? 0)) } : c)));
   const num = (v: number | undefined, i: number, k: keyof CargaMuro) => (
-    <input className="sb-input w-[62px] px-1 text-right font-mono" defaultValue={fmt2(v ?? 0)} key={`${i}${k}${v}`} onBlur={(e) => editar(i, k, e.target.value)} />
+    <input className="sb-input w-[62px] px-1 text-right tabular-nums" defaultValue={fmt2(v ?? 0)} key={`${i}${k}${v}`} onBlur={(e) => editar(i, k, e.target.value)} />
   );
   const par = (t: string, el: ReactNode) => <label className="flex items-center gap-1"><span className="text-[var(--sb-text-dim)]">{t}</span>{el}</label>;
   return (
     <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
       <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-        {par("f'c", <input className="sb-input w-[50px] px-1 text-right font-mono" defaultValue={ms.materiales.fc} onBlur={(e) => ms.setMateriales({ fc: Number(e.target.value) || 210 })} />)}
-        {par("fy", <input className="sb-input w-[50px] px-1 text-right font-mono" defaultValue={ms.materiales.fy} onBlur={(e) => ms.setMateriales({ fy: Number(e.target.value) || 4200 })} />)}
-        {op && par("hm (m)", <input className="sb-input w-[50px] px-1 text-right font-mono" defaultValue={op.hm} onBlur={(e) => ms.setOpciones({ hm: Number(e.target.value) || op.hm })} />)}
-        {op && par("δu (m)", <input className="sb-input w-[50px] px-1 text-right font-mono" placeholder="0.005hm" defaultValue={op.delta_u ?? ""} onBlur={(e) => ms.setOpciones({ delta_u: e.target.value ? Number(e.target.value) : null })} />)}
-        {op && par("R", <input className="sb-input w-[36px] px-1 text-right font-mono" defaultValue={op.R} onBlur={(e) => ms.setOpciones({ R: Number(e.target.value) || 6 })} />)}
+        {op && par("hm (m)", <input className="sb-input w-[50px] px-1 text-right tabular-nums" defaultValue={op.hm} key={`hm${op.hm}`} onBlur={(e) => ms.setOpciones({ hm: leerNumero(e.target.value, op.hm, { min: 0.1 }) })} />)}
+        {op && (["X", "Y"] as const).map((d) => {
+          const k = d === "X" ? "delta_u_x" : "delta_u_y";
+          return <span key={d} title={`δu del tope en ${d}. Vacío: de ETABS o 0.005·hm`}>
+            {par(`δu ${d} (m)`, <input className="sb-input w-[74px] px-1 text-right tabular-nums" placeholder={deltaAuto(d)} defaultValue={op[k] ?? ""} key={`${k}${op[k] ?? ""}`}
+                                      onBlur={(e) => { const v = Number(e.target.value.replace(",", ".")); ms.setOpciones({ [k]: e.target.value.trim() && v > 0 ? v : null }); }} />)}
+          </span>;
+        })}
         {op && par("Norma P-M", <select className="sb-input" value={op.norma_diagrama} onChange={(e) => ms.setOpciones({ norma_diagrama: e.target.value })}><option value="E.060">E.060</option><option value="ACI 318-19">ACI 318-19</option></select>)}
         {op && par("Bordes: c lím", (
           <select className="sb-input" value={op.factor_desplazamiento ?? 1} title="Límite de c de los elementos de borde: lm / (600·k·δu/hm)"
@@ -1863,21 +2028,33 @@ function TablaCargas({ id }: { id: string }) {
             <option value={1}>E.060-2009 (k = 1)</option><option value={1.5}>ACI 318-19 / propuesta E.060 (k = 1.5)</option>
           </select>
         ))}
+        {op && (
+          <label className="flex items-center gap-1" title="Método de esfuerzos (E.060 21.9.7.5): borde si σu ≥ 0.2·f'c, con el σu leído de un modelo con la placa discretizada">
+            <input type="checkbox" className="sb-check" checked={op.esfuerzo_manual === true} onChange={(e) => ms.setOpciones({ esfuerzo_manual: e.target.checked })} />
+            <span className="text-[var(--sb-text-dim)]">σu (kgf/cm²)</span>
+            <input className="sb-input w-[50px] px-1 text-right tabular-nums" disabled={!op.esfuerzo_manual} defaultValue={op.sigma_manual ?? ""}
+                   onBlur={(e) => ms.setOpciones({ sigma_manual: e.target.value.trim() ? leerNumero(e.target.value, op.sigma_manual ?? 0, { min: 0 }) : null })} />
+          </label>
+        )}
       </div>
       <div className="mb-1 flex items-center gap-2">
-        <span className="font-semibold">Cargas últimas (P compresión +, ejes locales del pier)</span>
-        <span className={fuente === "etabs" ? "text-[var(--sb-ok)]" : "text-[var(--sb-label-orange)]"}>{fuente === "etabs" ? "ETABS" : fuente === "manual" ? "editadas" : "de ejemplo (sin ETABS)"}</span>
+        <span className="font-semibold">{sub ? `Cargas últimas de la subsección ${sub.id} (P compresión +; eje 2 a lo largo de su alma)` : "Cargas últimas (P compresión +, ejes locales de la placa)"}</span>
+        {!sub && <span className={fuente === "etabs" || fuente === "modelo" ? "text-[var(--sb-ok)]" : "text-[var(--sb-label-orange)]"}>{fuente === "etabs" ? "ETABS en vivo (base del piso)" : fuente === "modelo" ? "modelo importado (base del piso)" : fuente === "manual" ? "editadas" : "de ejemplo: la placa no trae fuerzas"}</span>}
         <div className="flex-1" />
-        <button type="button" className="sb-btn" disabled={ms.ocupado} onClick={() => void ms.leerEtabs()}>Leer de ETABS</button>
+        {!sub && <button type="button" className="sb-btn" disabled={ms.ocupado} title="Lee del ETABS abierto las fuerzas de la placa por caso (CM, CV, SX, SY asignados al importar) y arma las combinaciones de la E.060" onClick={() => void ms.leerEtabs()}>Leer de ETABS</button>}
         <button type="button" className="sb-btn" onClick={() => ms.setCargas([...cargas, { combo: `C${cargas.length + 1}`, P: 0, M2: 0, M3: 0, V2: 0, V3: 0, ubicacion: "Bottom", sismica: true }])}>+ Fila</button>
       </div>
-      <table><thead><tr>{["Combinación", "Ubic.", "P", "M2", "M3", "V2", "V3", "Sismo", ""].map((t) => <th key={t} className={th}>{t}</th>)}</tr></thead>
+      <table className={TABLA}><thead><tr><Th izq>Combinación</Th><Th izq>Extremo</Th><Th>P</Th><Th>M2</Th><Th>M3</Th><Th>V2</Th><Th>V3</Th><Th izq>Sismo</Th><Th /></tr></thead>
         <tbody>{cargas.map((c, i) => (
           <tr key={i}>
             <td><input className="sb-input w-[150px] px-1" defaultValue={c.combo} key={`n${i}${c.combo}`} onBlur={(e) => editar(i, "combo", e.target.value)} /></td>
             <td><input className="sb-input w-[52px] px-1" defaultValue={c.ubicacion ?? "Bottom"} key={`u${i}${c.ubicacion}`} onBlur={(e) => editar(i, "ubicacion", e.target.value)} /></td>
             <td>{num(c.P, i, "P")}</td><td>{num(c.M2, i, "M2")}</td><td>{num(c.M3, i, "M3")}</td><td>{num(c.V2, i, "V2")}</td><td>{num(c.V3, i, "V3")}</td>
-            <td className="text-center"><input type="checkbox" className="sb-check" checked={c.sismica ?? /S[XYD]|SIS|CS/i.test(c.combo)} onChange={(e) => editar(i, "sismica", e.target.checked)} /></td>
+            <td>
+              <select className="sb-input px-0.5" value={sismoDe(c)} title="Dirección del sismo de la combinación" onChange={(e) => setSismo(i, e.target.value)}>
+                <option value="">—</option><option value="X">X</option><option value="Y">Y</option><option value="XY">X e Y</option>
+              </select>
+            </td>
             <td><button type="button" title="Quitar" className="px-1 text-[var(--sb-text-dim)] hover:text-[var(--sb-fail)]" onClick={() => ms.setCargas(cargas.filter((_, j) => j !== i))}>×</button></td>
           </tr>
         ))}</tbody></table>
@@ -1889,25 +2066,38 @@ function TablaCargas({ id }: { id: string }) {
 // Ventana
 // ---------------------------------------------------------------------------
 const PESTANAS: { id: PestanaMuro; titulo: string }[] = [
-  { id: "pm", titulo: "P - M" }, { id: "mxmy", titulo: "P-M3-M2" },
-  { id: "mc", titulo: "M-φ" }, { id: "bordes", titulo: "Bordes" }, { id: "cortante", titulo: "Corte" }, { id: "elevacion", titulo: "Elevación" }, { id: "diseno", titulo: "Diseño E.060" }, { id: "cargas", titulo: "Cargas" },
+  // Primero los datos (cargas, materiales y parámetros sísmicos) y luego los resultados que salen de ellos
+  { id: "cargas", titulo: "Cargas" }, { id: "pm", titulo: "P-M" }, { id: "mxmy", titulo: "P-M-M" },
+  { id: "mc", titulo: "M-φ" }, { id: "bordes", titulo: "Bordes" }, { id: "cortante", titulo: "Cortante" }, { id: "elevacion", titulo: "Elevación" }, { id: "diseno", titulo: "Verificaciones" },
 ];
 
 export function MuroView() {
-  const ms = useMuroStore(useShallow((q) => ({ errores: q.errores, grupoDe: q.grupoDe, muroActivo: q.muroActivo, ocupado: q.ocupado, pendiente: q.pendiente, pestana: q.pestana, resultados: q.resultados, secciones: q.secciones, setPestana: q.setPestana })));
+  const ms = useMuroStore(useShallow((q) => ({ errores: q.errores, grupoDe: q.grupoDe, muroActivo: q.muroActivo, ocupado: q.ocupado, opciones: q.opciones, pendiente: q.pendiente, pestana: q.pestana, resultados: q.resultados, resultadosSub: q.resultadosSub, secciones: q.secciones, setPestana: q.setPestana, setSubActiva: q.setSubActiva, setSubsecciones: q.setSubsecciones, subActiva: q.subActiva, subsecciones: q.subsecciones })));
   const [raiz, { w, h }] = useTamano<HTMLDivElement>();
   const id = ms.muroActivo;
   const sec = id ? ms.secciones[id] : undefined;
   const r = id ? ms.resultados[id] : undefined;
   const err = id ? ms.errores[id] : undefined;
+  // Ventanas flotantes: pueden ir a cualquier parte del editor, pero se abren en el panel de la derecha (libre mientras
+  // se dibuja o edita)
+  const [capaFlotantes, setCapaFlotantes] = useState<HTMLDivElement | null>(null);
+  const zonaLibre = useRef<HTMLDivElement>(null);
+  const hostFlotantes = useMemo<Anfitrion | null>(() => capaFlotantes && {
+    el: capaFlotantes,
+    zona: () => {
+      const a = capaFlotantes.getBoundingClientRect(), b = zonaLibre.current?.getBoundingClientRect() ?? a;
+      return { x: b.left - a.left, y: b.top - a.top, w: b.width, h: b.height };
+    },
+  }, [capaFlotantes]);
   const vertical = w > 0 && w < 760;
-  // Panel de la derecha: el ancho del lado del P-M decide si los dos diagramas van uno sobre otro
-  const pmApilado = vertical ? w < 520 : w * 0.58 < 560;
+  // Divisor entre la sección y los resultados (común con columnas): se arrastra, se pliega y se vuelve a abrir
+  const div = useDivision("sb-muro-division", 0.42, raiz);
+  const { division, plegado } = div;
   if (!sec || !id) {
-    if (!err && (ms.ocupado || id)) return <div ref={raiz} className="h-full w-full"><Cargando texto="Armando la sección del muro…" /></div>;
+    if (!err && (ms.ocupado || id)) return <div ref={raiz} className="h-full w-full"><Cargando texto="Armando la sección de la placa…" /></div>;
     return (
       <div ref={raiz} className="flex h-full flex-col items-center justify-center gap-2 text-[11px] text-[var(--sb-text-dim)]">
-        <span>{err ? `No se pudo abrir el muro: ${err}` : "Diseño: Placas · clic en un muro de la planta o la 3D, o dibuje una sección."}</span>
+        <span>{err ? `No se pudo abrir la placa: ${err}` : "Clic en una placa de la planta o la 3D, o dibuje una sección."}</span>
         <div className="flex gap-1.5">
           <button type="button" className="sb-btn sb-btn-primary" onClick={() => void abrirSeccionNueva()}>Dibujar una sección nueva</button>
           <button type="button" className="sb-btn" onClick={() => void abrirSeccionArchivo()}>Abrir sección…</button>
@@ -1916,19 +2106,48 @@ export function MuroView() {
       </div>
     );
   }
-  const estado = r ? (r.resumen.cumple ? { t: "Cumple", c: "text-[var(--sb-ok)]" } : { t: "No cumple", c: "text-[var(--sb-fail)]" }) : null;
+  // Estado con el formato de columnas: «D/C 0.62 · Cumple» o «No cumple: <qué falla>» (estadoPlaca, el mismo del mensaje)
+  const claseEstado = (q: ResultadoMuro) => (q.resumen.cumple ? "text-[var(--sb-ok)]" : "text-[var(--sb-fail)]");
   // Pisos que comparten el armado: el patrón se verifica con las fuerzas de todos
   const patron = ms.grupoDe[id];
   const grupo = patron ? Object.keys(ms.grupoDe).filter((x) => ms.grupoDe[x] === patron).map((x) => x.split("|")[0]) : [];
   const textoGrupo = !patron ? "" : patron === id ? `patrón de ${grupo.join(", ")} · ` : `armado de ${patron.split("|")[0]} · `;
+  // Mientras se edita (sección, cargas o parámetros sin calcular) los resultados viejos no se muestran: ese panel queda
+  // libre para las ventanas flotantes del editor, que se abren ahí y se pueden mover
+  const rVigente = ms.pendiente[id] ? undefined : r;
+  // Análisis que se mira: la sección completa o una de sus subsecciones (análisis aparte, con sus cargas)
+  const idPatron = patron ?? id;
+  const guardadas = subseccionesDe(ms.subsecciones[idPatron]);
+  const subs = guardadas.length ? guardadas : subseccionesNorma(sec, (ms.opciones[idPatron]?.hm ?? 15) * 100);
+  const sub = subs.find((q) => q.id === ms.subActiva);
+  const rSub = sub ? ms.resultadosSub[claveSub(idPatron, sub.id)] : undefined;
+  const rTab = sub ? rSub : rVigente;
+  const elegirAnalisis = (v: string) => { if (v && !guardadas.length) ms.setSubsecciones(subs); ms.setSubActiva(v || null); };
   return (
-    <div ref={raiz} className={`flex h-full w-full ${vertical ? "flex-col" : ""}`}>
-      <div className={`flex shrink-0 border-[var(--sb-border)] ${vertical ? "w-full border-b" : "h-full w-[42%] min-w-[300px] border-r"}`}
-           style={vertical ? { height: Math.max(260, Math.min(440, h * 0.48)) } : undefined}>
-        <div className="min-h-0 min-w-0 flex-1"><EditorSeccion sec={sec} r={r} /></div>
-      </div>
+    <HostFlotantes.Provider value={hostFlotantes}>
+    <div ref={raiz} className={`relative flex h-full w-full ${vertical ? "flex-col" : ""}`}>
+      <div ref={setCapaFlotantes} className="pointer-events-none absolute inset-0 z-30 overflow-hidden" />
+      {!vertical && plegado === "izq" ? (
+        <PestanaPlegada texto="Sección" lado="izq" onAbrir={div.abrir} />
+      ) : (
+        <div className={`flex shrink-0 border-[var(--sb-border)] ${vertical ? "w-full border-b" : "h-full"} ${!vertical && plegado === "der" ? "min-w-0 flex-1" : ""}`}
+             style={vertical ? { height: Math.max(260, Math.min(440, h * 0.48)) } : plegado === "der" ? undefined : { width: `${division * 100}%` }}>
+          <div className="min-h-0 min-w-0 flex-1"><EditorSeccion sec={sec} r={r} /></div>
+        </div>
+      )}
+      {!vertical && <Divisor d={div} />}
+      {!vertical && plegado === "der" ? (
+        <PestanaPlegada texto="Resultados" lado="der" onAbrir={div.abrir} />
+      ) : (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="sb-sin-barra flex h-[22px] shrink-0 items-end gap-[2px] overflow-x-auto whitespace-nowrap border-b border-[var(--sb-border)] bg-[var(--sb-panel)] pl-2 text-[10px]">
+          {subs.length > 0 && (
+            <select className="sb-input mb-[2px] mr-1 h-[18px] shrink-0 text-[10px]" title="Análisis que se muestra: la sección completa o una subsección (alma con sus alas efectivas)"
+                    value={sub?.id ?? ""} onChange={(e) => elegirAnalisis(e.target.value)}>
+              <option value="">Sección completa</option>
+              {subs.map((q) => <option key={q.id} value={q.id}>Subsección {q.id}</option>)}
+            </select>
+          )}
           {PESTANAS.map((p) => (
             <button key={p.id} type="button" onClick={() => ms.setPestana(p.id)}
                     className={`h-[19px] shrink-0 rounded-t-[3px] border border-b-0 px-2 ${ms.pestana === p.id ? "border-[var(--sb-border)] bg-[var(--sb-bg)]" : "border-transparent text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)]"}`}>
@@ -1936,46 +2155,58 @@ export function MuroView() {
             </button>
           ))}
           <div className="flex-1" />
-          {r && estado && (
-            <button type="button" className={`mb-[3px] mr-2 font-semibold hover:underline ${estado.c}`} onClick={() => ms.setPestana("diseno")}>
-              {textoGrupo}D/C {fmt2(r.resumen.dc_flexion)} · V {fmt2(r.resumen.dc_corte)} · {r.resumen.requiere_bordes ? "con bordes · " : ""}{estado.t}
+          {!sub && r && (
+            <button type="button" className={`mb-[3px] mr-2 font-semibold hover:underline ${claseEstado(r)}`} onClick={() => ms.setPestana("diseno")}>
+              {textoGrupo}D/C {fmt2(dcPlaca(r))} · {estadoPlaca(r)}
+            </button>
+          )}
+          {sub && rSub && (
+            <button type="button" className={`mb-[3px] mr-2 font-semibold hover:underline ${claseEstado(rSub)}`} onClick={() => ms.setPestana("diseno")}>
+              {sub.id} · D/C {fmt2(dcPlaca(rSub))} · {estadoPlaca(rSub)}
             </button>
           )}
         </div>
-        {ms.pendiente[id] && (
+        {sub && !rSub && (
           <div className="shrink-0 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[2px] text-[10px] text-[var(--sb-label-orange)]">
-            Sección, cargas o parámetros modificados: pulse «Calcular» (↻) para actualizar los resultados.
+            Subsección {sub.id} sin calcular: escriba sus cargas.
           </div>
         )}
-        <div className="relative min-h-0 flex-1">
+        {!sub && ms.pendiente[id] && (
+          <div className="shrink-0 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[2px] text-[10px] text-[var(--sb-label-orange)]">
+            Datos modificados: pulse «Calcular».
+          </div>
+        )}
+        <div ref={zonaLibre} className="relative min-h-0 flex-1">
           {ms.ocupado && <Cargando texto="Calculando…" retraso={250} sobre />}
           {!r && err && <div className="p-3 text-[11px] text-[var(--sb-fail)]">{err}</div>}
-          {r && ms.pestana === "pm" && (
+          {rTab && ms.pestana === "pm" && (
             <div className="flex h-full flex-col">
-              <div className={`flex min-h-0 flex-[3] ${pmApilado ? "flex-col" : ""}`}>
-                <div className="min-h-0 min-w-0 flex-1"><DiagramaPMMuro r={r} eje="M3" /></div>
-                <div className={`min-h-0 min-w-0 flex-1 border-[var(--sb-border)] ${pmApilado ? "border-t" : "border-l"}`}><DiagramaPMMuro r={r} eje="M2" /></div>
+              <div className="flex min-h-0 flex-[3]">
+                <div className="min-h-0 min-w-0 flex-1"><DiagramaPMMuro r={rTab} eje="M3" /></div>
+                <div className="min-h-0 min-w-0 flex-1 border-l border-[var(--sb-border)]"><DiagramaPMMuro r={rTab} eje="M2" /></div>
               </div>
-              <div className="min-h-[110px] flex-[2] border-t border-[var(--sb-border)]"><TablaParesMuro r={r} /></div>
+              <div className="min-h-[110px] flex-[2] border-t border-[var(--sb-border)]"><TablaParesMuro r={rTab} /></div>
             </div>
           )}
-          {r && ms.pestana === "mxmy" && <InteraccionMuro r={r} />}
-          {r && ms.pestana === "mc" && <PanelMC r={r} />}
-          {r && ms.pestana === "bordes" && <PanelBordes r={r} />}
-          {r && ms.pestana === "cortante" && <PanelCortante r={r} />}
+          {rTab && ms.pestana === "mxmy" && <InteraccionMuro r={rTab} />}
+          {rTab && ms.pestana === "mc" && <PanelMC r={rTab} />}
+          {rTab && ms.pestana === "bordes" && <PanelBordes r={rTab} />}
+          {rTab && ms.pestana === "cortante" && <PanelCortante r={rTab} />}
           {ms.pestana === "elevacion" && <ElevacionMuro sec={sec} r={r} nivel={id.split("|", 1)[0]} label={id.slice(id.indexOf("|") + 1)} />}
-          {r && ms.pestana === "diseno" && <TablasDiseno r={r} />}
-          {ms.pestana === "cargas" && <TablaCargas id={id} />}
+          {rTab && ms.pestana === "diseno" && <TablasDiseno r={rTab} sec={sec} />}
+          {ms.pestana === "cargas" && <TablaCargas id={id} sub={sub} />}
         </div>
       </div>
+      )}
     </div>
+    </HostFlotantes.Provider>
   );
 }
 
 /** Barra inferior del panel «Muro» (mismo formato que la de columnas). */
 export function BarraMuro() {
   const s = useBeamStore(useShallow((q) => ({ abrirModal: q.abrirModal, abrirMuro: q.abrirMuro, edificio: q.edificio, nivel: q.nivel, setMensaje: q.setMensaje })));
-  const ms = useMuroStore(useShallow((q) => ({ armadoAutomatico: q.armadoAutomatico, barraSel: q.barraSel, calcular: q.calcular, dBarraNueva: q.dBarraNueva, deshacer: q.deshacer, enviarSap: q.enviarSap, herramienta: q.herramienta, historial: q.historial, modoLienzo: q.modoLienzo, muroActivo: q.muroActivo, ocupado: q.ocupado, opciones: q.opciones, quitarBarras: q.quitarBarras, resultados: q.resultados, secciones: q.secciones, setDBarraNueva: q.setDBarraNueva, setHerramienta: q.setHerramienta, setModoLienzo: q.setModoLienzo })));
+  const ms = useMuroStore(useShallow((q) => ({ armadoAutomatico: q.armadoAutomatico, barraSel: q.barraSel, calcular: q.calcular, dBarraNueva: q.dBarraNueva, deshacer: q.deshacer, enviarSap: q.enviarSap, futuro: q.futuro, herramienta: q.herramienta, historial: q.historial, modoLienzo: q.modoLienzo, muroActivo: q.muroActivo, ocupado: q.ocupado, opciones: q.opciones, pendiente: q.pendiente, quitarBarras: q.quitarBarras, rehacer: q.rehacer, restablecer: q.restablecer, resultados: q.resultados, secciones: q.secciones, setDBarraNueva: q.setDBarraNueva, setHerramienta: q.setHerramienta, setModoLienzo: q.setModoLienzo })));
   const id = ms.muroActivo;
   const sec = id ? ms.secciones[id] : undefined;
   const editable = modoBackend() === "electron";
@@ -1994,9 +2225,12 @@ export function BarraMuro() {
   };
   const estado = (k: string) => {
     const r = ms.resultados[k];
-    return r ? `   ${r.resumen.cumple ? "OK" : "✕"} ${r.resumen.dc_flexion.toFixed(2)}` : "";
+    return r ? `   ${r.resumen.cumple ? "OK" : "✕"} ${dcPlaca(r).toFixed(2)}` : "";
   };
   const p = sec?.propiedades;
+  const cad = ms.modoLienzo === "cad";   // vista AUTOCAD: solo lectura
+  const f = id ? ms.futuro[id] : undefined;
+  const puedeRehacer = !!id && !!f?.pila.length && sec === f.tras;
   return (
     <div className="flex min-h-[24px] shrink-0 flex-wrap items-center gap-x-[2px] gap-y-[1px] whitespace-nowrap border-t border-[var(--sb-border)] bg-[var(--sb-panel)] px-1.5 text-[10.5px]">
       <select className="sb-input h-[18px] w-[150px] shrink-0 text-[10.5px]" value={id ?? ""}
@@ -2004,15 +2238,26 @@ export function BarraMuro() {
         {lista.map((q) => <option key={q.clave} value={q.clave}>{q.label} · {q.clave.split("|")[0]}{estado(q.clave)}</option>)}
         {dibujadas.length > 0 && <optgroup label="Secciones dibujadas">{dibujadas.map((k) => <option key={k} value={k}>{ms.secciones[k].nombre} · dibujada{estado(k)}</option>)}</optgroup>}
       </select>
-      <BotonHerramienta titulo="Muro anterior" onClick={() => mover(-1)}><ChevronLeft size={12} /></BotonHerramienta>
-      <BotonHerramienta titulo="Muro siguiente" onClick={() => mover(1)}><ChevronRight size={12} /></BotonHerramienta>
+      <BotonHerramienta titulo="Placa anterior" onClick={() => mover(-1)}><ChevronLeft size={12} /></BotonHerramienta>
+      <BotonHerramienta titulo="Placa siguiente" onClick={() => mover(1)}><ChevronRight size={12} /></BotonHerramienta>
       <Separador />
-      <BotonHerramienta titulo="Quitar barras seleccionadas (Supr)" onClick={() => ms.quitarBarras(ms.barraSel)} deshabilitado={!ms.barraSel.length}><Trash2 size={12} /></BotonHerramienta>
-      <BotonHerramienta titulo="Deshacer" onClick={ms.deshacer} deshabilitado={!id || !ms.historial[id]?.length}><Undo2 size={12} /></BotonHerramienta>
-      <Separador />
-      <BotonHerramienta titulo="Calcular (diagramas, M-φ y verificaciones)" onClick={() => void ms.calcular()} deshabilitado={!sec || ms.ocupado}><RotateCcw size={12} /></BotonHerramienta>
+      {/* Mismo juego y orden que la barra de columnas */}
+      {!cad && (
+        <BotonHerramienta titulo="Armado automático: bordes, malla, estribos y grapas (descarta ediciones)" onClick={() => void ms.armadoAutomatico()} deshabilitado={!sec || !editable || ms.ocupado}>
+          <IcoArmadoAuto size={13} />
+        </BotonHerramienta>
+      )}
+      <BotonHerramienta titulo="Deshacer (Ctrl+Z)" onClick={ms.deshacer} deshabilitado={!id || !ms.historial[id]?.length}><Undo2 size={12} /></BotonHerramienta>
+      <BotonHerramienta titulo="Rehacer (Ctrl+Y)" onClick={ms.rehacer} deshabilitado={!puedeRehacer}><Redo2 size={12} /></BotonHerramienta>
+      <BotonHerramienta titulo="Restablecer el armado editado" onClick={ms.restablecer} deshabilitado={!id || !ms.historial[id]?.length}><IcoRestablecer size={13} /></BotonHerramienta>
+      {!cad && (
+        <>
+          <Separador />
+          <BotonHerramienta titulo="Quitar barras seleccionadas (Supr)" onClick={() => ms.quitarBarras(ms.barraSel)} deshabilitado={!ms.barraSel.length}><Trash2 size={12} /></BotonHerramienta>
+        </>
+      )}
       {p && <span className="ml-1 text-[10px] text-[var(--sb-text-dim)]">Ag = {fmt2(p.Ag / 1e4)} m² · As = {fmt2(p.As)} cm² ({sec?.barras.length} barras) · ρ = {(p.rho * 100).toFixed(2)} % · hm = {fmt2(ms.opciones[id ?? ""]?.hm ?? 0)} m · eje 2 a {fmt2(sec?.angulo ?? 0)}°</span>}
-      {!editable && <span className="ml-2 text-[10px] text-[var(--sb-label-orange)]">Diseño de muros: app de escritorio</span>}
+      {!editable && <span className="ml-2 text-[10px] text-[var(--sb-label-orange)]">Diseño de placas: app de escritorio</span>}
     </div>
   );
 }

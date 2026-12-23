@@ -31,7 +31,7 @@ export function ModalCalculoCorte() {
   ] : [];
 
   return (
-    <VentanaModal titulo={`Cálculo del corte: ${b ? `${b.cantidad}ø${b.diametro}` : ""} · Tramo ${tramo}`} ancho={520} onCerrar={s.cerrarModal}
+    <VentanaModal titulo={`Cálculo del corte: ${b ? `${b.cantidad}Ø${b.diametro}` : ""} · Tramo ${tramo}`} ancho={520} onCerrar={s.cerrarModal}
                   pie={<><div className="flex-1" /><button type="button" className="sb-btn w-[76px]" onClick={s.cerrarModal}>Cerrar</button></>}>
       <div className="px-3 py-2 text-[11px]">
         {!datos ? (
@@ -40,7 +40,7 @@ export function ModalCalculoCorte() {
           <>
             <p className="mb-2 text-[var(--sb-text-dim)]">
               Bastón {nudo.cara === "sup" ? "superior" : "inferior"} en el apoyo {nudo.label} ({nudo.tipo_apoyo}), lado {lado === "izq" ? "izquierdo" : "derecho"},
-              escalón {esc.escalon}: {String(esc.texto).replace(/Ø/g, "ø")}. La longitud desde la cara del apoyo es el mayor de los criterios (E.060 12.10 y 12.11).
+              escalón {esc.escalon}: {String(esc.texto)}. La longitud desde la cara del apoyo es el mayor de los criterios (E.060 12.10 y 12.11).
             </p>
             <table className="w-full border-collapse">
               <thead><tr className="border-b border-[var(--sb-border)] text-left text-[10px] text-[var(--sb-text-dim)]"><th className="py-1 font-normal">CONCEPTO</th><th className="font-normal">UNIDAD</th><th className="text-right font-normal">VALOR</th></tr></thead>

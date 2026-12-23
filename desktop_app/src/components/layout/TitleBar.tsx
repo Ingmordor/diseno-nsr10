@@ -20,7 +20,7 @@ export function TitleBar() {
   const win = window.structuralBeam?.window;
   const oscuro = tema === "oscuro";
   return (
-    <div className="drag-region flex h-[22px] shrink-0 items-center bg-[var(--sb-titlebar)] pl-1.5 text-[11px] text-[var(--sb-titlebar-text)]"
+    <div className="drag-region flex h-[var(--sb-alto-titulo)] shrink-0 items-center bg-[var(--sb-titlebar)] pl-1.5 text-[11px] text-[var(--sb-titlebar-text)]"
          onDoubleClick={() => win?.toggleMaximize()}>
       <IconoApp />
       <span className="ml-1.5 font-semibold tracking-tight">STRUCTURAL DESIGN</span>

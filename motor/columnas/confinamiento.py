@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field
 
 from .config import OpcionesDiseno, TipoElemento, Transversal, acero
-from .estribos import ElementoTransversal
+from .estribos import ElementoTransversal, ash_total
 from .geometria import Rect
 from .materiales import Materiales
 from .secciones import Seccion
@@ -50,6 +50,11 @@ class Espaciamiento:
     empalme: tuple[float, float] | None = None        # tramo (cm) con estribos a So
     So_max: float | None = None                       # con estribos editados: los límites de la norma
     S_max: float | None = None
+    nudo_completo: bool = False                       # pórticos (21.7.3): en el nudo van todos los estribos y grapas
+    # Dos sistemas distintos (X e Y): las separaciones de cada dirección y el sistema del que sale el So y el S finales
+    por_direccion: dict[str, dict] = field(default_factory=dict)
+    sistema_So: str = ""
+    sistema_S: str = ""
 
     @property
     def texto(self) -> str:
@@ -122,38 +127,63 @@ def aplicar_edicion(e: Espaciamiento, ed: dict) -> None:
     e.tramos = [(1, float(ed["p1"])), (int(ed["n"]), e.So)]
 
 
-def espaciamiento(sec: Seccion, hn: float, op: OpcionesDiseno) -> Espaciamiento:
+def _limites(sec: Seccion, hn: float, op: OpcionesDiseno, porticos: bool, nudo_confinado: bool) -> dict:
+    """Separaciones del cap. 21 con las reglas de un sistema: pórticos y dual II (21.6.4) o muros y dual I (21.4.5)."""
     de = acero(sec.estribo).db
     db = sec.db_min
     paso = op.paso_espaciamiento
-    lo_terms = {"hn / 6": hn * 100 / 6, "max (b, h)": sec.dim_max, "S E.060": 50.0}
-    Lo = _arriba(max(lo_terms.values()), 5.0)
-    if op.sistema_rige.es_porticos:
-        art, art_so, art_s = "21.6.4", "21.6.4.4", "21.6.4.5"
+    if porticos:
+        art, art_so, art_s = "21.6.4", "21.6.4.2", "21.6.4.5"
         so_terms = {"6 db": 6 * db, "min (b, h) / 3": sec.dim_min / 3, "S E.060": 10.0}
         s_terms = {"S E.060": 25.0, "10 db": 10 * db}
     else:
         art, art_so, art_s = "21.4.5", "21.4.5.3", "21.4.5.4"
         so_terms = {"8 db": 8 * db, "min (b, h) / 2": sec.dim_min / 2, "S E.060": 10.0}
-        s_terms = {"S E.060": 30.0, "16 db": 16 * db, "48 de": 48 * de, "min (b, h)": sec.dim_min}
+        # 21.4.5.4 → 7.10 y 11.5.5.1: además s ≤ d/2, con el d real en la dirección más corta (0.8·D en circulares)
+        d_corto = 0.8 * sec.dim_min if sec.es_circular else sec.d_corto
+        s_terms = {"S E.060": 30.0, "16 db": 16 * db, "48 de": 48 * de, "min (b, h)": sec.dim_min, "d / 2": d_corto / 2}
     So = _abajo(min(so_terms.values()), paso)
     s_min = min(s_terms.values())
     if op.suavizar_transicion:              # S no mayor que So + diferencia máxima
         s_min = min(s_min, So + op.diferencia_max)
     S = max(_abajo(s_min, paso), So)
-    e = Espaciamiento(art, lo_terms, Lo, art_so, so_terms, So, art_s, s_terms, S,
-                      op.espaciamiento_nudo(), diametro=sec.estribo)
+    # Nudo: pórticos (21.7.3.1) a So, o hasta 15 cm si llegan vigas por las cuatro caras (21.7.3.2); muros (21.4.5.5) ≤ 15 cm
+    s_max_nudo = 15.0 if nudo_confinado or not porticos else So
+    s_nudo = min(float(op.s_nudo) if op.s_nudo is not None else s_max_nudo, s_max_nudo)
+    return {"porticos": porticos, "articulo": art, "articulo_So": art_so, "articulo_S": art_s,
+            "terminos_So": so_terms, "So": So, "terminos_S": s_terms, "S": S, "s_nudo": s_nudo}
+
+
+def espaciamiento(sec: Seccion, hn: float, op: OpcionesDiseno, nudo_confinado: bool = False) -> Espaciamiento:
+    """Separaciones por dirección, cada una con las reglas de su sistema; rige la menor de cada una (So, S y nudo)."""
+    lo_terms = {"hn / 6": hn * 100 / 6, "max (b, h)": sec.dim_max, "S E.060": 50.0}
+    Lo = _arriba(max(lo_terms.values()), 5.0)
+    sistemas = {d: op.sistema_en(d) for d in "XY"}
+    lim = {d: _limites(sec, hn, op, sistemas[d].es_porticos, nudo_confinado) for d in "XY"}
+    d_so = min("XY", key=lambda d: lim[d]["So"])        # en empate, X
+    d_s = min("XY", key=lambda d: lim[d]["S"])
+    So, S = lim[d_so]["So"], lim[d_s]["S"]
+    e = Espaciamiento(lim[d_so]["articulo"], lo_terms, Lo, lim[d_so]["articulo_So"], dict(lim[d_so]["terminos_So"]), So,
+                      lim[d_s]["articulo_S"], dict(lim[d_s]["terminos_S"]), max(S, So),
+                      min(lim[d]["s_nudo"] for d in "XY"), diametro=sec.estribo,
+                      nudo_completo=any(lim[d]["porticos"] for d in "XY"))
+    if sistemas["X"].es_porticos != sistemas["Y"].es_porticos:
+        e.sistema_So, e.sistema_S = sistemas[d_so].value, sistemas[d_s].value
+        e.por_direccion = {d: {"sistema": sistemas[d].value, "Lo": Lo, "So": lim[d]["So"], "S": lim[d]["S"],
+                               "s_nudo": lim[d]["s_nudo"], "articulo_So": lim[d]["articulo_So"],
+                               "articulo_S": lim[d]["articulo_S"]} for d in "XY"}
+    So = e.So
 
     if op.transversal == Transversal.ESPIRAL:
         e.zuncho = True
         return e
-    p1 = op.primer_estribo
+    p1 = min(op.primer_estribo, math.floor(So / 2 * 2 + 1e-9) / 2)   # 7.10.5.4: a no más de So/2 de la cara
     if op.confinar_toda:
         e.tramos, e.resto = [(1, p1)], So
         return e
     n_o = max(int(math.ceil((Lo - p1) / So - 1e-9)), 0)
     e.tramos = [(1, p1), (n_o, So)]
-    e.resto = S
+    e.resto = e.S
     return e
 
 
@@ -168,10 +198,11 @@ class VerificacionAsh:
     Ash: float
     exigido: bool
     rol: str = "Sección"    # rectángulo verificado: "Sección" (núcleo completo) o el brazo de la T o L que gobierna
+    exento_21_3: bool = False   # 21.6.4.1(d): el núcleo solo resiste las combinaciones, la ecuación (21-3) no rige
 
     @property
     def requerido(self) -> float:
-        return max(self.Ash1, self.Ash2)
+        return self.Ash2 if self.exento_21_3 else max(self.Ash1, self.Ash2)
 
     @property
     def estado(self) -> str:
@@ -241,8 +272,12 @@ def _ash_en_rectangulo(ramas: list[tuple[float, float, float, float]], corte_lo:
 
 
 def ash_minimo(sec: Seccion, mat: Materiales, s: float, ash: tuple[float, float],
-               op: OpcionesDiseno, elementos: list[ElementoTransversal] | None = None) -> list[VerificacionAsh]:
+               op: OpcionesDiseno, elementos: list[ElementoTransversal] | None = None,
+               nucleo_resiste: bool = False) -> list[VerificacionAsh]:
     """Art. 21.6.4.1. bc: dimensión del núcleo perpendicular a las ramas. Una verificación por dirección.
+
+    ``nucleo_resiste``: la resistencia de diseño del núcleo cumple todas las combinaciones con sismo (21.6.4.1 d), y
+    entonces basta la ecuación (21-4).
 
     Sección rectangular (o con ``ash_bc_norma=False``): bc del núcleo completo y el Ash de todas las
     ramas. T y L con ``elementos``: cada brazo completo (los brazos se traslapan en el encuentro) se verifica con su
@@ -253,8 +288,10 @@ def ash_minimo(sec: Seccion, mat: Materiales, s: float, ash: tuple[float, float]
     nuc = sec.caja_nucleo
     k = sec.ag / sec.ach - 1
     out = []
+    # Ash es del núcleo en sus dos dimensiones (21.6.4.1, bc normal a cada juego de ramas): si en alguna dirección rige
+    # 21.6 (pórticos o dual II), se exige en las dos
+    exigido = any(op.sistema_en(q).es_porticos for q in "XY")
     for i, d in enumerate("XY"):
-        exigido = op.sistema_en(d).es_porticos
         brazos = sec.brazos() if op.ash_bc_norma and elementos is not None else []
         if len(brazos) > 1:
             eje = 1 if d == "X" else 0     # ramas en X: bc en Y; ramas en Y: bc en X
@@ -272,7 +309,7 @@ def ash_minimo(sec: Seccion, mat: Materiales, s: float, ash: tuple[float, float]
                 a = _ash_en_rectangulo(ramas, min(en), max(en),
                                        *((p.y0, p.y1) if d == "X" else (p.x0, p.x1)))
                 v = VerificacionAsh(d, s, bc, 0.3 * s * bc * mat.fc / mat.fyh * k, 0.09 * s * bc * mat.fc / mat.fyh,
-                                    a, exigido, f"Brazo {n} ({p.ancho:g}x{p.alto:g})")
+                                    a, exigido, f"Brazo {n} ({p.ancho:g}x{p.alto:g})", nucleo_resiste)
                 if peor is None or v.Ash / v.requerido < peor.Ash / peor.requerido:
                     peor = v
             if peor is not None:
@@ -284,7 +321,7 @@ def ash_minimo(sec: Seccion, mat: Materiales, s: float, ash: tuple[float, float]
             bc = nuc.ancho if d == "X" else nuc.alto
         a1 = 0.3 * s * bc * mat.fc / mat.fyh * k
         a2 = 0.09 * s * bc * mat.fc / mat.fyh
-        out.append(VerificacionAsh(d, s, bc, a1, a2, ash[i], exigido))
+        out.append(VerificacionAsh(d, s, bc, a1, a2, ash[i], exigido, exento_21_3=nucleo_resiste))
     return out
 
 
@@ -293,30 +330,49 @@ class VerificacionNudo:
     direccion: str
     s: float
     b: float
-    Av_min: float
+    Av_min: float       # pórticos: Ash requerido (circular: área de la barra del estribo para ρs)
     Av: float
+    articulo: str = "11.11.2"
 
     @property
     def estado(self) -> str:
         return "Cumple" if self.Av >= self.Av_min - 1e-9 else "No cumple"
 
 
-def nudo(sec: Seccion, mat: Materiales, s: float, ash: tuple[float, float],
-         op: OpcionesDiseno) -> list[VerificacionNudo]:
-    """Art. 21.4.5.5: Av ≥ 0.2·√f'c·b·s/fy (≥ 3.5·b·s/fy, Art. 11.5.6.3)."""
-    caja = sec.caja
+def nudo(sec: Seccion, mat: Materiales, s: float, op: OpcionesDiseno, elementos: list[ElementoTransversal],
+         principales: list[ElementoTransversal], confinado: bool = False, nucleo_resiste: bool = False) -> list[VerificacionNudo]:
+    """Refuerzo transversal dentro del nudo superior, por dirección.
+
+    Pórticos y dual II (21.7.3.1): Ash de 21.6.4.1 (ec. 21-3 y 21-4) con todos los estribos y grapas; si llegan vigas
+    por las cuatro caras con ancho ≥ ¾ del de la columna, la mitad y s ≤ 15 cm (21.7.3.2). Circular: ρs de 21-2 y 10-5.
+    Muros y dual I (21.4.5.5 → 11.11.2, ec. 11-13): Av ≥ 0.2·√f'c·b·s/fy (≥ 3.5·b·s/fy) con los estribos perimetrales.
+    """
+    f = 0.5 if confinado else 1.0
+    art = "21.7.3.2" if confinado else "21.7.3.1"
     coef = 0.2 * math.sqrt(mat.fc)
     if op.nudo_minimo_35:
         coef = max(coef, 3.5)
+    caja = sec.caja
+    ash_p = ash_total(sec, principales)
+    # 21.7.3.1: el refuerzo de 21.6.4 sigue en el nudo; como el Ash, en las dos dimensiones si alguna dirección es de pórticos
+    porticos = [any(op.sistema_en(q).es_porticos for q in "XY")] * 2
+    ash_req = ash_minimo(sec, mat, s, ash_total(sec, elementos), op, elementos, nucleo_resiste) if any(porticos) and not sec.es_circular else []
     out = []
     for i, d in enumerate("XY"):
-        if sec.es_circular:
-            b = sec.D
-        elif op.ash_bc_norma:
-            b = caja.alto if d == "X" else caja.ancho
+        if porticos[i] and sec.es_circular:
+            req = max(0.45 * (sec.ag / sec.ach - 1), 0.12) * mat.fc / mat.fyh
+            out.append(VerificacionNudo(d, s, sec.dc, f * req * sec.dc * s / 4, acero(sec.estribo).area, art))
+        elif porticos[i]:
+            v = ash_req[i]
+            out.append(VerificacionNudo(d, s, v.bc, f * v.requerido, v.Ash, art))
         else:
-            b = caja.ancho if d == "X" else caja.alto
-        out.append(VerificacionNudo(d, s, b, coef * b * s / mat.fyh, ash[i]))
+            if sec.es_circular:
+                b = sec.D
+            elif op.ash_bc_norma:
+                b = caja.alto if d == "X" else caja.ancho
+            else:
+                b = caja.ancho if d == "X" else caja.alto
+            out.append(VerificacionNudo(d, s, b, coef * b * s / mat.fyh, ash_p[i]))
     return out
 
 

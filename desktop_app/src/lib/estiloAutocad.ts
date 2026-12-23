@@ -27,7 +27,10 @@ export const ESTILOS_DEFECTO: EstilosCad = {
   formato: FORMATO_BASE,
   capas: [
     capa("Concreto (vigas, columnas, muros)", "concreto", "- SECCIONES - CASCOS", 1, "Continuous", 0.3),
-    capa("Acero longitudinal", "acero", "- SECCIONES - REFUERZO", 9, "Continuous", 0.25),
+    // AutoCAD muestra de 1 px todo grosor de 0.25 mm o menos: lo que debe verse grueso (acero, columnas y placas) va por encima
+    capa("Acero longitudinal", "acero", "- SECCIONES - REFUERZO", 9, "Continuous", 0.30),
+    // En planta (losas, zapatas) el acero es delgado: con «Ver grosores» solo resaltan columnas y placas
+    capa("Acero en planta (losas, zapatas)", "acero_planta", "- PLANTA - REFUERZO", 9, "Continuous", 0.13),
     capa("Estribos (elevación)", "estribos", "- SECCIONES - ESTRIBOS (ELEVACION)", 8, "Continuous", 0.13),
     capa("Cotas", "cotas", "- SECCIONES - COTAS", 3, "Continuous", 0.13),
     capa("Texto de cotas", "texto_cotas", "- SECCIONES - COTAS - TEXTO", 1, "Continuous", 0.13),
@@ -35,13 +38,38 @@ export const ESTILOS_DEFECTO: EstilosCad = {
     capa("Títulos de vigas y cortes", "titulos", "- GENERAL - TEXTOS - SUBTITULOS", 2, "Continuous", 0.3),
     capa("Eje de la viga", "eje", "- SECCIONES - EJE", 4, "DASHED", 0.09),
     capa("Achurado de vigas que cruzan", "achurado", "- SECCIONES - ACHURADO", 4, "Continuous", 0.09),
+    capa("Terreno y rellenos", "terreno", "- GENERAL - TERRENO", 221, "Continuous", 0.09),
+    capa("Marco de cuadros (columnas, placas)", "cuadro", "- GENERAL - CUADROS", 2, "Continuous", 0.18),
+    capa("Ejes y burbujas (planta)", "ejes_planta", "- PLANTA - EJES", 3, "DASHED", 0.09),
+    capa("Columnas y placas (planta)", "columnas_planta", "- PLANTA - COLUMNAS Y PLACAS", 2, "Continuous", 0.40),
+    // Su concreto cortado, en su amarillo y fino: con «Ver grosores» solo resalta el contorno
+    capa("Achurado de columnas y placas (planta)", "achurado_planta", "- PLANTA - COLUMNAS Y PLACAS - ACHURADO", 2, "Continuous", 0.05),
+    capa("Vigas (planta)", "vigas_planta", "- PLANTA - VIGAS", 7, "Continuous", 0.13),
+    capa("Nombres de vigas (planta)", "nombres_vigas", "- PLANTA - VIGAS - NOMBRES", 6, "Continuous", 0.13),
+    capa("Nervaduras del aligerado", "nervaduras", "- LOSAS - NERVADURAS", 8, "Continuous", 0.05),
+    capa("Zapatas", "zapatas", "- CIMENTACION - ZAPATAS", 6, "Continuous", 0.18),
+    capa("Vigas de cimentación (planta)", "vigas_cimentacion", "- CIMENTACION - VIGAS", 5, "Continuous", 0.18),
+    capa("Textos de cimentación", "texto_cimentacion", "- CIMENTACION - TEXTOS", 153, "Continuous", 0.13),
+    capa("Muros de albañilería", "albanileria", "- ALBAÑILERIA - MUROS", 30, "Continuous", 0.09),
   ],
   texto: { estilo: "ROMANS", fuente: "romans.shx", factor_ancho: 1, altura_titulo: 0.095, altura_textos: 0.045, altura_despiece: 0.045, inclinacion: 15 },
   cotas: { estilo: "ROMANS", altura_texto: 0.045, marca_oblicua: 0.025, decimales: 2 },
 };
 
+/** Capas que usa el plano de cada modo de diseño: las únicas que muestra «Exportar a AutoCAD» en ese modo. */
+const COMUNES = ["cotas", "texto_cotas", "rotulos", "titulos"];
+export const CAPAS_DE_MODO: Record<string, string[]> = {
+  vigas: ["concreto", "acero", "estribos", "eje", "achurado", ...COMUNES],
+  columnas: ["concreto", "acero", "estribos", "cuadro", ...COMUNES],
+  placas: ["concreto", "acero", "cuadro", ...COMUNES],
+  cimentacion: ["ejes_planta", "columnas_planta", "achurado_planta", "zapatas", "vigas_cimentacion", "texto_cimentacion", "concreto", "acero", "acero_planta", "estribos", "eje", "achurado", "terreno", "albanileria", ...COMUNES],
+  losas: ["ejes_planta", "columnas_planta", "achurado_planta", "vigas_planta", "nombres_vigas", "nervaduras", "acero_planta", "achurado", ...COMUNES],
+  albanileria: ["albanileria", "concreto", "acero", "terreno", "cuadro", ...COMUNES],
+  escaleras: ["concreto", "acero", "achurado", "terreno", "albanileria", ...COMUNES],
+};
+
 export const CLAVE_FORMATOS = "sb-formatos-cad-v2";
-const CLAVE_PALETA = `${CLAVE_FORMATOS}-paleta-rojo-acad`;
+const CLAVE_PALETA = `${CLAVE_FORMATOS}-grosores-visibles`;
 
 /** Formatos guardados (el base siempre presente). */
 export function leerFormatos(): Record<string, EstilosCad> {
@@ -53,6 +81,8 @@ export function leerFormatos(): Record<string, EstilosCad> {
       localStorage.setItem(CLAVE_FORMATOS, JSON.stringify(f));
       localStorage.setItem(CLAVE_PALETA, "1");
     }
+    // Formatos guardados antes de que existiera una capa: la reciben con su valor por defecto
+    Object.values(f).forEach((q) => { q.capas = [...q.capas, ...ESTILOS_DEFECTO.capas.filter((d) => !q.capas.some((c) => c.clave === d.clave))]; });
     return { [FORMATO_BASE]: ESTILOS_DEFECTO, ...f };
   } catch {
     return { [FORMATO_BASE]: ESTILOS_DEFECTO };
@@ -70,38 +100,40 @@ export function estilosActivos(): EstilosCad {
 /** Fondo del espacio modelo de AutoCAD (tema oscuro). */
 export const FONDO_AUTOCAD = "#212830";
 
-/** Colores (hex) de cada capa lógica del plano y estilo del texto, como los pinta AutoCAD. */
+/** Cómo pinta AutoCAD cada capa del plano (por clave): color, grosor en mm y si su tipo de línea es segmentado; y el
+ *  estilo del texto. */
 export interface TintaAutocad {
-  concreto: string; acero: string; estribos: string; cotas: string; textoCotas: string; rotulos: string; titulos: string; eje: string;
+  capas: Record<string, { color: string; grosor: number; segmentada: boolean }>;
   /** Inclinación del texto (°) y factor de ancho. */
   oblicuo: number; factorAncho: number;
-  /** Segmentado de una capa (DASHED / HIDDEN) por clave. */
-  segmentada: Record<string, boolean>;
 }
 
 export function tintaAutocad(e: EstilosCad = estilosActivos()): TintaAutocad {
-  const c = (clave: string) => {
-    const q = e.capas.find((x) => x.clave === clave) ?? ESTILOS_DEFECTO.capas.find((x) => x.clave === clave)!;
-    return q.color === 7 ? "#ffffff" : aciHex(q.color);
-  };
-  return {
-    concreto: c("concreto"), acero: c("acero"), estribos: c("estribos"), cotas: c("cotas"), textoCotas: c("texto_cotas"),
-    rotulos: c("rotulos"), titulos: c("titulos"), eje: c("eje"),
-    oblicuo: e.texto?.inclinacion ?? 15, factorAncho: e.texto?.factor_ancho ?? 1,
-    segmentada: Object.fromEntries(e.capas.map((q) => [q.clave, q.linetype !== "Continuous"])),
-  };
+  const capas = Object.fromEntries(ESTILOS_DEFECTO.capas.map((d) => {
+    const q = e.capas.find((x) => x.clave === d.clave) ?? d;
+    return [d.clave, { color: q.color === 7 ? "#ffffff" : aciHex(q.color), grosor: q.lineweight, segmentada: q.linetype !== "Continuous" }];
+  }));
+  return { capas, oblicuo: e.texto?.inclinacion ?? 15, factorAncho: e.texto?.factor_ancho ?? 1 };
 }
+
+/** Grosor en pantalla (px) de una capa de AutoCAD: fino para cotas, ejes y nervaduras; lo más grueso, el acero. */
+export const grosorPx = (mm: number): number => Math.min(1.8, Math.max(0.55, mm * 4.2));
 
 /** Altura de fuente SVG para una altura de texto de AutoCAD (la de AutoCAD es la de las mayúsculas). */
 export const FUENTE_POR_ALTURA = 1.36;
 /** Fuente que más se parece a ROMANS (trazo simple): se usa la del sistema más estrecha disponible. */
 export const FUENTE_AUTOCAD = "'Romans', 'ISOCPEUR', 'Arial Narrow', 'Arial', sans-serif";
+/** Letra de la vista AUTOCAD con la apariencia de la app (todos los módulos): angosta como la del plano, pero de trazo
+ *  lleno. La Romans de AutoCAD es de un solo pelo y en fondo claro se ve tenue y con flecos de color. */
+export const FUENTE_PLANO_APP = "'Arial Narrow', 'Arial', sans-serif";
 
-// Vista AUTOCAD fiel (por defecto) o con la apariencia de la app: una sola preferencia para columnas, placas y cimentación
+// Vista AUTOCAD fiel (por defecto) o con la apariencia de la app: una sola preferencia para columnas, placas, zapatas y
+// franjas; las plantas de losas y cimentación parten de ella y cada ventana elige la suya (store/vistaPanel.ts)
 const CLAVE_FIEL = "sb-vista-autocad-fiel";
 const oyentes = new Set<() => void>();
 const leerFiel = () => { try { return localStorage.getItem(CLAVE_FIEL) !== "0"; } catch { return true; } };
 let fiel = leerFiel();
+export const fielGeneral = (): boolean => fiel;
 export function setVistaAutocadFiel(v: boolean): void {
   fiel = v;
   try { localStorage.setItem(CLAVE_FIEL, v ? "1" : "0"); } catch { /* solo esta sesión */ }

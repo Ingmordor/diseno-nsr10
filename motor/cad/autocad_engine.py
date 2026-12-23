@@ -25,12 +25,13 @@ el estándar constructivo oficial de referencia:
 import math
 import os
 import tempfile
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 import time
 import win32com.client
 import pythoncom
 
 from .dxf_documento import DocumentoDXF
+from .rotulo_armado import ESTRIBO, dibujar_rotulo
 
 # ==============================================================================
 # DEFINICIÓN EXACTA DE CAPAS NORMALIZADAS
@@ -44,10 +45,24 @@ LAY_TITULOS   = "- GENERAL - TEXTOS - SUBTITULOS"
 LAY_TEXTO_COTA = "- SECCIONES - COTAS - TEXTO"
 LAY_EJE       = "- SECCIONES - EJE"
 LAY_ACHURADO  = "- SECCIONES - ACHURADO"
+LAY_TERRENO   = "- GENERAL - TERRENO"
+LAY_CUADRO    = "- GENERAL - CUADROS"                  # marco de los cuadros de columnas y de placas
+# Plantas (losas y cimentación)
+LAY_EJES_PLANTA = "- PLANTA - EJES"
+LAY_COLUMNAS_PLANTA = "- PLANTA - COLUMNAS Y PLACAS"
+LAY_ACHURADO_PLANTA = "- PLANTA - COLUMNAS Y PLACAS - ACHURADO"   # concreto cortado en planta: fino, en su amarillo
+LAY_VIGAS_PLANTA = "- PLANTA - VIGAS"
+LAY_NOMBRES_VIGAS = "- PLANTA - VIGAS - NOMBRES"
+LAY_NERVADURAS = "- LOSAS - NERVADURAS"
+LAY_ACERO_PLANTA = "- PLANTA - REFUERZO"           # acero de losas y zapatas en planta: línea delgada
+LAY_ZAPATAS   = "- CIMENTACION - ZAPATAS"
+LAY_VIGAS_CIM = "- CIMENTACION - VIGAS"
+LAY_TEXTO_CIM = "- CIMENTACION - TEXTOS"
+LAY_ALBANILERIA = "- ALBAÑILERIA - MUROS"              # ladrillo de los muros (elevación, corte y huella en planta)
 
 CAPAS_OFICIALES = {
     LAY_CONCRETO:  {'color': 1,  'linetype': 'Continuous', 'lineweight': 30},  # Rojo (ACI 1)
-    LAY_ACERO:     {'color': 9,  'linetype': 'Continuous', 'lineweight': 25},  # Gris claro
+    LAY_ACERO:     {'color': 9,  'linetype': 'Continuous', 'lineweight': 30},  # Gris claro (más de 0.25: AutoCAD lo muestra grueso)
     LAY_ESTRIBOS:  {'color': 8,  'linetype': 'Continuous', 'lineweight': 13},  # Gris
     LAY_COTAS:     {'color': 3,  'linetype': 'Continuous', 'lineweight': 13},  # Verde
     LAY_TEXTO_COTA: {'color': 1,  'linetype': 'Continuous', 'lineweight': 13},  # Rojo (ACI 1)
@@ -55,6 +70,19 @@ CAPAS_OFICIALES = {
     LAY_TITULOS:   {'color': 2,  'linetype': 'Continuous', 'lineweight': 30},  # Amarillo
     LAY_EJE:       {'color': 4,  'linetype': 'DASHED',     'lineweight': 9},   # Cian segmentado
     LAY_ACHURADO:  {'color': 4,  'linetype': 'Continuous', 'lineweight': 9},   # Cian
+    LAY_TERRENO:   {'color': 221, 'linetype': 'Continuous', 'lineweight': 9},  # Rosa: terreno, rellenos, falso piso
+    LAY_CUADRO:    {'color': 2,  'linetype': 'Continuous', 'lineweight': 18},  # Amarillo
+    LAY_EJES_PLANTA: {'color': 3, 'linetype': 'DASHED',    'lineweight': 9},   # Verde: ejes y burbujas
+    LAY_COLUMNAS_PLANTA: {'color': 2, 'linetype': 'Continuous', 'lineweight': 40},  # Amarillo, más gruesas que las vigas
+    LAY_ACHURADO_PLANTA: {'color': 2, 'linetype': 'Continuous', 'lineweight': 5},  # Amarillo, fino: solo el contorno resalta
+    LAY_VIGAS_PLANTA: {'color': 7, 'linetype': 'Continuous', 'lineweight': 13},  # Blanco
+    LAY_NOMBRES_VIGAS: {'color': 6, 'linetype': 'Continuous', 'lineweight': 13},  # Magenta
+    LAY_NERVADURAS: {'color': 8, 'linetype': 'Continuous', 'lineweight': 5},  # Gris: más oscuro y fino que el acero
+    LAY_ACERO_PLANTA: {'color': 9, 'linetype': 'Continuous', 'lineweight': 13},  # Gris claro, delgado: en planta solo resaltan columnas y placas
+    LAY_ZAPATAS:   {'color': 6,  'linetype': 'Continuous', 'lineweight': 18},  # Magenta
+    LAY_VIGAS_CIM: {'color': 5,  'linetype': 'Continuous', 'lineweight': 18},  # Azul
+    LAY_TEXTO_CIM: {'color': 153, 'linetype': 'Continuous', 'lineweight': 13},  # Azul acero
+    LAY_ALBANILERIA: {'color': 30, 'linetype': 'Continuous', 'lineweight': 9},  # Naranja, fino
 }
 OBLICUO_TEXTOS = 15.0  # grados, textos en cursiva
 
@@ -62,6 +90,7 @@ OBLICUO_TEXTOS = 15.0  # grados, textos en cursiva
 H_TXT_GEN     = 0.0450  # Textos de armadura longitudinal y estribos (~1.8 mm en papel)
 H_TXT_DIM     = 0.0450  # Cotas de dimensiones (~1.8 mm en papel)
 H_TXT_TITULO  = 0.0950  # Título principal de viga (~3.8 mm en papel)
+H_TXT_ACERO   = 0.0340  # Rótulos de acero y estribos, datos de zapatas y cotas de los elementos: 3/4 del texto (planoMuro.ts: H_ACERO)
 R_BAR_SEC     = 0.0100  # Radio geométrico de varillas en corte transversal (10 mm)
 
 
@@ -110,13 +139,14 @@ def formatear_cota(val):
 
 
 def limpiar_diametro_cad(txt):
-    """Reemplaza caracteres como Ø, ø, Diam., etc. por el código oficial de AutoCAD %%C."""
+    """Reemplaza caracteres como Ø, ø, Diam., etc. por el código oficial de AutoCAD %%C, y el ² por su código Unicode
+    (\\U+00B2), que AutoCAD dibuja también con ROMANS."""
     if not txt:
         return ""
     s = str(txt)
     for k in ["Ø", "ø", "Diam.", "diam.", "DIAM."]:
         s = s.replace(k, "%%C")
-    return s
+    return s.replace("²", "\\U+00B2")
 
 
 def combinar_textos_armadura(txt_base, txt_adic):
@@ -142,7 +172,7 @@ class GeneradorPlanoAutoCAD:
         # Capas y estilos (los normalizados por defecto; «Exportar a AutoCAD» del frontend los reemplaza)
         self.mapa_capas = {}
         self.capas_def = {k: dict(v) for k, v in CAPAS_OFICIALES.items()}
-        self.aplicar_grosor = False
+        self.aplicar_grosor = True              # los grosores de la plantilla se aplican siempre (con «Ver grosores» se notan)
         self.estilo_texto = "ROMANS"
         self.fuente = "romans.shx"
         self.factor_ancho = 1.0
@@ -150,13 +180,19 @@ class GeneradorPlanoAutoCAD:
         self.alturas = {}
         self.cota_altura = H_TXT_DIM
         self.cota_flecha = 0.025
+        # Cotas de los elementos y su acero (vigas, columnas, secciones): texto a H_TXT_ACERO; las de la planta (ejes), no
+        self.cotas_detalle = True
         if estilos:
             self.aplicar_estilos(estilos)
 
     # Capas lógicas del motor → claves del diálogo «Exportar a AutoCAD»
     CLAVES_CAPA = {"concreto": LAY_CONCRETO, "acero": LAY_ACERO, "estribos": LAY_ESTRIBOS, "cotas": LAY_COTAS,
                    "rotulos": LAY_TEXTO_GEN, "titulos": LAY_TITULOS, "texto_cotas": LAY_TEXTO_COTA, "eje": LAY_EJE,
-                   "achurado": LAY_ACHURADO}
+                   "achurado": LAY_ACHURADO, "terreno": LAY_TERRENO, "cuadro": LAY_CUADRO, "ejes_planta": LAY_EJES_PLANTA,
+                   "columnas_planta": LAY_COLUMNAS_PLANTA, "vigas_planta": LAY_VIGAS_PLANTA, "nombres_vigas": LAY_NOMBRES_VIGAS,
+                   "nervaduras": LAY_NERVADURAS, "zapatas": LAY_ZAPATAS, "vigas_cimentacion": LAY_VIGAS_CIM,
+                   "texto_cimentacion": LAY_TEXTO_CIM, "albanileria": LAY_ALBANILERIA,
+                   "acero_planta": LAY_ACERO_PLANTA, "achurado_planta": LAY_ACHURADO_PLANTA}
 
     def aplicar_estilos(self, estilos):
         """Capas (nombre, color ACI, tipo de línea, grosor en mm), estilo de texto y de cotas del frontend."""
@@ -181,11 +217,17 @@ class GeneradorPlanoAutoCAD:
         self.factor_ancho = float(t.get("factor_ancho", self.factor_ancho))
         self.oblicuo = math.radians(float(t.get("inclinacion", OBLICUO_TEXTOS)))
         if t:
-            self.alturas = {H_TXT_GEN: float(t.get("altura_textos", H_TXT_GEN)), H_TXT_TITULO: float(t.get("altura_titulo", H_TXT_TITULO))}
+            h_gen = float(t.get("altura_textos", H_TXT_GEN))
+            self.alturas = {H_TXT_GEN: h_gen, H_TXT_TITULO: float(t.get("altura_titulo", H_TXT_TITULO)), H_TXT_ACERO: h_gen * H_TXT_ACERO / H_TXT_GEN}
         k = estilos.get("cotas") or {}
         if k:
             self.cota_altura = float(k.get("altura_texto", self.cota_altura))
             self.cota_flecha = float(k.get("marca_oblicua", self.cota_flecha))
+
+    @property
+    def h_cota(self) -> float:
+        """Altura del texto de la cota que se dibuja (la de los elementos, 3/4 de la del estilo)."""
+        return self.cota_altura * (H_TXT_ACERO / H_TXT_DIM if self.cotas_detalle else 1.0)
 
     def _c(self, nombre):
         """Nombre real de la capa en el dibujo."""
@@ -438,6 +480,30 @@ class GeneradorPlanoAutoCAD:
             set_prop_seguro(l, 'LinetypeScale', float(lt_scale))
         return l
 
+    def polilinea(self, puntos, capa=LAY_CONCRETO, cerrada=False, lt=None, lt_scale=None):
+        """Polilínea (LWPOLYLINE) por los puntos dados, abierta o cerrada: un contorno es una sola entidad, que se edita
+        como tal en AutoCAD. Con un tipo de línea segmentado, el patrón sigue de corrido por los vértices (PLINEGEN)."""
+        if len(puntos) < 2:
+            return None
+        if len(puntos) == 2 and not cerrada:
+            return self.linea(puntos[0][0], puntos[0][1], puntos[1][0], puntos[1][1], capa, lt=lt, lt_scale=lt_scale)
+        self.activar_capa(capa)
+        planos = [float(q) for p in puntos for q in p[:2]]
+        pl = safe_com(lambda: self.ms.AddLightWeightPolyline(
+            win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, planos)))
+        if pl is None:
+            return None
+        if cerrada:
+            set_prop_seguro(pl, 'Closed', True)
+        set_prop_seguro(pl, 'Layer', self._c(capa))
+        self._colorear(pl)
+        if lt is not None:
+            set_prop_seguro(pl, 'Linetype', lt)
+        if lt_scale is not None:
+            set_prop_seguro(pl, 'LinetypeScale', float(lt_scale))
+        set_prop_seguro(pl, 'LinetypeGeneration', True)
+        return pl
+
     def rectangulo(self, x, y, ancho, alto, capa=LAY_CONCRETO, lt="Continuous"):
         """Dibuja un rectángulo cerrado mediante 4 líneas con tipo de línea específico."""
         self.linea(x, y, x + ancho, y, capa, lt=lt)
@@ -479,6 +545,30 @@ class GeneradorPlanoAutoCAD:
             safe_com(lambda: pl.SetBulge(i, math.tan(math.pi / 8)))
         return pl
 
+    def achurado_patron(self, contornos: Sequence[Sequence[Tuple[float, float]]], patron: str, escala: float,
+                        angulo: float = 0.0, capa: str = LAY_ACHURADO) -> None:
+        """HATCH nativo con un patrón de acadiso.pat (EARTH, ANSI31, AR-CONC, GRAVEL…) sobre uno o más contornos, sin
+        polilínea de borde. En el DXF en memoria va directo (ezdxf); en AutoCAD en vivo, con un borde temporal."""
+        bucles = [[(float(x), float(y)) for x, y in c] for c in contornos if len(c) >= 3]
+        if not bucles:
+            return
+        if isinstance(self.doc, DocumentoDXF):
+            self.doc.achurado_patron(bucles, patron, escala, angulo, self._c(capa))
+            return
+        try:
+            bordes = [self.polilinea_cerrada(c, capa) for c in bucles]
+            hatch = self.ms.AddHatch(1, patron, True)
+            set_prop_seguro(hatch, 'Layer', self._c(capa))
+            set_prop_seguro(hatch, 'PatternScale', escala)
+            set_prop_seguro(hatch, 'PatternAngle', math.radians(angulo))
+            for b in bordes:
+                hatch.AppendOuterLoop(win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [b]))
+            hatch.Evaluate()
+            for b in bordes:
+                safe_com(lambda: b.Delete())
+        except Exception:
+            pass
+
     def achurado_cerrado(self, puntos, capa_borde=LAY_CONCRETO, capa=LAY_ACHURADO, escala=0.025):
         """Contorno cerrado (polilínea) con achurado ANSI31 a 45°, para elementos cortados."""
         borde = self.polilinea_cerrada(puntos, capa_borde)
@@ -495,8 +585,9 @@ class GeneradorPlanoAutoCAD:
         return borde
 
     def linea_rotura_columna(self, x_s, y, w, capa=LAY_CONCRETO):
-        """Dibuja la línea de rotura arquitectónica de columna con zigzag central."""
-        dx = w * 0.12
+        """Dibuja la línea de rotura arquitectónica de columna con zigzag central. El quiebre tiene el mismo tamaño en una
+        columna angosta que en una placa larga (no se estira con el ancho)."""
+        dx = min(w * 0.12, 0.072)
         h_z = 0.035
         xc = x_s + w / 2.0
         self.linea(x_s - 0.02, y, xc - dx, y, capa)
@@ -567,7 +658,7 @@ class GeneradorPlanoAutoCAD:
             dim = self.ms.AddDimRotated(p1, p2, p_line, rot_rad)
             set_prop_seguro(dim, 'Layer', self._c(LAY_COTAS))
             set_prop_seguro(dim, 'TextStyle', self.estilo_texto)
-            set_prop_seguro(dim, 'TextHeight', self.cota_altura)
+            set_prop_seguro(dim, 'TextHeight', self.h_cota)
             set_prop_seguro(dim, 'Arrowhead1Type', 3)  # acArrowArchTick (Tick a 45°)
             set_prop_seguro(dim, 'Arrowhead2Type', 3)  # acArrowArchTick
             set_prop_seguro(dim, 'ArrowheadSize', self.cota_flecha)
@@ -601,8 +692,8 @@ class GeneradorPlanoAutoCAD:
                 self.linea(x2, y_p_start, x2, y_p_end, LAY_COTAS)
                 self.linea(x1 - tk, y_cota - tk, x1 + tk, y_cota + tk, LAY_COTAS)
                 self.linea(x2 - tk, y_cota - tk, x2 + tk, y_cota + tk, LAY_COTAS)
-                y_t = y_cota - 0.010 - H_TXT_DIM if text_below else (y_cota + 0.010 if is_above else y_cota - 0.010 - H_TXT_DIM)
-                self.draw_text_compact(str_texto, (x1 + x2) / 2.0, y_t, lay=LAY_TEXTO_GEN, h_text=H_TXT_DIM, align="center")
+                y_t = y_cota - 0.010 - self.h_cota if text_below else (y_cota + 0.010 if is_above else y_cota - 0.010 - self.h_cota)
+                self.draw_text_compact(str_texto, (x1 + x2) / 2.0, y_t, lay=LAY_TEXTO_GEN, h_text=self.h_cota, align="center")
             else:
                 x_cota = y_cota
                 self.linea(x_cota, y1, x_cota, y2, LAY_COTAS)
@@ -614,7 +705,59 @@ class GeneradorPlanoAutoCAD:
                 self.linea(x_cota - tk, y2 - tk, x_cota + tk, y2 + tk, LAY_COTAS)
                 x_t = x_cota + 0.015 if is_right else x_cota - 0.015
                 align_t = "left" if is_right else "right"
-                self.draw_text_compact(str_texto, x_t, (y1 + y2) / 2.0 - (H_TXT_DIM / 2.0), lay=LAY_TEXTO_GEN, h_text=H_TXT_DIM, align=align_t)
+                self.draw_text_compact(str_texto, x_t, (y1 + y2) / 2.0 - (self.h_cota / 2.0), lay=LAY_TEXTO_GEN, h_text=self.h_cota, align=align_t)
+            return None
+
+    def cota_alineada_cad(self, p1, p2, sep=0.0, texto_override=None, texto_en=None):
+        """Cota nativa alineada de ``p1`` a ``p2`` (garganta y anclajes de una rampa), con el mismo estilo que
+        ``cota_lineal_cad``: su línea a ``sep`` m a la izquierda de p1→p2 (negativo: a la derecha; 0: sobre el segmento),
+        patas cortas hacia lo acotado y el texto sobre la línea, leído de izquierda a derecha. ``texto_en``: centro del
+        texto, en la prolongación de la línea (una medida corta dentro del concreto)."""
+        self.activar_capa(LAY_COTAS)
+        (x1, y1), (x2, y2) = p1, p2
+        largo = math.hypot(x2 - x1, y2 - y1)
+        if largo < 1e-6:
+            return None
+        ux, uy = (x2 - x1) / largo, (y2 - y1) / largo
+        nx, ny = -uy, ux
+        a, b = (x1 + nx * sep, y1 + ny * sep), (x2 + nx * sep, y2 + ny * sep)
+        if ux < -1e-9 or (abs(ux) <= 1e-9 and uy < 0):          # siempre de izquierda a derecha (o de abajo arriba)
+            a, b, ux, uy = b, a, -ux, -uy
+        nx2, ny2 = -uy, ux                                       # normal de la línea ya orientada: de ese lado va el texto
+        lado = -1.0 if sep == 0 else (math.copysign(1.0, -(nx * sep) * nx2 - (ny * sep) * ny2))
+        pata = 0.040
+        d1, d2 = (a[0] + nx2 * lado * pata, a[1] + ny2 * lado * pata), (b[0] + nx2 * lado * pata, b[1] + ny2 * lado * pata)
+        medio = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+        texto = str(texto_override) if texto_override is not None else formatear_cota(largo)
+        try:
+            dim = self.ms.AddDimRotated(pt3d(*d1), pt3d(*d2), pt3d(*medio), math.atan2(uy, ux))
+            set_prop_seguro(dim, 'Layer', self._c(LAY_COTAS))
+            set_prop_seguro(dim, 'TextStyle', self.estilo_texto)
+            set_prop_seguro(dim, 'TextHeight', self.h_cota)
+            set_prop_seguro(dim, 'Arrowhead1Type', 3)
+            set_prop_seguro(dim, 'Arrowhead2Type', 3)
+            set_prop_seguro(dim, 'ArrowheadSize', self.cota_flecha)
+            color_lineas, color_texto = self._color_capa(LAY_COTAS, 3), self._color_capa(LAY_TEXTO_COTA, 1)
+            set_prop_seguro(dim, 'DimensionLineColor', color_lineas)
+            set_prop_seguro(dim, 'ExtensionLineColor', color_lineas)
+            set_prop_seguro(dim, 'TextColor', color_texto)
+            set_prop_seguro(dim, 'TextGap', 0.008)
+            set_prop_seguro(dim, 'ExtensionLineOffset', 0.0)
+            set_prop_seguro(dim, 'ExtensionLineExtend', 0.025)
+            set_prop_seguro(dim, 'TextOverride', texto)
+            if texto_en is not None:
+                set_prop_seguro(dim, 'TextPosition', pt3d(texto_en[0], texto_en[1], 0.0))
+            dim.Update()
+            return dim
+        except Exception:
+            # Respaldo gráfico: línea, patas, marcas y el texto girado
+            tk = 0.025
+            self.linea(a[0], a[1], b[0], b[1], LAY_COTAS)
+            for q in (a, b):
+                self.linea(q[0] + nx2 * lado * pata, q[1] + ny2 * lado * pata, q[0] - nx2 * lado * 0.025, q[1] - ny2 * lado * 0.025, LAY_COTAS)
+                self.linea(q[0] - tk, q[1] - tk, q[0] + tk, q[1] + tk, LAY_COTAS)
+            self.draw_text_compact(texto, medio[0] + nx2 * 0.012, medio[1] + ny2 * 0.012, lay=LAY_TEXTO_GEN, h_text=self.h_cota,
+                                   align="center", rot_deg=math.degrees(math.atan2(uy, ux)))
             return None
 
     def cota_vertical_cad(self, y1, y2, x_cota, x_obj=None, texto_override=None, text_right=False):
@@ -635,50 +778,25 @@ class GeneradorPlanoAutoCAD:
         self.cota_lineal_cad(x0, y0, x0 + ancho, y0, y0 - 0.12 - desfase_abajo, texto_override=formatear_cota(ancho), text_below=True)
         self.cota_vertical_cad(y0, y0 + alto, x_cota + desfase_der, x_obj=x0 + ancho, texto_override=formatear_cota(alto), text_right=True)
 
-    def dibujar_icono_estribo(self, x_c, y_c, s=0.022):
-        """Dibuja el pequeño ícono rectangular de estribo con gancho sísmico interno."""
-        x1 = x_c - s / 2.0
-        y1 = y_c - s / 2.0
-        self.rectangulo(x1, y1, s, s, LAY_TEXTO_GEN, lt="Continuous")
-        hk = s * 0.40
-        self.linea(x1 + s * 0.20, y1 + s, x1 + s * 0.20 + hk, y1 + s - hk, LAY_TEXTO_GEN, lt="Continuous")
+    def texto_rotulo_estribos(self, diam_str, cant_conf, s_conf, s_resto, s1=0.05, suffix="c/ext.", n_trans=0, s_trans=0.0,
+                              n_resto=0):
+        """Distribución del rótulo de estribos: «%%C3/8":1@.05,5@.10,rto@.20 c/ext.» (con transición:
+        «%%C3/8":1@.05,5@.10,4@.175,rto@.25 c/ext.»); el mismo formato en todos los planos. ``n_resto`` > 0: el resto
+        tiene cantidad fija («6@.20» en lugar de «rto@.20»)."""
+        d_clean = str(diam_str).replace('Ø', '').replace('ø', '').replace('"', '').replace('%%C', '').replace('%%c', '').strip()
+        trans = f"{n_trans}@{formatear_cota(s_trans)}," if n_trans > 0 else ""
+        conf = f"{cant_conf}@{formatear_cota(s_conf)}," if cant_conf > 0 else ""
+        resto = f"{n_resto}" if n_resto > 0 else "rto"
+        return f'%%C{d_clean}":1@{formatear_cota(s1)},{conf}{trans}{resto}@{formatear_cota(s_resto)} {suffix}'
 
-    def dibujar_rotulo_estribos(self, x_c, y_c, diam_str, cant_conf, s_conf, s_resto, s1=0.05, suffix="C/EXT.", n_estribos=1,
+    def dibujar_rotulo_estribos(self, x_c, y_c, diam_str, cant_conf, s_conf, s_resto, s1=0.05, suffix="c/ext.", n_estribos=1,
                                 n_trans=0, s_trans=0.0):
         """
-        Dibuja el rótulo de distribución de estribos con ícono cuadrado centrado exactamente:
-        Ejemplo exacto: 1 [icono] %%C3/8":1@.05,5@.10,RTO.@.20 C/EXT.
-        Con transición: %%C3/8":1@.05,5@.10,4@.175,RTO.@.25 C/EXT.
+        Rótulo de estribos «1□%%C3/8":1@.05,5@.10,RTO.@.20 C/EXT.» centrado en x_c con su línea base en y_c, armado por
+        el compositor común (rotulo_armado: el □ del tamaño de la letra y los textos medidos con su ancho real).
         """
-        d_clean = str(diam_str).replace('Ø', '').replace('ø', '').replace('"', '').replace('%%C', '').replace('%%c', '').strip()
-        str_s1 = formatear_cota(s1)
-        str_sc = formatear_cota(s_conf)
-        str_sr = formatear_cota(s_resto)
-
-        str_n = f"{n_estribos}"
-        trans = f"{n_trans}@{formatear_cota(s_trans)}," if n_trans > 0 else ""
-        if cant_conf > 0:
-            str_det = f'%%C{d_clean}":1@{str_s1},{cant_conf}@{str_sc},{trans}RTO.@{str_sr} {suffix}'
-        else:
-            str_det = f'%%C{d_clean}":1@{str_s1},{trans}RTO.@{str_sr} {suffix}'
-
-        # Dimensiones para ensamble perfecto centrado
-        w_icono = 0.022
-        w_num = len(str_n) * 0.038
-        gap = 0.016
-        chars_visibles = len(str_det.replace('%%C', 'O'))
-        w_det = chars_visibles * 0.032
-        L_tot = w_num + gap + w_icono + gap + w_det
-
-        x_start = x_c - (L_tot / 2.0)
-        # 1. Número de ramas a la izquierda
-        self.draw_text_compact(str_n, x_start, y_c, lay=LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="left")
-        # 2. Ícono de estribo
-        x_ic = x_start + w_num + gap + (w_icono / 2.0)
-        self.dibujar_icono_estribo(x_ic, y_c + 0.005, s=w_icono)
-        # 3. Detalle de distribución
-        x_det = x_start + w_num + gap + w_icono + gap
-        self.draw_text_compact(str_det, x_det, y_c, lay=LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="left")
+        texto = self.texto_rotulo_estribos(diam_str, cant_conf, s_conf, s_resto, s1, suffix, n_trans, s_trans)
+        return dibujar_rotulo(self, [f"{n_estribos}", ESTRIBO, texto], x_c, y_c, LAY_TEXTO_GEN, H_TXT_ACERO, "centro")
 
     def linea_estribo(self, x, y1, y2):
         """Dibuja una línea de estribo en elevación con el tipo de línea de su capa."""
@@ -898,13 +1016,13 @@ class GeneradorPlanoAutoCAD:
         txt_i_cen  = armadura.get('txt_inf_ad_cen', '')
 
         # Acero superior e inferior continuo
-        self.draw_text_compact(txt_s_cont, x0 + L / 2.0, y_top + 0.070, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
-        self.draw_text_compact(txt_i_cont, x0 + L / 2.0, y_bot_beam - 0.070, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+        self.draw_text_compact(txt_s_cont, x0 + L / 2.0, y_top + 0.070, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
+        self.draw_text_compact(txt_i_cont, x0 + L / 2.0, y_bot_beam - 0.070, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
 
         # Balancín inferior centro
         if b_inf_cent > 0 and txt_i_cen and txt_i_cen not in ('-', 'None'):
             self.draw_text_compact(txt_i_cen, x0 + L / 2.0, y_bot_beam + rec + off_bar + 0.035,
-                                   LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                                   LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
 
         def _rotular_y_acotar_cad(grupos, lado, es_sup, y_dim):
             if not grupos:
@@ -917,11 +1035,11 @@ class GeneradorPlanoAutoCAD:
                 y_t0 = (y_top - rec - off_bar - 0.045) if es_sup else (y_bot_beam + rec + off_bar + 0.035)
                 if lado == 'izq':
                     if t0 and t0 not in ('-', 'None'):
-                        self.draw_text_compact(t0, x0 + L1 / 2.0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t0, x0 + L1 / 2.0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     self.cota_lineal_cad(x0, y_ref, x0 + L1, y_ref, y_dim)
                 else:
                     if t0 and t0 not in ('-', 'None'):
-                        self.draw_text_compact(t0, x0 + L - L1 / 2.0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t0, x0 + L - L1 / 2.0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     self.cota_lineal_cad(x0 + L - L1, y_ref, x0 + L, y_ref, y_dim)
             else:
                 g0, g1 = grupos[0], grupos[1]
@@ -934,9 +1052,9 @@ class GeneradorPlanoAutoCAD:
                     x_t0 = x0 + L2 + dL / 2.0
                     x_t1 = x0 + min(L2 / 2.0, max(0.22, (L2 + dL / 2.0) - 0.42))
                     if t1 and t1 not in ('-', 'None'):
-                        self.draw_text_compact(t1, x_t1, y_t1, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t1, x_t1, y_t1, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     if t0 and t0 not in ('-', 'None'):
-                        self.draw_text_compact(t0, x_t0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t0, x_t0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     self.cota_lineal_cad(x0, y_ref, x0 + L2, y_ref, y_dim)
                     if dL > 0.02:
                         self.cota_lineal_cad(x0 + L2, y_ref, x0 + L1, y_ref, y_dim)
@@ -944,9 +1062,9 @@ class GeneradorPlanoAutoCAD:
                     x_t0 = x0 + L - (L2 + dL / 2.0)
                     x_t1 = x0 + L - min(L2 / 2.0, max(0.22, (L2 + dL / 2.0) - 0.42))
                     if t1 and t1 not in ('-', 'None'):
-                        self.draw_text_compact(t1, x_t1, y_t1, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t1, x_t1, y_t1, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     if t0 and t0 not in ('-', 'None'):
-                        self.draw_text_compact(t0, x_t0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+                        self.draw_text_compact(t0, x_t0, y_t0, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
                     if dL > 0.02:
                         self.cota_lineal_cad(x0 + L - L1, y_ref, x0 + L - L2, y_ref, y_dim)
                     self.cota_lineal_cad(x0 + L - L2, y_ref, x0 + L, y_ref, y_dim)
@@ -974,7 +1092,7 @@ class GeneradorPlanoAutoCAD:
         # Rótulo de estribos: centrado JUSTO ENCIMA de la línea de cota de luz libre
         nom_est = estribos.get('nom_est', '3/8"')
         y_rotulo_est = y_cota_bottom + 0.10
-        self.dibujar_rotulo_estribos(x0 + L / 2.0, y_rotulo_est, nom_est, cant_conf, s_conf, s_resto, s1=s1, suffix="C/EXT.")
+        self.dibujar_rotulo_estribos(x0 + L / 2.0, y_rotulo_est, nom_est, cant_conf, s_conf, s_resto, s1=s1, suffix="c/ext.")
 
         # Línea de cota horizontal continua con números situados DEBAJO (text_below=True):
         # Cota Columna Izquierda (.30 / .50)
@@ -1079,9 +1197,9 @@ class GeneradorPlanoAutoCAD:
         txt_sup = armadura_sec.get('txt_sup', '')
         txt_inf = armadura_sec.get('txt_inf', '')
         if txt_sup and txt_sup not in ('-', 'None'):
-            self.draw_text_compact(txt_sup, x_pos + b / 2.0, y_pos + h + 0.055, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+            self.draw_text_compact(txt_sup, x_pos + b / 2.0, y_pos + h + 0.055, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
         if txt_inf and txt_inf not in ('-', 'None'):
-            self.draw_text_compact(txt_inf, x_pos + b / 2.0, y_pos - 0.055, LAY_TEXTO_GEN, h_text=H_TXT_GEN, align="center")
+            self.draw_text_compact(txt_inf, x_pos + b / 2.0, y_pos - 0.055, LAY_TEXTO_GEN, h_text=H_TXT_ACERO, align="center")
 
         # 5. Cotas exteriores (Nativas de patas cortas sin cruces)
         y_dim_b = y_pos - 0.16

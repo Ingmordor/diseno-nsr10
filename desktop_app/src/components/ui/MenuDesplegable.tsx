@@ -44,7 +44,7 @@ export function ListaMenu({ items, onElegir, className = "" }: { items: ItemMenu
           <div key={k} className="my-1 h-px bg-[var(--sb-border)]" />
         ) : (
           <button key={k} type="button" disabled={it.deshabilitado}
-                  className="flex h-[22px] w-full items-center gap-2 px-2 text-left text-[11px] hover:bg-[var(--sb-hover-ui)] disabled:opacity-40"
+                  className="flex h-[var(--sb-alto-opcion-menu)] w-full items-center gap-2 px-2 text-left text-[11px] hover:bg-[var(--sb-hover-ui)] disabled:opacity-40"
                   onClick={() => { onElegir(); it.accion(); }}>
             <span className="w-3">{it.marcado ? <Check size={11} /> : null}</span>
             <span className="flex-1 whitespace-nowrap pr-2">{it.etiqueta}</span>

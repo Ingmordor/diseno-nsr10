@@ -1,30 +1,44 @@
 // Planta de la base (diseño de cimentación): solo se ve con «Diseño: Cimentación». Columnas y muros que arrancan en la
-// base, ejes del proyecto sobre una cuadrícula suave, y las herramientas para modelar zapatas y vigas de cimentación,
-// con captura de puntos (centro, esquinas y caras de columnas, bordes de zapatas, cruces de ejes) y líneas guía.
+// base, ejes del proyecto con sus cotas (como las demás plantas), y las herramientas para modelar zapatas y vigas de
+// cimentación, con captura de puntos (centro, esquinas y caras de columnas, bordes de zapatas, cruces de ejes) y líneas guía.
 // La cinta inferior lleva Proponer, Verificar y Optimizar (motor de cimentación) y «Mostrar» los resultados como ETABS;
 // el análisis corre solo con esos botones: si la geometría cambia, el resultado queda «Sin verificar».
 
+import { EjesPlanta, K_PLANTA, TXT_NOMBRE, useTamAnotacion } from "./EjesPlanta";
+import { teclaParaVista } from "../modals/VentanaModal";
 import * as d3 from "d3";
-import { Loader2, MousePointer2, RectangleHorizontal, Square, Trash2, Waypoints } from "lucide-react";
+import { Loader2, MousePointer2, Trash2 } from "lucide-react";
+import { IcoCimientoCorrido, IcoVigaCim, IcoZapataAislada, IcoZapataRect } from "../ui/Iconos";
+import { ejeMuro, huellaCimiento, JUNTA_LINDERO } from "../../lib/cimientoAlb";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ajustarCursor, baseEdificio, clasificarZapata, columnasBase, lineasGuia, murosBase, piezasVigaCimentacion, poligonoCaja,
+  ajustarCursor, baseEdificio, clasificarZapata, columnasBase, huellaMuro, lineasGuia, murosBase, nudoPlacaEn, piezasVigaCimentacion, poligonoCaja,
   puntosCaptura, zapataEnPunto, zapataParaColumna, type Caja, type Guia, type PuntoCaptura,
 } from "../../lib/cimentacion";
-import { extensionPlanta, fmt2 } from "../../lib/geometria";
-import { extensionZoom, sinAutoscroll } from "../../lib/zoomSeguro";
+import { extensionPlanta, fmt2, nombreCombo, repartirBordes, trazoMurosUnidos, unirMuros } from "../../lib/geometria";
+import { extensionZoom, seguirCentro, sinAutoscroll } from "../../lib/zoomSeguro";
 import {
-  NOMBRE_MOSTRAR, NOMBRE_TIPO_ZAPATA, resultadoVigente, useCimentacionStore, zapataEn, type AccionMotor, type HerramientaCim, type MostrarCim,
-  type TipoZapata, type VigaCimentacion, type Zapata,
+  NOMBRE_MOSTRAR, NOMBRE_TIPO_ZAPATA, resultadoVigente, useCimentacionStore, vistaCim, zapataEn, type AccionMotor, type HerramientaCim, type MostrarCim,
+  type ExtremoVigaCim, type TipoZapata, type VigaCimentacion, type Zapata,
 } from "../../store/useCimentacionStore";
+import { useVistaPanel, ventanaActiva } from "../../store/vistaPanel";
 import type { ResultadoCimentacion } from "../../types/cimentacionDTO";
+import type { OffsetApoyo, Placa } from "../../types/beamDTO";
 import { CapaResultados, LeyendaResultados, RotulosResultados } from "./ResultadosBase";
 import { BotonVistaAutocad, VistaPlanoMuro } from "./VistaPlanoMuro";
-import { FONDO_AUTOCAD, setVistaAutocadFiel, tintaAutocad, useVistaAutocadFiel } from "../../lib/estiloAutocad";
-import { planoCimentacionDe } from "../../lib/planoCimentacion";
+import { FONDO_AUTOCAD, estilosActivos, tintaAutocad, useVistaAutocadFiel } from "../../lib/estiloAutocad";
+import { planoCimentacionDe, type HojaPlano } from "../../lib/planoCimentacion";
+import { ejesConPortico, planoPortico } from "../../lib/planoPortico";
+import { backend } from "../../api/backend";
 import { useBeamStore } from "../../store/useBeamStore";
+import { useColumnStore } from "../../store/useColumnStore";
+import { firmaAlbanileria, idsConfinamiento, resultadoVigente as albanileriaVigente, useAlbanileriaStore } from "../../store/useAlbanileriaStore";
+import { disenarColumnas } from "../layout/MenuYToolbar";
+import { usaAlbanileria, reglaMuroAlb, reglaMuroAlbDiseno } from "../../lib/sistemaProyecto";
+import { AvisoArmado } from "../ui/AvisoArmado";
+import { anchoTexto } from "./AlzadoEstribos";
 
-const K = 40;                      // px por metro a zoom 1 (como la planta)
+const K = K_PLANTA;               // px por metro a zoom 1, el de todas las plantas
 const X = (x: number) => x * K;
 const Y = (y: number) => -y * K;
 const pts = (p: [number, number][]) => p.map(([x, y]) => `${X(x)},${Y(y)}`).join(" ");
@@ -39,35 +53,132 @@ type Arrastre =
 interface Cursor { x: number; y: number; punto: PuntoCaptura | null; guias: Guia[] }
 
 
+const SIN_OFFSETS: Record<string, OffsetApoyo> = {};
+
+type LugarNombre = "dentro_sup" | "dentro_inf" | "fuera_sup" | "fuera_inf";
+const areaComun = (a: Caja, b: Caja) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)) * Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+const cajaPuntos = (p: [number, number][]): Caja => ({
+  x0: Math.min(...p.map((q) => q[0])), y0: Math.min(...p.map((q) => q[1])), x1: Math.max(...p.map((q) => q[0])), y1: Math.max(...p.map((q) => q[1])),
+});
+
+/**
+ * Lugar del nombre de la zapata: su esquina superior izquierda, por dentro, como siempre. Si ahí cae una columna o placa
+ * (zapata de lindero o esquinera con el apoyo arriba), el nombre la taparía: va al lugar con menos encima, la esquina
+ * inferior (solo sin resultados: con ellos, la mitad inferior lleva sus rótulos) o por fuera, sobre el borde superior o
+ * bajo el inferior, como el nombre de la zapata en el plano. `ancho` y `alto`: los del texto (m).
+ */
+function lugarNombreZapata(z: Zapata, ancho: number, alto: number, apoyos: Caja[], nombres: Caja[], otras: Caja[], conResultados: boolean): LugarNombre {
+  const w = 0.06 + ancho, h = 1.25 * alto;
+  const caja: Record<LugarNombre, Caja> = {
+    dentro_sup: { x0: z.x0, y0: z.y1 - h, x1: z.x0 + w, y1: z.y1 }, dentro_inf: { x0: z.x0, y0: z.y0, x1: z.x0 + w, y1: z.y0 + h },
+    fuera_sup: { x0: z.x0, y0: z.y1, x1: z.x0 + w, y1: z.y1 + h }, fuera_inf: { x0: z.x0, y0: z.y0 - h, x1: z.x0 + w, y1: z.y0 },
+  };
+  if (!apoyos.some((a) => areaComun(a, caja.dentro_sup) > 0)) return "dentro_sup";
+  const encima = (l: LugarNombre) => 25 * [...apoyos, ...nombres].reduce((s, a) => s + areaComun(a, caja[l]), 0) + otras.reduce((s, a) => s + areaComun(a, caja[l]), 0);
+  const lugares: LugarNombre[] = conResultados ? ["fuera_sup", "fuera_inf"] : ["dentro_inf", "fuera_sup", "fuera_inf"];
+  return lugares.reduce((m, l) => (encima(l) < encima(m) - 1e-9 ? l : m));
+}
+
 export function PlantaBase() {
   const svgRef = useRef<SVGSVGElement>(null);
   const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const [t, setT] = useState<d3.ZoomTransform>(d3.zoomIdentity);
-  const encuadrado = useRef(false);
-  const ed = useBeamStore((s) => s.edificio);
-  const offsets = useBeamStore((s) => s.offsetsApoyos);
+  const movida = useRef(false);   // el usuario acercó o desplazó la vista desde el último encuadre
+  const edPrincipal = useBeamStore((s) => s.edificio);
+  const offsetsPrincipal = useBeamStore((s) => s.offsetsApoyos);
+  const { id: vista, vis } = useVistaPanel();
   const cim = useCimentacionStore();
-  const { zapatas, vigas, herramienta, seleccion, setHerramienta, seleccionar, agregarZapata, actualizarZapata, agregarViga, quitar } = cim;
+  // La base de la cimentación: el modelo de ETABS importado para ella (muros discretizados) o, si no hay, el principal.
+  // Sus columnas no tienen los movimientos hechos en la app sobre el principal
+  const ed = cim.edificioCim ?? edPrincipal;
+  const offsets = cim.edificioCim ? SIN_OFFSETS : offsetsPrincipal;
+  // Lo que muestra esta ventana: cada una el suyo, del mismo modelo y resultado
+  const { mostrar, comboPresion, ejePortico: ejeVista, fiel: fielVista } = vistaCim(cim, vista);
+  // Solo «Modelo» se edita (zapatas, vigas, dimensiones): las demás vistas muestran resultados, como en losas, y no tienen
+  // herramienta ni selección (son de la ventana que está en «Modelo»)
+  const editable = mostrar === "modelo";
+  const herramienta: HerramientaCim = editable ? cim.herramienta : "seleccionar", seleccion = editable ? cim.seleccion : null;
+  const { zapatas, vigas, setHerramienta, seleccionar, agregarZapata, actualizarZapata, agregarViga, quitar } = cim;
   const setMensaje = useBeamStore((s) => s.setMensaje);
   const abrirZapata = useBeamStore((s) => s.abrirZapata);
+  const abrirModal = useBeamStore((s) => s.abrirModal);
   const vigente = resultadoVigente(cim);
   const res = vigente ? cim.resultado : null;
-  // «Mostrar: Plano»: exactamente lo que se dibuja en AutoCAD (sin cuadrícula ni ayudas de vista)
-  const fiel = useVistaAutocadFiel();
+  // «Mostrar: Plano»: exactamente lo que se dibuja en AutoCAD (sin ayudas de vista)
+  const general = useVistaAutocadFiel(), fiel = fielVista ?? general;
   const tinta = useMemo(() => tintaAutocad(), [fiel]);   // eslint-disable-line react-hooks/exhaustive-deps
-  const planoCad = useMemo(() => (ed && res && cim.mostrar === "plano"
-    ? planoCimentacionDe(ed, offsets, { zapatas, vigas, resultado: res, config: cim.config, vigente: true }) : null),
-  [ed, offsets, zapatas, vigas, res, cim.mostrar, cim.config]);
+  // Albañilería: con su diseño vigente, la planta lleva los cimientos corridos y sobrecimientos de sus muros
+  const albStore = useAlbanileriaStore();
+  const conAlbanileria = useBeamStore((s) => usaAlbanileria(s.config));
+  const sistemas = useBeamStore((s) => `${s.config.sistema_x}|${s.config.sistema_y}`), colorArea = useBeamStore((s) => s.colorArea);
+  const alb = conAlbanileria ? albanileriaVigente(albStore) : null;
+  // Los cimientos corridos y sobrecimientos salen del diseño de albañilería: si no está vigente (no se diseñó en esta
+  // sesión o cambió el modelo), se diseña una vez para esta firma; sin él la planta quedaría sin cimientos
+  const intentoAlb = useRef<string | null>(null);
+  useEffect(() => {
+    if (!conAlbanileria || alb || albStore.calculando || !ed) return;
+    const firma = firmaAlbanileria(albStore);
+    if (intentoAlb.current === firma) return;
+    intentoAlb.current = firma;
+    // Si el motor falla, se dice (la cimentación sigue: sin cimientos corridos hasta que se diseñe la albañilería)
+    void albStore.disenar().catch((e: unknown) => useBeamStore.getState().setMensaje(`No se pudo diseñar la albañilería: ${e instanceof Error ? e.message : String(e)}`));
+  }, [conAlbanileria, alb, albStore, ed]);
+  const cimientos = useMemo(() => (alb?.muros ?? []).filter((m) => m.material === "albanileria" && m.cimiento), [alb]);
+  const hoja = useMemo(() => (ed && (res || cimientos.length) && mostrar === "plano"
+    ? planoCimentacionDe(ed, offsets, { zapatas, vigas, resultado: res, config: cim.config, vigente: !!res }, alb, reglaMuroAlb(useBeamStore.getState().config, colorArea), albStore.linderos) : null),
+  [ed, offsets, zapatas, vigas, res, mostrar, cim.config, alb, cimientos, sistemas, colorArea, albStore.linderos]);
+  // «Mostrar: Pórtico»: la elevación del eje elegido, de la cimentación (si está verificada) al techo
+  const disenos = useBeamStore((s) => s.disenos), ediciones = useBeamStore((s) => s.ediciones), edEstribos = useBeamStore((s) => s.edicionesEstribos);
+  const montajeApagado = useBeamStore((s) => s.montajeApagado);
+  const armadoColumnas = useColumnStore((s) => s.armado3d);
+  const ejesPortico = useMemo(() => (ed ? ejesConPortico(ed) : []), [ed]);
+  const ejePortico = ejeVista && ejesPortico.includes(ejeVista) ? ejeVista : ejesPortico[0] ?? null;
+  const rPortico = useMemo(() => (ed && mostrar === "portico" && ejePortico
+    ? planoPortico({ ed: edPrincipal ?? ed, eje: ejePortico, disenos, ediciones, edicionesEstribos: edEstribos, montajeApagado, offsets, columnas: armadoColumnas,
+      cim: res ? { zapatas, vigas, resultado: res, config: cim.config, edificioCim: cim.edificioCim } : null, alb }) : null),
+  [ed, mostrar, ejePortico, disenos, ediciones, edEstribos, montajeApagado, offsets, armadoColumnas, res, zapatas, vigas, cim.config, alb]);
+  const portico = useMemo((): HojaPlano | null => (rPortico ? { planos: [rPortico.plano], avisos: rPortico.avisos } : null), [rPortico]);
+  // Sin el diseño completo de sus vigas o columnas el pórtico sale sin armado: el mismo aviso de la vista 3D
+  const ocupadoVigas = useBeamStore((s) => s.ocupado), ocupadoColumnas = useColumnStore((s) => s.ocupado);
+  const faltaVigas = rPortico ? rPortico.vigas.filter((k) => !disenos[k]).length : 0;
+  // Las columnas de confinamiento de albañilería las diseña E.070: no cuentan en el aviso
+  const columnasPortico = rPortico ? rPortico.columnas.filter((k) => !idsConfinamiento().has(k)) : [];
+  const faltaColumnas = columnasPortico.filter((k) => !armadoColumnas[k]).length;
+  const planoCad = mostrar === "portico" ? portico : hoja;
+  const enviarPortico = async () => {
+    if (!portico) return;
+    setMensaje(`Dibujando el pórtico del eje ${ejePortico} en AutoCAD: haga clic en el punto de inserción…`);
+    const r = await backend.enviarAutocadCimentacion(portico.planos, estilosActivos(), "portico");
+    setMensaje(r.mensaje + (portico.avisos.length ? ` Revise: ${portico.avisos.join("; ")}.` : ""));
+  };
   const herrRef = useRef(herramienta);
   herrRef.current = herramienta;
+  const editableRef = useRef(editable);
+  editableRef.current = editable;
+  const [menuZapata, setMenuZapata] = useState<{ id: string; px: number; py: number } | null>(null);
 
   const columnas = useMemo(() => (ed ? columnasBase(ed, offsets) : []), [ed, offsets]);
   const muros = useMemo(() => (ed ? murosBase(ed) : []), [ed]);
+  const murosUnidos = useMemo(() => unirMuros(muros), [muros]);
+  const placas = useMemo(() => muros.filter((p) => p.material !== "albanileria"), [muros]);   // las que apoyan en zapatas
   const base = useMemo(() => (ed ? baseEdificio(ed) : { nivel: null, z: 0 }), [ed]);
+  // Vigas de cimentación (cortadas en las caras de columnas y zapatas) y cimientos corridos (centrados o en el lindero)
+  const piezasVigas = useMemo(() => vigas.map((v) => ({ v, piezas: piezasVigaCimentacion(v, columnas, zapatas, placas) })), [vigas, columnas, zapatas, placas]);
+  const huellasCim = useMemo(() => cimientos.map((m) => ({ m, ...huellaCimiento(m, m.cimiento!.b, albStore.linderos, Math.max((m.cimiento!.b - m.t) / 2, 0)) })),
+    [cimientos, albStore.linderos]);
+  // Lo que se mide (el edificio) y lo que se dibuja (más zapatas de borde, vigas de cimentación y cimientos corridos): los
+  // ejes asoman de lo dibujado, sus burbujas y cotas van por fuera de ello y el encuadre lo abarca
+  const extension = useMemo(() => {
+    if (!ed) return null;
+    const e = extensionPlanta(ed);
+    const p: [number, number][] = [[e.x0, e.y0], [e.x1, e.y1], ...zapatas.flatMap((z) => poligonoCaja(z)),
+      ...piezasVigas.flatMap((q) => q.piezas.flatMap((r) => r.poligono)), ...huellasCim.flatMap((h) => h.pz)];
+    return { e, fuera: cajaPuntos(p) };
+  }, [ed, zapatas, piezasVigas, huellasCim]);
 
   const [cursor, setCursor] = useState<Cursor | null>(null);
   const [esquina, setEsquina] = useState<[number, number] | null>(null);       // primera esquina del rectángulo
-  const [colInicio, setColInicio] = useState<string | null>(null);            // primera columna de la viga
+  const [inicio, setInicio] = useState<(ExtremoVigaCim & { x: number; y: number }) | null>(null);   // primer apoyo de la viga
   const arrastre = useRef<Arrastre | null>(null);
   const [, refrescar] = useState(0);
   const manejadores = useRef<{ onDown: (ev: PointerEvent) => void; soltar: () => void }>({ onDown: () => undefined, soltar: () => undefined });
@@ -93,52 +204,79 @@ export function PlantaBase() {
         if (ev.type === "wheel") return true;
         const me = ev as MouseEvent;
         if (me.button === 1) return true;
-        return me.button === 0 && !me.ctrlKey && herrRef.current === "seleccionar" && !(me.target as Element).closest("[data-cim]");
+        return me.button === 0 && !me.ctrlKey && herrRef.current === "seleccionar" && !(editableRef.current && (me.target as Element).closest("[data-cim]"));
       })
-      .on("zoom", (e) => setT(e.transform));
+      .on("zoom", (e) => { if (e.sourceEvent) movida.current = true; setT(e.transform); });
     zoomRef.current = zoom;
     d3.select(svg).call(zoom).on("dblclick.zoom", null);
     return sinAutoscroll(svg);
   }, [hayModelo]);
 
-  // Encuadre inicial: todo el edificio
+  // Encuadre inicial: todo el edificio; el plano, su planta entera (con las burbujas, las cotas y el título debajo)
   const encuadrar = () => {
     const svg = svgRef.current;
     if (!svg || !ed || !zoomRef.current) return;
+    if (mostrar === "portico" && portico) { encuadrarPortico(); return; }
+    if (mostrar === "plano" && hoja?.planos.length) { encuadrarCaja(hoja.planos[0].caja); return; }
     const w = svg.clientWidth, h = svg.clientHeight;
     if (w < 10 || h < 10) return;
-    const e = extensionPlanta(ed), m = 3.2;   // con aire para las burbujas de los ejes
+    const e = extension?.fuera ?? extensionPlanta(ed), m = 3.2;   // con aire para las burbujas de los ejes
     const k = Math.min(w / ((e.x1 - e.x0 + 2 * m) * K), h / ((e.y1 - e.y0 + 2 * m) * K));
     const cx = X((e.x0 + e.x1) / 2), cy = Y((e.y0 + e.y1) / 2);
     d3.select(svg).call(zoomRef.current.transform, d3.zoomIdentity.translate(w / 2 - cx * k, h / 2 - cy * k).scale(k));
-    encuadrado.current = true;
+    movida.current = false;
   };
+  const encuadrarRef = useRef(encuadrar);
+  encuadrarRef.current = encuadrar;
+  // Centrada al abrir y al cambiar el tamaño de la ventana (otra ventana al lado), como la planta del modelo
   useEffect(() => {
-    encuadrado.current = false;
     encuadrar();
     const svg = svgRef.current;
     if (!svg) return;
-    const ro = new ResizeObserver(() => { if (!encuadrado.current) encuadrar(); });
-    ro.observe(svg);
-    return () => ro.disconnect();
-  }, [ed]); // eslint-disable-line react-hooks/exhaustive-deps
+    return seguirCentro(svg, movida, () => encuadrarRef.current(), (dx, dy) => {
+      if (zoomRef.current) d3.select(svg).call(zoomRef.current.transform, (() => { const q = d3.zoomTransform(svg); return d3.zoomIdentity.translate(q.x + dx, q.y + dy).scale(q.k); })());
+    });
+  }, [ed, hayModelo]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Teclado: Esc cancela lo que se está dibujando (o suelta la selección); Supr borra lo seleccionado
+  /** Encuadra una caja del plano (m) con un poco de aire. */
+  function encuadrarCaja([x0, y0, x1, y1]: [number, number, number, number]) {
+    const svg = svgRef.current;
+    if (!svg || !zoomRef.current) return;
+    const w = svg.clientWidth, h = svg.clientHeight;
+    if (w < 10 || h < 10) return;
+    const k = 0.95 * Math.min(w / ((x1 - x0) * K), h / ((y1 - y0) * K));
+    d3.select(svg).call(zoomRef.current.transform, d3.zoomIdentity.translate(w / 2 - X((x0 + x1) / 2) * k, h / 2 - Y((y0 + y1) / 2) * k).scale(k));
+    movida.current = false;
+  }
+  // El pórtico es una elevación: se encuadra en su hoja al elegirlo o cambiar de eje
+  function encuadrarPortico() { if (portico) encuadrarCaja(portico.planos[0].caja); }
+  // Al cambiar lo que se muestra: el pórtico es otra geometría y se encuadra siempre al entrar y al salir de él; entre la
+  // planta y su plano (que suma burbujas, cotas y título), solo si él no movió la vista
+  const mostrarAntes = useRef(mostrar);
+  useEffect(() => {
+    const antes = mostrarAntes.current;
+    mostrarAntes.current = mostrar;
+    if ((mostrar === "portico" && portico) || (antes === "portico" && mostrar !== "portico") || !movida.current) encuadrar();
+  }, [mostrar, ejePortico, !!portico, !!hoja]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Teclado: Esc cancela lo que se está dibujando (o suelta la selección); Supr borra lo seleccionado. Solo en la ventana
+  // activa y en «Modelo»: con varias ventanas abiertas, las demás no tocan lo que se edita en esta
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const tag = (ev.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || !teclaParaVista(ev) || !editable || ventanaActiva() !== vista) return;
       if (ev.key === "Escape") {
-        if (esquina || colInicio) { setEsquina(null); setColInicio(null); } else if (herramienta !== "seleccionar") setHerramienta("seleccionar"); else seleccionar(null);
+        if (esquina || inicio) { setEsquina(null); setInicio(null); } else if (herramienta !== "seleccionar") setHerramienta("seleccionar"); else seleccionar(null);
       }
       if ((ev.key === "Delete" || ev.key === "Supr") && seleccion) quitar(seleccion);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [esquina, colInicio, herramienta, seleccion, setHerramienta, seleccionar, quitar]);
+  }, [esquina, inicio, herramienta, seleccion, setHerramienta, seleccionar, quitar, editable, vista]);
 
-  useEffect(() => { setEsquina(null); setColInicio(null); }, [herramienta]);
+  useEffect(() => { setEsquina(null); setInicio(null); }, [herramienta]);
 
+  const tam = useTamAnotacion();   // nombres con el tamaño de la planta de vigas
   if (!ed) return <div className="absolute inset-0 flex items-center justify-center text-[var(--sb-text-dim)]">Cargando modelo…</div>;
 
   const k = t.k;
@@ -155,7 +293,7 @@ export function PlantaBase() {
   const columnaEn = (x: number, y: number) => columnas.find((q) => x >= q.caja.x0 && x <= q.caja.x1 && y >= q.caja.y0 && y <= q.caja.y1) ?? null;
   /** Reclasifica la zapata (columnas que recibe y, si no lo fijó el usuario, su tipo). */
   const clasificar = (z: Caja, tipoManual?: boolean, tipo?: TipoZapata) => {
-    const c = clasificarZapata(z, columnas, muros);
+    const c = clasificarZapata(z, columnas, placas);
     return { columnas: c.columnas, tipo: tipoManual && tipo ? tipo : c.tipo };
   };
 
@@ -209,7 +347,8 @@ export function PlantaBase() {
    * Con «Seleccionar»: pinza → estirar; zapata → mover; viga → seleccionar; fondo → soltar la selección (y paneo).
    */
   const onDown = (ev: PointerEvent) => {
-    if (ev.button !== 0) return;
+    setMenuZapata(null);
+    if (ev.button !== 0 || !editable) return;
     const objetivo = ev.target as Element;
     if (herramienta === "seleccionar") {
       const pinza = objetivo.closest("[data-pinza]"), zap = objetivo.closest("[data-zapata]"), vc = objetivo.closest("[data-vigacim]");
@@ -227,6 +366,21 @@ export function PlantaBase() {
     }
     // Siempre con la posición del clic (no con la del último movimiento del cursor)
     const [mx, my] = aMundo(ev);
+    if (herramienta === "lindero") {
+      // El muro de albañilería más cercano (a menos de 0.8 m) y de qué lado se hizo clic: todo su eje va a ese lindero
+      const esAlb = reglaMuroAlbDiseno(useBeamStore.getState().config);
+      const dist = (p: Placa) => {
+        const dx = p.x2 - p.x1, dy = p.y2 - p.y1, k = Math.max(0, Math.min(1, ((mx - p.x1) * dx + (my - p.y1) * dy) / (dx * dx + dy * dy || 1)));
+        return Math.hypot(mx - p.x1 - k * dx, my - p.y1 - k * dy);
+      };
+      const p = muros.filter(esAlb).map((q) => ({ q, d: dist(q) })).filter((q) => q.d < 0.8).sort((a, b) => a.d - b.d)[0]?.q;
+      if (!p) return;
+      const direccion = Math.abs(p.x2 - p.x1) >= Math.abs(p.y2 - p.y1) ? "X" as const : "Y" as const;
+      const eje = ejeMuro({ direccion, eje: [p.x1, p.y1, p.x2, p.y2] });
+      const lado = (direccion === "X" ? my - (p.y1 + p.y2) / 2 : mx - (p.x1 + p.x2) / 2) >= 0 ? 1 : -1;
+      albStore.setLindero(eje, albStore.linderos[eje] === lado ? 0 : lado);
+      return;
+    }
     const c = ajustarCursor(mx, my, capturas, guias, tol);
     if (herramienta === "zapata_punto") {
       const col = c.punto?.columna ? columnas.find((q) => q.c.id === c.punto!.columna) ?? null : columnaEn(c.x, c.y);
@@ -241,20 +395,23 @@ export function PlantaBase() {
       if (r.x1 - r.x0 < MIN_LADO || r.y1 - r.y0 < MIN_LADO) return;
       agregarZapata({ ...r, ...clasificar(r) });
     } else if (herramienta === "viga") {
-      const col = c.punto?.columna ? columnas.find((q) => q.c.id === c.punto!.columna) ?? null : columnaEn(c.x, c.y);
-      if (!col) return;
-      if (!colInicio) { setColInicio(col.c.id); return; }
-      agregarViga(colInicio, col.c.id);
-      setColInicio(null);
+      // Apoyo: el nudo de ETABS de una columna o un nudo de una placa (un extremo del muro o un punto de su eje), como en SAFE
+      const col = c.punto?.columna ? columnas.find((q) => q.c.id === c.punto!.columna) ?? null : c.punto?.placa ? null : columnaEn(c.x, c.y);
+      const nudo = col ? null : c.punto?.placa ? { id: c.punto.placa, nudo: [c.punto.x, c.punto.y] as [number, number] } : nudoPlacaEn(placas, c.x, c.y);
+      const ext = col ? { id: col.c.id, x: col.nx, y: col.ny } : nudo ? { ...nudo, x: nudo.nudo[0], y: nudo.nudo[1] } : null;
+      if (!ext) return;
+      if (!inicio) { setInicio(ext); return; }
+      agregarViga(inicio, ext);
+      setInicio(null);
     }
   };
 
-  /** Proponer, Verificar u Optimizar con el motor (huellas físicas de las columnas de la base). */
+  /** Proponer, Verificar u Optimizar con el motor. */
   const ejecutar = async (accion: AccionMotor) => {
     if (accion === "proponer" && zapatas.length && !window.confirm("Proponer reemplaza las zapatas y vigas dibujadas. ¿Continuar?")) return;
     try {
-      const huellas = Object.fromEntries(columnas.map((q) => [q.c.id, q.huella])) as Record<string, [number, number][]>;
-      setMensaje(await cim.ejecutar(accion, { huellas }));
+      // Huellas, barras de llegada y columnetas: las arma el store (datosMotor), igual para la llamada y la firma
+      setMensaje(await cim.ejecutar(accion));
     } catch (e) {
       setMensaje(`No se pudo ${accion} la cimentación: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -264,15 +421,9 @@ export function PlantaBase() {
   manejadores.current = { onDown, soltar };
 
   // ---------------------------------------------------------------------------------------------- dibujo
-  const e = extensionPlanta(ed), m = 1.6;
-  const gx0 = Math.floor(e.x0) - 15, gx1 = Math.ceil(e.x1) + 15, gy0 = Math.floor(e.y0) - 15, gy1 = Math.ceil(e.y1) + 15;
-  const cuadricula: ["x" | "y", number][] = [
-    ...Array.from({ length: gx1 - gx0 + 1 }, (_, i) => ["x", gx0 + i] as ["x", number]),
-    ...Array.from({ length: gy1 - gy0 + 1 }, (_, i) => ["y", gy0 + i] as ["y", number]),
-  ];
+  const e = extensionPlanta(ed);
   const sel = zapatas.find((z) => z.id === seleccion) ?? null;
   const selViga = vigas.find((v) => v.id === seleccion) ?? null;
-  const colInicioBase = colInicio ? columnas.find((q) => q.c.id === colInicio) ?? null : null;
 
   /** Cota horizontal o vertical con texto de tamaño constante en pantalla. */
   const cota = (a: [number, number], b: [number, number], texto: string, vertical: boolean, clave: string): ReactNode => {
@@ -319,91 +470,129 @@ export function PlantaBase() {
   const cursorDibujo = cursor && herramienta !== "seleccionar" ? cursor : null;
   const guiasVisibles = cursor?.guias ?? [];
 
+  // Nombres de zapatas y columnas (si la ventana muestra nombres, como las demás plantas), con la letra de la planta de
+  // vigas. Dónde van se decide con su tamaño nominal (sin el mínimo en pantalla), para que no salten con el zoom
+  const fsNombre = tam(TXT_NOMBRE, k), fsNominal = tam(TXT_NOMBRE, Infinity) / K;   // unidades del dibujo / m
+  const conResultados = !!res && mostrar !== "modelo" && mostrar !== "portico";
+  const conNombres = !planoCad && vis.nombres;
+  // El de la columna, siempre a su derecha como en las demás plantas y en todas las vistas: los rótulos del armado lo
+  // esquivan (RotulosResultados). `ocupa`: lo que tapa con su tamaño en pantalla (m)
+  const nombresCol = conNombres ? columnas.map((q) => {
+    const texto = q.c.seccion || q.c.label, x0 = q.caja.x1 + 0.06, yb = q.caja.y1 + 0.04;
+    const caja: Caja = { x0, y0: q.caja.y1, x1: x0 + anchoTexto(texto, fsNominal), y1: yb + fsNominal };
+    const ocupa: Caja = { x0, y0: yb - 0.25 * fsNombre / K, x1: x0 + anchoTexto(texto, fsNombre) / K, y1: yb + 0.8 * fsNombre / K };
+    return { q, texto, caja, ocupa };
+  }) : [];
+  const apoyosCaja = planoCad ? [] : [...columnas.map((q) => q.caja), ...placas.map((p) => cajaPuntos(huellaMuro(p)))];
+  const nombresZap = conNombres ? zapatas.map((z) => {
+    const texto = `${z.id} · ${NOMBRE_TIPO_ZAPATA[z.tipo]}`;
+    const l = lugarNombreZapata(z, anchoTexto(texto, fsNominal), fsNominal, apoyosCaja, nombresCol.map((n) => n.caja), zapatas.filter((o) => o !== z), conResultados);
+    const [x, y] = l === "dentro_sup" ? [X(z.x0 + 0.06), Y(z.y1) + fsNombre * 1.1] : l === "dentro_inf" ? [X(z.x0 + 0.06), Y(z.y0) - fsNombre * 0.3]
+      : l === "fuera_sup" ? [X(z.x0), Y(z.y1) - fsNombre * 0.35] : [X(z.x0), Y(z.y0) + fsNombre];
+    // Lo que tapa (m), para los rótulos del armado
+    const x0 = x / K, yb = -y / K, ocupa: Caja = { x0, y0: yb - 0.25 * fsNombre / K, x1: x0 + anchoTexto(texto, fsNombre) / K, y1: yb + 0.8 * fsNombre / K };
+    return { z, texto, x, y, ocupa };
+  }) : [];
+
   return (
     <div className="absolute inset-0 flex flex-col bg-[var(--sb-bg)]">
       <div className="relative min-h-0 flex-1">
-        {planoCad && <BotonVistaAutocad fiel={fiel} onCambiar={setVistaAutocadFiel} />}
+        {planoCad && <BotonVistaAutocad fiel={fiel} onCambiar={(f) => cim.setFiel(f, vista)} />}
         <svg ref={svgRef} className="h-full w-full" style={{ cursor: herramienta === "seleccionar" ? "default" : "crosshair", background: planoCad && fiel ? FONDO_AUTOCAD : undefined }}
              onPointerMove={onMove} onPointerLeave={() => { if (!arrastre.current) setCursor(null); }}
+             onContextMenu={(ev) => {
+               // Clic derecho en una zapata verificada: su memoria de cálculo
+               const zap = planoCad ? null : zapataEn(zapatas, ...aMundo(ev));
+               if (!zap || !res?.zapatas[zap.id]) return;
+               ev.preventDefault();
+               const r = svgRef.current!.getBoundingClientRect();
+               setMenuZapata({ id: zap.id, px: ev.clientX - r.left, py: ev.clientY - r.top });
+             }}
              onDoubleClick={(ev) => {
                // Por posición: al arrastrar, el svg captura el puntero y el destino del evento ya no es la zapata
                const zap = herramienta === "seleccionar" ? zapataEn(zapatas, ...aMundo(ev)) : null;
                if (zap) { cim.setZapataActiva(zap.id); abrirZapata(); return; }
-               if (!(ev.target as Element).closest("[data-cim]")) { encuadrado.current = false; encuadrar(); }
+               if (!(ev.target as Element).closest("[data-cim]")) { encuadrar(); }
              }}>
           <g transform={t.toString()}>
-            {planoCad ? <VistaPlanoMuro plano={planoCad} X={(xc) => X(xc / 100)} Y={(yc) => Y(yc / 100)} k={K / 100} autocad={fiel ? tinta : undefined} /> : <>
-            {/* Cuadrícula suave de 1 m, más marcada cada 5 m (trazo fino a cualquier zoom) */}
-            <g pointerEvents="none" stroke="var(--sb-grid)" vectorEffect="non-scaling-stroke">
-              {cuadricula.map(([eje, v]) => (
-                <line key={`${eje}${v}`} vectorEffect="non-scaling-stroke" strokeWidth={v % 5 === 0 ? 0.8 : 0.5} strokeOpacity={v % 5 === 0 ? 0.35 : 0.16}
-                      {...(eje === "x" ? { x1: X(v), x2: X(v), y1: Y(gy0), y2: Y(gy1) } : { y1: Y(v), y2: Y(v), x1: X(gx0), x2: X(gx1) })} />
-              ))}
-            </g>
-            {/* Ejes del proyecto */}
-            {ed.ejes.map((ej) => {
-              const [a, b]: [number, number][] = ej.orientacion === "X" ? [[ej.coordenada, e.y0 - m], [ej.coordenada, e.y1 + m]] : [[e.x0 - m, ej.coordenada], [e.x1 + m, ej.coordenada]];
-              const r = px(10);
-              const burbuja = ([x, y]: [number, number], d: [number, number]) => {
-                const cx = X(x) + d[0] * r * 1.3, cy = Y(y) - d[1] * r * 1.3;
-                return (
-                  <g key={`${x},${y}`}>
-                    <circle cx={cx} cy={cy} r={r} fill="var(--sb-bg)" stroke="var(--sb-bubble)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-                    <text x={cx} y={cy} dy="0.35em" textAnchor="middle" fontSize={px(11)} fill="var(--sb-bubble)">{ej.nombre}</text>
-                  </g>
-                );
-              };
-              return (
-                <g key={`${ej.orientacion}${ej.nombre}`} pointerEvents="none">
-                  <line x1={X(a[0])} y1={Y(a[1])} x2={X(b[0])} y2={Y(b[1])} stroke="var(--sb-grid)" strokeWidth={0.7} strokeDasharray="10 3 2 3" vectorEffect="non-scaling-stroke" />
-                  {ej.orientacion === "X" ? <>{burbuja(a, [0, -1])}{burbuja(b, [0, 1])}</> : <>{burbuja(a, [-1, 0])}{burbuja(b, [1, 0])}</>}
-                </g>
-              );
-            })}
+            {planoCad ? planoCad.planos.map((pl, i) => <VistaPlanoMuro key={i} plano={pl} X={(xc) => X(xc / 100)} Y={(yc) => Y(yc / 100)} k={K / 100} autocad={fiel ? tinta : undefined} />) : <>
+            {/* Ejes y cotas entre ejes: los de la planta de vigas, por fuera de las zapatas de borde */}
+            <EjesPlanta ejes={ed.ejes} e={e} k={k} fuera={extension?.fuera} />
             {/* Zapatas: cara superior en la base, espesor hacia abajo */}
             {zapatas.map((z) => {
               const activa = z.id === seleccion;
               return (
-                <g key={z.id} data-cim="" data-zapata={z.id} style={{ cursor: herramienta === "seleccionar" ? "move" : undefined }}>
+                <g key={z.id} data-cim="" data-zapata={z.id} style={{ cursor: editable && herramienta === "seleccionar" ? "move" : undefined }}>
+                  {/* Un trazo algo más fino que el de las columnas, que resaltan (jerarquía de las plantas) */}
                   <polygon points={pts(poligonoCaja(z))} fill={activa ? "rgba(14,165,233,0.16)" : "rgba(120,113,108,0.16)"}
-                           stroke={activa ? "var(--sb-select)" : "var(--sb-col-stroke)"} strokeWidth={activa ? 1.8 : 1.1} vectorEffect="non-scaling-stroke" />
-                  <text x={X(z.x0) + px(3)} y={Y(z.y1) + px(11)} fontSize={px(10)} fill="var(--sb-text-dim)" stroke="var(--sb-bg)" strokeWidth={px(2.5)}
-                        paintOrder="stroke" pointerEvents="none">
-                    {z.id} · {NOMBRE_TIPO_ZAPATA[z.tipo]}
-                  </text>
+                           stroke={activa ? "var(--sb-select)" : "var(--sb-col-stroke)"} strokeWidth={activa ? 1.8 : 0.9} vectorEffect="non-scaling-stroke" />
                   <title>{`${z.id} · zapata ${NOMBRE_TIPO_ZAPATA[z.tipo].toLowerCase()} ${fmt2(z.x1 - z.x0)} × ${fmt2(z.y1 - z.y0)} m · ${z.seccion}`}</title>
                 </g>
               );
             })}
             {/* Vigas de cimentación, cortadas en las caras de columnas y zapatas */}
-            {vigas.map((v) => {
+            {piezasVigas.map(({ v, piezas }) => {
               const activa = v.id === seleccion;
-              return piezasVigaCimentacion(v, columnas, zapatas).map((q, i) => (
+              return piezas.map((q, i) => (
                 <polygon key={`${v.id}-${i}`} data-cim="" data-vigacim={v.id} points={pts(q.poligono)} fill={activa ? "rgba(14,165,233,0.25)" : "rgba(168,162,158,0.35)"}
-                         stroke={activa ? "var(--sb-select)" : "var(--sb-beam-stroke)"} strokeWidth={activa ? 1.6 : 0.9} vectorEffect="non-scaling-stroke"
-                         style={{ cursor: herramienta === "seleccionar" ? "pointer" : undefined }}>
+                         stroke={activa ? "var(--sb-select)" : "var(--sb-beam-stroke)"} strokeWidth={activa ? 1.6 : 0.8} vectorEffect="non-scaling-stroke"
+                         style={{ cursor: editable && herramienta === "seleccionar" ? "pointer" : undefined }}>
                   <title>{`${v.id} · viga de cimentación ${v.seccion}`}</title>
                 </polygon>
               ));
             })}
             {/* Resultados del motor (solo si corresponden a la geometría actual) */}
-            {res && cim.mostrar !== "modelo" && (
-              <CapaResultados r={res} mostrar={cim.mostrar} combo={cim.comboPresion} zapatas={zapatas} vigas={vigas} columnas={columnas} X={X} Y={Y} px={px} />
+            {res && mostrar !== "modelo" && mostrar !== "portico" && (
+              <CapaResultados r={res} mostrar={mostrar} combo={comboPresion} zapatas={zapatas} vigas={vigas} columnas={columnas} placas={placas} X={X} Y={Y} px={px} />
             )}
-            {/* Muros y columnas que arrancan en la base */}
+            {/* Cimientos corridos de los muros de albañilería diseñados (salen de su diseño; centrados o en el lindero) */}
+            {huellasCim.map(({ m, pz, lado }) => {
+              const b = m.cimiento!.b;
+              return (
+                <polygon key={`cc-${m.id}`} points={pts(pz)} fill="none"
+                         stroke="var(--sb-text-dim)" strokeWidth={0.8} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" pointerEvents="none">
+                  <title>{`Cimiento corrido de ${m.label}${lado ? " (en el lindero)" : ""}: ${fmt2(b)} × ${fmt2(m.cimiento!.h)} m`}</title>
+                </polygon>
+              );
+            })}
+            {/* Lindero de los ejes con cimiento excéntrico: a la junta sísmica de la cara del muro */}
             {muros.map((p) => {
-              const L = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) || 1, nx = -(p.y2 - p.y1) / L * p.espesor / 2, ny = (p.x2 - p.x1) / L * p.espesor / 2;
-              return <polygon key={p.id} points={pts([[p.x1 + nx, p.y1 + ny], [p.x2 + nx, p.y2 + ny], [p.x2 - nx, p.y2 - ny], [p.x1 - nx, p.y1 - ny]])}
-                              fill="var(--sb-wall-concreto-fill, rgba(220,38,38,0.08))" stroke="var(--sb-wall-concreto-stroke, #dc2626)" strokeWidth={0.9}
-                              vectorEffect="non-scaling-stroke" pointerEvents="none" />;
+              const direccion = Math.abs(p.x2 - p.x1) >= Math.abs(p.y2 - p.y1) ? "X" as const : "Y" as const;
+              const lado = albStore.linderos[ejeMuro({ direccion, eje: [p.x1, p.y1, p.x2, p.y2] })];
+              if (!lado) return null;
+              const d = lado * (p.espesor / 2 + JUNTA_LINDERO), [nx, ny] = direccion === "X" ? [0, d] : [d, 0];
+              return <line key={`ld-${p.id}`} x1={X(p.x1 + nx)} y1={Y(p.y1 + ny)} x2={X(p.x2 + nx)} y2={Y(p.y2 + ny)} stroke="var(--sb-text)" strokeWidth={1.6}
+                           strokeDasharray="12 3 2 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />;
+            })}
+            {/* Muros y columnas que arrancan en la base */}
+            {/* Unidos en sus encuentros (L, T, C) como en las demás plantas: un relleno por material y su borde exterior */}
+            {(["alb", "conc"] as const).map((k) => {
+              const alba = reglaMuroAlb(useBeamStore.getState().config, colorArea);
+              const ms = muros.filter((p) => (alba(p) ? "alb" : "conc") === k);
+              if (!ms.length) return null;
+              const bordes = [...repartirBordes(murosUnidos.bordes, muros).entries()].filter(([p]) => (alba(p) ? "alb" : "conc") === k).flatMap(([, bs]) => bs);
+              return (
+                <g key={`m${k}`} pointerEvents="none">
+                  <path d={trazoMurosUnidos(ms.map((p) => murosUnidos.contornos.get(p.id) ?? (huellaMuro(p) as [number, number][])), ([x, y]) => `${X(x)},${Y(y)}`)} fillRule="nonzero" fill={`var(--sb-wall-${k})`} fillOpacity={0.92} />
+                  <path d={bordes.map(([a, b]) => `M${X(a[0])},${Y(a[1])}L${X(b[0])},${Y(b[1])}`).join("")} fill="none" stroke={`var(--sb-wall-${k}-stroke)`} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                </g>
+              );
             })}
             {columnas.map((q) => (
-              <g key={q.c.id} pointerEvents="none">
-                <polygon points={pts(q.huella)} fill={q.c.id === colInicio ? "rgba(14,165,233,0.45)" : "var(--sb-col-fill)"} stroke="var(--sb-col-stroke)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-                <text x={X(q.caja.x1) + px(3)} y={Y(q.caja.y1) - px(2)} fontSize={px(10)} fill="var(--sb-text-dim)">{q.c.label}</text>
-              </g>
+              <polygon key={q.c.id} pointerEvents="none" points={pts(q.huella)} fill={q.c.id === inicio?.id ? "rgba(14,165,233,0.45)" : "var(--sb-col-fill)"}
+                       stroke="var(--sb-col-stroke)" strokeWidth={1} vectorEffect="non-scaling-stroke" />
             ))}
-            {res && cim.mostrar !== "modelo" && <RotulosResultados r={res} mostrar={cim.mostrar} zapatas={zapatas} X={X} Y={Y} px={px} />}
+            {res && mostrar !== "modelo" && mostrar !== "portico" && (
+              <RotulosResultados r={res} mostrar={mostrar} zapatas={zapatas} X={X} Y={Y} px={px} evitar={[...nombresCol, ...nombresZap].map((n) => n.ocupa)} />
+            )}
+            {/* Nombres de zapatas y columnas por encima de todo (zapatas, vigas, muros, contornos y colores de D/C): en gris
+                oscuro y con el halo del fondo, se leen sobre cualquier color; en el lugar de siempre, como en las demás plantas */}
+            {conNombres && (
+              <g pointerEvents="none" fontSize={fsNombre} fill="var(--sb-cota)" stroke="var(--sb-bg)" strokeWidth={px(2.5)} strokeLinejoin="round" paintOrder="stroke">
+                {nombresZap.map(({ z, texto, x, y }) => <text key={`nz-${z.id}`} x={x} y={y}>{texto}</text>)}
+                {nombresCol.map(({ q, texto }) => <text key={`nc-${q.c.id}`} x={X(q.caja.x1 + 0.06)} y={Y(q.caja.y1 + 0.04)}>{texto}</text>)}
+              </g>
+            )}
             {/* Selección: pinzas y cotas */}
             {sel && (
               <g>
@@ -427,8 +616,8 @@ export function PlantaBase() {
                 </g>
               );
             })()}
-            {colInicioBase && cursorDibujo && (
-              <line pointerEvents="none" x1={X(colInicioBase.cx)} y1={Y(colInicioBase.cy)} x2={X(cursorDibujo.x)} y2={Y(cursorDibujo.y)}
+            {inicio && cursorDibujo && (
+              <line pointerEvents="none" x1={X(inicio.x)} y1={Y(inicio.y)} x2={X(cursorDibujo.x)} y2={Y(cursorDibujo.y)}
                     stroke="var(--sb-select)" strokeWidth={1.2} strokeOpacity={0.8} strokeDasharray="6 3" vectorEffect="non-scaling-stroke" />
             )}
             {herramienta === "zapata_punto" && cursorDibujo && (
@@ -441,22 +630,40 @@ export function PlantaBase() {
             </>}
           </g>
         </svg>
-        {(sel || selViga) && (
+        {menuZapata && (
+          <div className="absolute z-30 rounded-[4px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] py-[2px] text-[11px] shadow-md" style={{ left: menuZapata.px, top: menuZapata.py }}>
+            <button type="button" className="block w-full whitespace-nowrap px-3 py-[5px] text-left hover:bg-[var(--sb-hover-ui)]"
+                    onClick={() => { cim.setZapataActiva(menuZapata.id); setMenuZapata(null); abrirModal("memoria_zapata"); }}>
+              Memoria de cálculo de {menuZapata.id}
+            </button>
+          </div>
+        )}
+        {editable && (sel || selViga) && (
           <PanelSeleccion zapata={sel} viga={selViga} res={res}
                           onTipo={(tipo) => sel && actualizarZapata(sel.id, { tipo, tipoManual: true })}
                           onLados={(lx, ly) => sel && actualizarZapata(sel.id, { x1: sel.x0 + lx, y1: sel.y0 + ly, ...clasificar({ ...sel, x1: sel.x0 + lx, y1: sel.y0 + ly }, sel.tipoManual, sel.tipo) })}
                           onQuitar={() => quitar((sel?.id ?? selViga?.id)!)} />
         )}
-        {res && cim.mostrar !== "plano" && <LeyendaResultados r={res} mostrar={cim.mostrar} combo={cim.comboPresion} />}
+        {res && !planoCad && mostrar !== "plano" && mostrar !== "portico" && <LeyendaResultados r={res} mostrar={mostrar} combo={comboPresion} />}
+        {rPortico && (faltaVigas > 0 || faltaColumnas > 0) && (
+          <AvisoArmado verFallas posicion="left-1.5 top-7" vigas={{
+            total: rPortico.vigas.length, disenadas: rPortico.vigas.length - faltaVigas, fallan: 0, ocupado: ocupadoVigas, boton: "Diseñar faltantes",
+            disenar: () => void useBeamStore.getState().disenarFaltantes(),
+          }} columnas={{
+            total: columnasPortico.length, disenadas: columnasPortico.length - faltaColumnas, fallan: 0, ocupado: ocupadoColumnas, boton: "Diseñar todo",
+            disenar: () => void disenarColumnas(),
+          }} />
+        )}
         {!columnas.length && (
           <div className="pointer-events-none absolute inset-x-0 top-3 text-center text-[11px] text-[var(--sb-text-dim)]">El modelo no tiene columnas en el primer piso.</div>
         )}
       </div>
       <CintaBase herramienta={herramienta} setHerramienta={setHerramienta} z={base.z}
-                 paso={esquina ? "Esquina opuesta" : colInicio ? "Otra columna" : null}
+                 paso={esquina ? "Esquina opuesta" : inicio ? "Otro apoyo" : null}
                  calculando={cim.calculando} ejecutar={(a) => void ejecutar(a)} hayResultado={!!cim.resultado} vigente={vigente}
-                 mostrar={cim.mostrar} setMostrar={cim.setMostrar} combos={cim.resultado?.combinaciones.filter((c) => c.tipo === "servicio").map((c) => c.nombre) ?? []}
-                 combo={cim.comboPresion} setCombo={cim.setComboPresion} sinColumnas={!columnas.length} />
+                 mostrar={mostrar} setMostrar={(m) => cim.setMostrar(m, vista)} combos={cim.resultado?.combinaciones.filter((c) => c.tipo === "servicio").map((c) => c.nombre) ?? []}
+                 combo={comboPresion} setCombo={(c) => cim.setComboPresion(c, vista)} sinColumnas={!columnas.length} conCimientos={cimientos.length > 0} conAlbanileria={conAlbanileria}
+                 ejes={ejesPortico} eje={ejePortico} setEje={(e) => cim.setEjePortico(e, vista)} onPortico={portico ? () => void enviarPortico() : null} />
     </div>
   );
 }
@@ -523,7 +730,7 @@ function PanelSeleccion({ zapata, viga, res, onTipo, onLados, onQuitar }: {
               <span className={dim}>Mu+ / Mu−</span><span>{rv.mu_pos.toFixed(1)} / {rv.mu_neg.toFixed(1)} tonf·m</span>
               <span className={dim}>Inferior</span><span>{rv.armado_inf ?? "—"}</span>
               <span className={dim}>Superior</span><span>{rv.armado_sup ?? "—"}</span>
-              <span className={dim}>Vu / φVc</span><span>{rv.vu.toFixed(1)} / {rv.phi_vc.toFixed(1)} t</span>
+              <span className={dim}>Vu / ϕVc</span><span>{rv.vu.toFixed(1)} / {rv.phi_vc.toFixed(1)} tonf</span>
               {rv.av_s > 0 && <><span className={dim}>Estribos</span><span>Av/s ≥ {rv.av_s.toFixed(1)} cm²/m</span></>}
             </div>
           )}
@@ -539,11 +746,19 @@ function PanelSeleccion({ zapata, viga, res, onTipo, onLados, onQuitar }: {
 const etiquetaElemento = (id: string) => id.replace(/^[^-]*-/, "");
 
 /** Cinta de la planta de la base: modelado, motor (Proponer, Verificar, Optimizar) y resultados a mostrar. */
-function CintaBase({ herramienta, setHerramienta, z, paso, calculando, ejecutar, hayResultado, vigente, mostrar, setMostrar, combos, combo, setCombo, sinColumnas }: {
+function CintaBase({ herramienta, setHerramienta, z, paso, calculando, ejecutar, hayResultado, vigente, mostrar, setMostrar, combos, combo, setCombo, sinColumnas,
+  conCimientos, conAlbanileria, ejes, eje, setEje, onPortico }: {
   herramienta: HerramientaCim; setHerramienta: (h: HerramientaCim) => void; z: number; paso: string | null;
   calculando: AccionMotor | null; ejecutar: (a: AccionMotor) => void; hayResultado: boolean; vigente: boolean;
   mostrar: MostrarCim; setMostrar: (m: MostrarCim) => void; combos: string[]; combo: string; setCombo: (c: string) => void; sinColumnas: boolean;
+  /** Hay cimientos corridos de albañilería diseñados: el plano se puede ver aunque no haya zapatas verificadas. */
+  conCimientos: boolean;
+  /** Proyecto con albañilería: herramienta para llevar los cimientos corridos al lindero. */
+  conAlbanileria: boolean;
+  ejes: string[]; eje: string | null; setEje: (e: string) => void; onPortico: (() => void) | null;
 }) {
+  // Sin resultado solo se ve el modelo, un pórtico (sin cimentación) o el plano de los cimientos corridos
+  const opciones = (Object.keys(NOMBRE_MOSTRAR) as MostrarCim[]).filter((k) => hayResultado || k === "modelo" || (k === "portico" && ejes.length) || (k === "plano" && conCimientos));
   // Herramientas solo con icono; el nombre va en el tooltip
   const boton = (h: HerramientaCim, icono: ReactNode, titulo: string) => (
     <button title={titulo} aria-label={titulo} onClick={() => setHerramienta(herramienta === h && h !== "seleccionar" ? "seleccionar" : h)}
@@ -560,21 +775,32 @@ function CintaBase({ herramienta, setHerramienta, z, paso, calculando, ejecutar,
   const sep = <span className="mx-1 h-[14px] w-px bg-[var(--sb-border)]" />;
   return (
     <div className="flex min-h-[24px] shrink-0 flex-wrap items-center gap-x-[3px] whitespace-nowrap border-t border-[var(--sb-border)] bg-[var(--sb-panel)] px-1.5 text-[10.5px]">
+      {mostrar === "modelo" && <>
       {boton("seleccionar", <MousePointer2 size={12} />, "Seleccionar")}
-      {boton("zapata_punto", <Square size={12} />, "Zapata 1×1")}
-      {boton("zapata_rect", <RectangleHorizontal size={12} />, "Zapata rectangular")}
-      {boton("viga", <Waypoints size={12} />, "Viga de cimentación")}
+      {boton("zapata_punto", <IcoZapataAislada size={14} />, "Zapata 1×1")}
+      {boton("zapata_rect", <IcoZapataRect size={14} />, "Zapata rectangular")}
+      {boton("viga", <IcoVigaCim size={14} />, "Viga de cimentación")}
+      {conAlbanileria && boton("lindero", <IcoCimientoCorrido size={14} />, "Cimiento corrido en el lindero: clic junto al muro, del lado del lindero")}
       {sep}
+      </>}
       {accion("proponer", "Proponer", "Zapatas aisladas óptimas (y combinadas en las placas)")}
       {accion("verificar", "Verificar", "Analizar y verificar la geometría actual")}
       {accion("optimizar", "Optimizar", "Redimensionar conservando tipos, bordes al ras, combinadas y vigas")}
       {sep}
-      <select className="sb-input h-[19px] px-0.5 text-[10.5px]" value={mostrar} disabled={!hayResultado} onChange={(e) => setMostrar(e.target.value as MostrarCim)}>
-        {(Object.keys(NOMBRE_MOSTRAR) as MostrarCim[]).map((k) => <option key={k} value={k}>{NOMBRE_MOSTRAR[k]}</option>)}
+      <select className="sb-input h-[19px] px-0.5 text-[10.5px]" value={mostrar} disabled={opciones.length < 2} onChange={(e) => setMostrar(e.target.value as MostrarCim)}>
+        {opciones.map((k) => <option key={k} value={k}>{NOMBRE_MOSTRAR[k]}</option>)}
       </select>
+      {mostrar === "portico" && (<>
+        <select className="sb-input h-[19px] px-0.5 text-[10.5px]" value={eje ?? ""} onChange={(e) => setEje(e.target.value)}>
+          {ejes.map((q) => <option key={q} value={q}>Eje {q}</option>)}
+        </select>
+        <button className="sb-btn h-[19px] px-1.5 text-[10.5px] disabled:opacity-50" disabled={!onPortico} onClick={() => onPortico?.()}
+                title="Plano en AutoCAD">Plano en AutoCAD</button>
+      </>)}
       {mostrar === "presion" && hayResultado && (
         <select className="sb-input h-[19px] px-0.5 text-[10.5px]" value={combo} onChange={(e) => setCombo(e.target.value)}>
-          {["Envolvente", ...combos].map((c) => <option key={c}>{c}</option>)}
+          {/* El valor es el nombre del motor; se lee como «1.25(CM+CV)+SX», igual que en toda la app */}
+          {["Envolvente", ...combos].map((c) => <option key={c} value={c}>{nombreCombo(c)}</option>)}
         </select>
       )}
       {hayResultado && !vigente && <span className="ml-1 text-[var(--sb-label-orange)]">Sin verificar</span>}

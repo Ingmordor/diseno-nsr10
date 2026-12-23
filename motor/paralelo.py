@@ -40,6 +40,12 @@ def procesos_disponibles() -> int:
     return max(1, min((os.cpu_count() or 1) - 1, 8))
 
 
+def abierto(n: int) -> bool:
+    """El grupo de n procesos ya está abierto: usarlo no cuesta el arranque (~1 s en Windows)."""
+    with _CANDADO:
+        return _POOL is not None and _N_POOL == n
+
+
 def grupo_procesos(n: int) -> ProcessPoolExecutor:
     global _POOL, _N_POOL
     with _CANDADO:

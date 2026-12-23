@@ -2,8 +2,8 @@
 """Armado de zapatas y vigas de cimentación (E.060).
 
 - As por flexión con el bloque rectangular: As = 0.85·f'c·b/fy·(d − √(d² − 2·Mu/(φ·0.85·f'c·b))), φ = 0.90.
-- As mín de zapatas = 0.0018·b·h en la cara inferior (E.060 10.5.4 → 9.7.2); malla superior: As requerido o, si
-  es menor que el mínimo, 4/3·As requerido (E.060 10.5.3).
+- As mín de zapatas = 0.0018·b·h en la cara inferior (E.060 10.5.4 → 9.7.2); malla superior, cuando hace falta:
+  As ≥ 0.0012·b·h en esa cara en tracción (10.5.4), la regla de la losa maciza (losas.diseno.CUANTIA_MACIZA).
 - Parrilla: s ≤ 3h y ≤ 40 cm (E.060 10.5.4), s ≥ 10 cm (vaciado); se elige el diámetro de menor acero colocado.
 - Desarrollo: ld recto (E.060 12.2.2) y gancho estándar ldg (E.060 12.5.2), las mismas reglas que vigas.
 """
@@ -39,8 +39,11 @@ def as_flexion(mu_tm: float, b_m: float, d_m: float, fc: float, fy: float) -> Op
     return 0.85 * fc * b / fy * (d - math.sqrt(disc))
 
 
-def as_minimo(b_m: float, h_m: float) -> float:
-    return 0.0018 * b_m * h_m * 1e4
+CUANTIA_CARA_TRACCION = 0.0012    # E.060 10.5.4: cara en tracción con el mínimo repartido en dos caras
+
+
+def as_minimo(b_m: float, h_m: float, cuantia: float = 0.0018) -> float:
+    return cuantia * b_m * h_m * 1e4
 
 
 def texto_s(s: float) -> str:
@@ -80,18 +83,42 @@ def ld_recto(diametro: str, fc: float, fy: float) -> float:
     return _calc(fc, fy).calcular_ld_e060(db_cm(diametro)) / 100
 
 
-def ld_gancho(diametro: str, fc: float, fy: float) -> float:
-    """m, gancho estándar fuera de nudos sismorresistentes (E.060 12.5.2)."""
-    return _calc(fc, fy).calcular_ldh_e060(db_cm(diametro), sismico=False) / 100
+def ld_compresion(diametro: str, fc: float, fy: float) -> float:
+    """m, ldc = máx(0.075·db·fy/√f'c, 0.0044·db·fy, 0.20 m) (E.060 12.3.1 y 12.3.2, Anexo II en kgf/cm²)."""
+    db = db_cm(diametro)
+    return max(0.075 * db * fy / math.sqrt(fc), 0.0044 * db * fy, 20.0) / 100
 
 
-def barras_viga(as_req_cm2: float, b_m: float, diametros: Sequence[str]) -> str:
-    """Barras corridas de una viga de cimentación: menor acero colocado, al menos 2 barras: «3Ø3/4"»."""
+REC_LATERAL_07 = 0.065    # m: E.060 12.5.3(a), recubrimiento lateral con el que ldg se multiplica por 0.7
+
+
+def ld_gancho(diametro: str, fc: float, fy: float, rec_lateral: float = 0.0) -> float:
+    """m, gancho estándar fuera de nudos sismorresistentes (E.060 12.5.2); × 0.7 si el recubrimiento lateral es
+    ≥ 6.5 cm y la barra es de 1 3/8" o menor (12.5.3a), el mismo criterio fijo de vigas (_ldh_real)."""
+    db = db_cm(diametro)
+    f07 = 0.7 if rec_lateral >= REC_LATERAL_07 - 1e-9 and db <= 3.6 else 1.0
+    return _calc(fc, fy).calcular_ldh_e060(db, sismico=False, factor=f07) / 100
+
+
+D_ESTRIBO_VC = 0.95       # cm, estribo Ø3/8" de las vigas de cimentación (estribos_viga)
+
+
+def barras_por_capa(b_m: float, diametro: str, rec_cm: float = 7.5) -> int:
+    """Barras de un diámetro que caben en una capa de una viga de cimentación: ancho libre b − 2·(rec + Ø estribo) y
+    separación libre s ≥ máx(db, 2.5 cm) (E.060 7.6.1 y 7.7.1): n = ⌊(libre + s)/(db + s)⌋."""
+    db = db_cm(diametro)
+    s = max(db, 2.5)
+    libre = b_m * 100 - 2 * (rec_cm + D_ESTRIBO_VC)
+    return max(0, int((libre + s) // (db + s) + 1e-9))
+
+
+def barras_viga(as_req_cm2: float, b_m: float, diametros: Sequence[str], rec_cm: float = 7.5) -> str:
+    """Barras corridas de una viga de cimentación: menor acero colocado, al menos 2 barras, en una capa: «3Ø3/4"»."""
     mejor = None
     for dn in diametros:
         ab = TABLA_ACEROS[dn]["area"]
         n = max(2, math.ceil(as_req_cm2 / ab - 1e-9))
-        if n * (db_cm(dn) + 2.5) > b_m * 100 - 2 * 6:    # no caben en una capa
+        if n > barras_por_capa(b_m, dn, rec_cm):          # no caben en una capa
             continue
         if mejor is None or n * ab < mejor[0]:
             mejor = (n * ab, f'{n}Ø{dn}')

@@ -61,6 +61,15 @@ export const estilo3DEtabs = (p: NumeroPaleta, tema: TemaColor): boolean => en3D
 export const coloresPlano = (p: NumeroPaleta, personal: Partial<TablaColores>, tema: TemaColor): TablaColores => ({ ...PLANO[enPlanta(p, tema)][tema], ...personal });
 export const colores3D = (p: NumeroPaleta, personal: Partial<TablaColores>, tema: TemaColor): TablaColores => ({ ...TRES_D[en3D(p, tema)][tema], ...personal });
 export const hexANumero = (hex: string): number => parseInt(hex.slice(1), 16);
+/** Albañilería en 3D: siempre el naranja de la opción 2 (con la paleta ETABS saldría roja como el concreto), salvo que se
+ *  haya elegido a mano. */
+export const muroAlb3D = (personal: Partial<TablaColores>, tema: TemaColor): string => personal.muroAlb ?? TRES_D[2][tema].muroAlb;
+
+/** Vista «Realista» del 3D (como el estilo de Revit), igual en los dos temas: concreto gris claro (losas incluidas),
+ *  zapatas y cimientos algo más oscuros, ladrillo de arcilla con su mortero y acero gris metálico. */
+export const REALISTA_3D = {
+  concreto: "#cbc8c2", cimiento: "#a29e96", ladrillo: "#a4532f", mortero: "#bdb6aa", acero: "#9aa0a8",
+} as const;
 
 /** Mezcla un color con otro: t = 0 deja el original, t = 1 el destino. */
 function mezclar(hex: string, destino: number, t: number): string {
@@ -92,16 +101,14 @@ export function aplicarVariablesColor(p: NumeroPaleta, personal: Partial<TablaCo
   par("--sb-slab", c.losas, 0.13);
 }
 
-/** Escala continua de resultados en planta (presiones, asentamientos, momentos), de menor a mayor, como ETABS. */
-export const ESCALA_CONTORNO = ["#3b4cc0", "#4a7fd4", "#5ab0e0", "#68d1c4", "#8fdc7e", "#d6dd4c", "#f2bb3f", "#ee8a35", "#e0552c", "#b40426"];
+/** Escala de contornos de ETABS, SAFE y SAP2000 (medida en sus capturas): 15 bandas, de magenta (mínimo) a azul (máximo). */
+export const ESCALA_CONTORNO = ["#c800c8", "#e40064", "#ff0000", "#ff4000", "#ff8000", "#ffaa00", "#ffd400", "#ffff00", "#80ff00", "#00ff00",
+  "#00ff80", "#00ffff", "#00aaff", "#0055ff", "#0000ff"];
 
-/** Escala de D/C por tramos, como el resumen de diseño de ETABS. */
+/** Escala de D/C por tramos, como el resumen de diseño de ETABS (0.5–0.7 en azul franco: no se confunde con el gris). */
 export const ESCALA_DC: { hasta: number; color: string }[] = [
-  { hasta: 0.5, color: "#9aa9bb" }, { hasta: 0.7, color: "#4caf50" }, { hasta: 0.9, color: "#e2c22b" },
+  { hasta: 0.5, color: "#9aa9bb" }, { hasta: 0.7, color: "#3f7fd6" }, { hasta: 0.9, color: "#e2c22b" },
   { hasta: 1.0, color: "#f08c2a" }, { hasta: Infinity, color: "#dc2626" },
 ];
 
 export const colorDC = (dc: number): string => (ESCALA_DC.find((t) => dc <= t.hasta) ?? ESCALA_DC[ESCALA_DC.length - 1]).color;
-
-/** Color de la escala continua para t ∈ [0, 1]. */
-export const colorContorno = (t: number): string => ESCALA_CONTORNO[Math.min(ESCALA_CONTORNO.length - 1, Math.max(0, Math.floor(t * ESCALA_CONTORNO.length)))];

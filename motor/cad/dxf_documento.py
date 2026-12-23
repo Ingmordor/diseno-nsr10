@@ -12,6 +12,7 @@ Se usa el mismo código de dibujo que con AutoCAD en vivo: capas, estilos, cotas
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import math
@@ -170,6 +171,8 @@ class _Polilinea(_Entidad):
     def __setattr__(self, prop: str, val: Any) -> None:
         if prop == "Closed":
             self._ent.closed = bool(val)
+        elif prop == "LinetypeGeneration":                 # el patrón del tipo de línea sigue de corrido por los vértices
+            self._ent.dxf.flags = (self._ent.dxf.flags | 128) if val else (self._ent.dxf.flags & ~128)
         else:
             super().__setattr__(prop, val)
 
@@ -237,6 +240,17 @@ class _Cota:
         dim.render()
 
 
+@functools.lru_cache(maxsize=None)
+def _patrones() -> Dict[str, Any]:
+    from ezdxf.tools import pattern
+    return pattern.load()
+
+
+def _patron(nombre: str) -> List[Any]:
+    """Definición del patrón en acadiso.pat (ezdxf)."""
+    return _patrones()[nombre.upper()]
+
+
 class _EspacioModelo:
     def __init__(self, doc: "DocumentoDXF") -> None:
         self._doc = doc
@@ -290,6 +304,15 @@ class DocumentoDXF:
 
     def Regen(self, _modo: int = 1) -> None:
         pass
+
+    def achurado_patron(self, bucles: List[List[Tuple[float, float]]], patron: str, escala: float, angulo: float,
+                        capa: str) -> None:
+        """HATCH con un patrón de acadiso.pat (las definiciones de ezdxf, las mismas que dibuja la app: lib/
+        patronesAchurado.ts); los bucles interiores son huecos (estilo Normal, par-impar)."""
+        h = self.msp.add_hatch(dxfattribs={"layer": capa})
+        h.set_pattern_fill(patron, color=256, angle=float(angulo), scale=float(escala), definition=_patron(patron))
+        for b in bucles:
+            h.paths.add_polyline_path(b, is_closed=True)
 
     def recortar_x(self, xa: float, xb: float, desde: int = 0) -> None:
         """Deja solo lo que cae entre las abscisas ``xa`` y ``xb`` (un tramo de una viga): recorta líneas y polilíneas en

@@ -14,6 +14,10 @@ export interface DatosTorsion {
   Vu: number; Vs: number; VsCentro: number;
   /** cm², acero colocado por encima del requerido por flexión, arriba y abajo. */
   excedenteSup: number; excedenteInf: number;
+  /** E.060 11.6.2.2: torsión de compatibilidad, Tu ≤ ϕTcr (ver `torsionCompatibilidad`). */
+  compatibilidad?: boolean;
+  /** cm: mayor separación de estribos (db ≥ 0.042·s) y diámetro de las barras longitudinales de las esquinas. */
+  sEstribo?: number; dbLong?: number;
 }
 
 export interface ResultadoTorsion {
@@ -21,27 +25,35 @@ export interface ResultadoTorsion {
   umbral: number; phiTcr: number; requiere: boolean;
   /** kg/cm²: esfuerzo combinado de corte y torsión y su límite. */
   vCombinado: number; vMaximo: number; dc: number;
-  /** cm²/cm, por rama. */
+  /** cm²/cm, por rama (de diseño: 0 si la torsión se desprecia). */
   AtS: number; AtSCentro: number; AvS: number; AvSCentro: number;
+  /** cm²/cm, por rama, con el Tu actuante aunque no supere el umbral (lo que pediría la torsión). */
+  AtSCalc: number; AtSCalcCentro: number;
   /** cm² */
   AlCalc: number; AlMin: number; AlDiseno: number; excedente: number; AlNeto: number;
   /** cm separación por torsión y corte con el estribo actual, y el tope Ph/8 y 30 cm. */
   sTorsion: number; sTorsionCentro: number; sLimite: number;
+  /** s (cm) del área mínima de estribos cerrados (11.6.5.2): 2·Ab·fy/(máx(0.2√f'c, 3.5)·bw). */
+  sMinimo: number;
   distribucion: string;
+  /** Tu de diseño (tonf·m): los de entrada o, con torsión de compatibilidad, mín(Tu, ϕTcr). */
+  TuDiseno: number; TuCentroDiseno: number; compatibilidad: boolean;
 }
 
-/** Barras por cara lateral que cubren Al/2 con el menor acero, con separación ≤ 30 cm y db ≥ s/24 (E.060 11.6.6.2). */
-function distribucionAl(AlNeto: number, h: number, recLibre: number, dbEst: number): string {
-  if (AlNeto <= 1e-3) return "No hace falta: el excedente de flexión lo cubre";
-  const porCara = AlNeto / 2, hLibre = h - 2 * (recLibre + dbEst);
+/** Barras por cara lateral que cubren Al/2 con el menor acero, con separación ≤ 30 cm entre las barras superior e inferior y
+ *  db ≥ máx(3/8", 0.042·s del estribo) (E.060 11.6.6.2), como DetalladorContinuo._refuerzo_piel. */
+function distribucionAl(AlNeto: number, h: number, recLibre: number, dbEst: number, sEstribo: number, dbLong: number): string {
+  const porCara = AlNeto / 2, hLibre = h - 2 * (recLibre + dbEst) - dbLong;
+  const nSep = Math.max(0, Math.ceil(hLibre / 30 - 1e-9) - 1), dbMin = Math.max(0.95, 0.042 * sEstribo);
   const opciones = DIAMETROS_AL.flatMap((diam) => {
     const { area, diam: db } = TABLA_ACEROS[diam];
-    const n = Math.max(1, Math.ceil(porCara / area - 1e-9), Math.ceil(hLibre / 30 - 1e-9) - 1);
-    const s = hLibre / (n + 1);
-    return n <= 5 && db >= Math.max(s / 24, 0.95) ? [{ diam, n, s, total: n * area }] : [];
+    const n = Math.max(nSep, porCara > 1e-3 ? Math.ceil(porCara / area - 1e-9) : 0);
+    return n <= 6 && db >= dbMin - 1e-6 ? [{ diam, n, s: hLibre / (n + 1), total: n * area }] : [];
   }).sort((p, q) => p.total - q.total || p.n - q.n);
   const m = opciones[0];
-  return m ? `${m.n}ø${m.diam} por cara lateral (${m.total.toFixed(2)} cm² ≥ ${porCara.toFixed(2)} cm², cada ${m.s.toFixed(0)} cm)` : `${porCara.toFixed(2)} cm² por cara: revisar la sección`;
+  if (!m) return `${porCara.toFixed(2)} cm² por cara: revisar la sección`;
+  if (m.n === 0) return "No hace falta: el excedente de flexión lo cubre";
+  return `${m.n}Ø${m.diam} por cara lateral (${m.total.toFixed(2)} cm² ≥ ${porCara.toFixed(2)} cm², cada ${m.s.toFixed(0)} cm)`;
 }
 
 /**
@@ -65,11 +77,14 @@ export function propiedadesTorsion(fc: number, fy: number, b: number, h: number,
 export function disenoTorsion(q: DatosTorsion): ResultadoTorsion {
   const { fc, fy, b, d } = q;
   const { raiz, Acp, Pcp, Aoh, Ph, Ao, umbral, phiTcr } = propiedadesTorsion(fc, fy, b, q.h, q.recLibre, q.dbEst);
-  const requiere = Math.max(q.Tu, q.TuCentro) > umbral;
-  const vCombinado = Math.hypot((q.Vu * 1000) / (b * d), (q.Tu * 1e5 * Ph) / (1.7 * Aoh * Aoh));
+  const compatibilidad = !!q.compatibilidad;
+  const Tu = compatibilidad ? Math.min(q.Tu, phiTcr) : q.Tu, TuCentro = compatibilidad ? Math.min(q.TuCentro, phiTcr) : q.TuCentro;
+  const requiere = Math.max(Tu, TuCentro) > umbral;
+  const vCombinado = Math.hypot((q.Vu * 1000) / (b * d), (Tu * 1e5 * Ph) / (1.7 * Aoh * Aoh));
   const vMaximo = PHI_T * (0.53 + 2.1) * raiz;
-  const At = (T: number) => (requiere ? (T * 1e5) / (2 * PHI_T * Ao * fy) : 0);
-  const AtS = At(q.Tu), AtSCentro = At(q.TuCentro);
+  const AtCalc = (T: number) => (T * 1e5) / (2 * PHI_T * Ao * fy);
+  const At = (T: number) => (requiere ? AtCalc(T) : 0);
+  const AtS = At(Tu), AtSCentro = At(TuCentro);
   const Av = (Vs: number) => (Vs * 1000) / (fy * d);
   const AvS = Av(q.Vs), AvSCentro = Av(q.VsCentro);
   const sCon = (at: number, av: number) => {
@@ -83,7 +98,17 @@ export function disenoTorsion(q: DatosTorsion): ResultadoTorsion {
   const AlNeto = Math.max(0, AlDiseno - excedente);
   return {
     Acp, Pcp, Aoh, Ao, Ph, umbral, phiTcr, requiere, vCombinado, vMaximo, dc: vCombinado / vMaximo, AtS, AtSCentro, AvS, AvSCentro,
+    AtSCalc: AtCalc(Tu), AtSCalcCentro: AtCalc(TuCentro),
     AlCalc, AlMin, AlDiseno, excedente, AlNeto, sTorsion: sCon(AtS, AvS), sTorsionCentro: sCon(AtSCentro, AvSCentro), sLimite: Math.min(Ph / 8, 30),
-    distribucion: requiere ? distribucionAl(AlNeto, q.h, q.recLibre, q.dbEst) : "No requiere: Tu no supera el umbral",
+    sMinimo: (2 * q.areaEst * fy) / (Math.max(0.2 * raiz, 3.5) * b),
+    distribucion: requiere ? distribucionAl(AlNeto, q.h, q.recLibre, q.dbEst, q.sEstribo ?? 0, q.dbLong ?? 1.59) : "No requiere: Tu no supera el umbral",
+    TuDiseno: Tu, TuCentroDiseno: TuCentro, compatibilidad,
   };
+}
+
+/** Torsión de compatibilidad en el tramo k (la de defecto), salvo que esté marcado de equilibrio: como
+ *  DetalladorContinuo._torsion_compatibilidad del motor. */
+export function torsionCompatibilidad(cfg: { torsion_por_defecto?: string; tramos_torsion_equilibrio?: number[]; tramos_torsion_compatibilidad?: number[] }, k: number): boolean {
+  if ((cfg.tramos_torsion_equilibrio ?? []).includes(k)) return false;
+  return (cfg.torsion_por_defecto ?? "compatibilidad") === "compatibilidad" || (cfg.tramos_torsion_compatibilidad ?? []).includes(k);
 }

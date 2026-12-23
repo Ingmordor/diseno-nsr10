@@ -6,25 +6,21 @@
 //   quedar por dentro de las barras del borde.
 // El borde puede ser del propio paño o del paño al que llega (encuentro en L, T o C, se crucen los ejes o se toquen cara
 // a cara): la barra recorre todo el concreto continuo.
-// En el borde la barra llega a ≤ 15 cm de la cara extrema y desarrolla fy dentro del núcleo (ACI 318-19 18.10.6.4(k)):
-// recta si el núcleo da ld (E.060 12.2) y Av·fy/s del alma ≤ Ash·fyt/s del borde; si no, con gancho estándar de 90°
-// (ldh, E.060 12.5.2). Un extremo sin borde confinado termina en gancho de 90°.
-import { ldE060 } from "../engine/capacidad";
-import { AREA_BARRA, REC_MALLA, recMallaVertical, tramoContinuo } from "../store/useMuroStore";
+// En el borde la barra termina en gancho estándar de 90° que enganche el refuerzo del borde y desarrolla fy dentro del
+// núcleo (ldh, E.060 12.5.2 y 21.9.7.6 g). Un extremo sin borde confinado también termina en gancho de 90° (21.9.7.7 b).
+import { REC_MALLA, recMallaVertical, tramoContinuo } from "../store/useMuroStore";
 import type { ArmadoHorizontalMuro, PanelMuro, SeccionMuro, ZonaBordeMuro } from "../types/muroDTO";
 import { diametroCm } from "./piezasMuro";
 import type { P2 } from "./piezasTransversales";
 
-/** Distancia máxima del extremo de la barra a la cara extrema del muro (cm): ACI 318-19 18.10.6.4(k). */
-export const A_CARA_MAX = 15;
 /** Grifado: desplazamiento transversal máximo 1 por cada 6 a lo largo de la barra. */
 export const PENDIENTE_GRIFADO = 6;
 
 export const armadoHorizontal = (p: PanelMuro): ArmadoHorizontalMuro => p.armado_h ?? "exterior";
 
 export interface AnclajeHorizontal {
-  /** recto | gancho (90°) en un borde confinado; libre: extremo sin borde (gancho de 90°); continuo: sigue en el paño alineado. */
-  tipo: "recto" | "gancho" | "libre" | "continuo";
+  /** gancho (90°) en un borde confinado; libre: extremo sin borde (gancho de 90°); continuo: sigue en el paño alineado. */
+  tipo: "gancho" | "libre" | "continuo";
   zona?: string;
   /** Longitud exigida (ld o ldh) y la que da el núcleo confinado hasta el extremo de la barra (cm). */
   requerido: number;
@@ -32,8 +28,6 @@ export interface AnclajeHorizontal {
   /** Distancia del extremo de la barra (o del borde exterior del gancho) a la cara extrema del muro (cm). */
   aCara: number;
   cumple: boolean;
-  /** Por qué no pudo terminar recta (si lleva gancho en un borde). */
-  motivo?: string;
 }
 
 export interface BarraHorizontalMuro {
@@ -96,8 +90,7 @@ export function mallaHorizontal(sec: SeccionMuro, fc: number, fy: number): Barra
     const d = p.d_malla_h ?? '3/8"', dh = diametroCm(d), dv = diametroCm(p.d_malla_v ?? '3/8"');
     const doble = (p.cortinas ?? 2) >= 2;
     const armado = armadoHorizontal(p);
-    const ld = ldE060(dh, true, fc, fy), ldh = ldhE060(dh, fc, fy);
-    const avWeb = ((doble ? 2 : 1) * (AREA_BARRA[d] ?? 0.71)) / Math.max(1, p.s_malla_h ?? 20);
+    const ldh = ldhE060(dh, fc, fy);
 
     // Extremo que sigue en otro paño alineado: la barra continúa, no se ancla
     const continuo = ([[p.x1, p.y1], [p.x2, p.y2]] as const).map(([x, y]) => sec.paneles.some((q) => {
@@ -155,19 +148,10 @@ export function mallaHorizontal(sec: SeccionMuro, fc: number, fy: number): Barra
         const z = zr.z, rz = z.rec_libre ?? 2.5, dEst = z.d_estribo ?? '3/8"';
         const uNucleo = zr.b - zr.a - rz;                    // el núcleo empieza en la cara exterior del estribo del lado del alma
         const uGancho = rz + diametroCm(dEst) + dh / 2;      // contra el estribo del extremo, abrazando sus barras
-        const uRecta = Math.max(uGancho, Math.min(A_CARA_MAX, uNucleo - ld));
-        const ashPar = (2 * (AREA_BARRA[dEst] ?? 0.71)) / Math.max(1, z.s_estribo ?? 12.5);
-        const cabeLd = uNucleo - uRecta >= ld - 1e-6, cuantiaOk = avWeb <= ashPar + 1e-9;
-        if (cabeLd && cuantiaOk) {
-          return { u: uRecta, gancho: false, anclaje: { tipo: "recto", zona: z.id, requerido: ld, disponible: uNucleo - uRecta, aCara: uRecta, cumple: true } };
-        }
         const disp = uNucleo - (uGancho - dh / 2);
         return {
           u: uGancho, gancho: true,
-          anclaje: {
-            tipo: "gancho", zona: z.id, requerido: ldh, disponible: disp, aCara: uGancho - dh / 2, cumple: disp >= ldh - 1e-6,
-            motivo: !cabeLd ? `el núcleo no da ld = ${ld.toFixed(1)} cm` : "Av·fy/s del alma > Ash·fyt/s del borde",
-          },
+          anclaje: { tipo: "gancho", zona: z.id, requerido: ldh, disponible: disp, aCara: uGancho - dh / 2, cumple: disp >= ldh - 1e-6 },
         };
       };
       const f0 = fin(0), f1 = fin(1);
@@ -223,8 +207,5 @@ export function textoAnclaje(a: AnclajeHorizontal): string {
   const cm = (v: number) => `${v.toFixed(1)} cm`;
   if (a.tipo === "continuo") return "continúa en el paño alineado";
   if (a.tipo === "libre") return `extremo sin borde confinado: gancho de 90° a ${cm(a.aCara)} de la cara`;
-  const base = a.tipo === "recto"
-    ? `${a.zona} · recta: ld = ${cm(a.requerido)} ≤ ${cm(a.disponible)} en el núcleo`
-    : `${a.zona} · gancho 90°: ldh = ${cm(a.requerido)} ${a.cumple ? "≤" : ">"} ${cm(a.disponible)} en el núcleo`;
-  return `${base}; termina a ${cm(a.aCara)} de la cara${a.motivo ? ` (${a.motivo})` : ""}`;
+  return `${a.zona} · gancho 90°: ldh = ${cm(a.requerido)} ${a.cumple ? "≤" : ">"} ${cm(a.disponible)} en el núcleo; termina a ${cm(a.aCara)} de la cara`;
 }

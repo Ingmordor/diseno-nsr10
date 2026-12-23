@@ -4,6 +4,7 @@ import { formatoCota } from "../../lib/geometria";
 import { useBeamStore } from "../../store/useBeamStore";
 import { useCimentacionStore } from "../../store/useCimentacionStore";
 import type { ResultadoColumna } from "../../types/columnaDTO";
+import { COLOR_SECCION } from "../../lib/coloresSeccion";
 
 /** Pisos y vigas alrededor de la columna, leídos del modelo del edificio abierto. */
 export function useContextoColumna(r: ResultadoColumna): ContextoColumna {
@@ -21,8 +22,9 @@ export interface Paleta {
 }
 
 export const PALETA_PANTALLA: Paleta = {
-  concreto: "var(--sb-section-fill)", bordeConcreto: "var(--sb-concrete-line)", columna: "var(--sb-bg)", zonaLo: "rgba(14,165,233,0.10)",
-  empalme: "rgba(234,88,12,0.13)", barra: "var(--sb-corrida)", estribo: "var(--sb-text)", cota: "var(--sb-cota)", texto: "var(--sb-text)",
+  concreto: COLOR_SECCION.concreto, bordeConcreto: "var(--sb-concrete-line)", columna: "var(--sb-bg)", zonaLo: "rgba(14,165,233,0.10)",
+  // Estribos del azul del estribo de la sección (COLOR_SECCION): el alzado y la sección hablan el mismo idioma
+  empalme: "rgba(234,88,12,0.13)", barra: "var(--sb-corrida)", estribo: COLOR_SECCION.estribo, cota: "var(--sb-cota)", texto: "var(--sb-text)",
   guia: "var(--sb-text-dim)",
 };
 export const PALETA_MEMORIA: Paleta = {
@@ -43,6 +45,9 @@ const REC_EXTREMO = 7, GANCHO = 25;
 
 /** Ancho aproximado de un texto en px. */
 export const anchoTexto = (t: string, fs: number) => t.length * fs * 0.56;
+
+/** Grosor del estribo en los alzados (columnas y placas): el mismo trazo en los dos dibujos hermanos. */
+export const GROSOR_ESTRIBO = 0.75;
 
 /** Separación en cm, sin ceros de más: 7.5, 10, 12.5. */
 export const cm = (v: number) => `${+v.toFixed(1)} cm`;
@@ -112,7 +117,7 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
   const so = cm(c.So), sr = cm(c.resto), sn = cm(c.s_nudo);
   const nudoInf = inf && !c.zuncho ? c.posiciones_nudo.map((z) => -z).filter((z) => z > -hInf + 2) : [];
   const zonas: [number, number, string][] = [];
-  if (c.zuncho) zonas.push([0, H, `Zuncho @ ${so}`]);
+  if (c.zuncho) zonas.push([0, H, `Zuncho @${formatoCota(c.So / 100)}`]);   // como el rótulo: «Zuncho Ø3/8"@.05»
   else {
     if (c.posiciones_nudo.length > 0) zonas.push([H, H + Hn, `S = ${sn}`]);
     if (!centro || (c.resto === c.So && c.tramos.length <= 1)) zonas.push([0, H, `So = ${so}`]);
@@ -177,12 +182,12 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
     );
   };
 
-  /** Tramo de columna cortado que sigue sobre o bajo un nudo. */
-  const tramo = (zA: number, zB: number, corteArriba: boolean) => (
+  /** Tramo de columna cortado que sigue sobre o bajo un nudo; dl, dr: caras corridas hacia adentro (px), por cambio de sección. */
+  const tramo = (zA: number, zB: number, corteArriba: boolean, dl = 0, dr = 0) => (
     <g>
-      <rect x={xl} y={Y(zB)} width={b} height={(zB - zA) * k} fill={p.concreto} />
-      {borde(xl, Y(zA), xl, Y(zB))}{borde(xr, Y(zA), xr, Y(zB))}
-      {corteH(corteArriba ? Y(zB) : Y(zA), xl, xr)}
+      <rect x={xl + dl} y={Y(zB)} width={b - dl - dr} height={(zB - zA) * k} fill={p.concreto} />
+      {borde(xl + dl, Y(zA), xl + dl, Y(zB))}{borde(xr - dr, Y(zA), xr - dr, Y(zB))}
+      {corteH(corteArriba ? Y(zB) : Y(zA), xl + dl, xr - dr)}
     </g>
   );
 
@@ -194,14 +199,49 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
   // Gancho a escala, sin que los de cada cara se toquen en el techo ni salgan de la cimentación
   const ganchoCim = Math.min(GANCHO * k * 1.5, vuelo * 0.5), ganchoTecho = Math.min(GANCHO * k, b * 0.22);
   const desplazo = Math.max(2.2, b * 0.035);
+  // Cambio de sección arriba (E.060 7.8): cada barra se corre hasta la cara nueva (cm, + hacia la derecha). Si se corre
+  // menos de 7.5 cm se dobla con pendiente 1:6 y termina de doblarse en la cara superior del nudo; si no, termina con
+  // gancho en el nudo y lleva una espiga (7.8.1.5): ld bajo la cara superior del nudo y, sobre ella, el empalme normal
+  // de la columna (Ls); en pórticos y dual II el empalme solo va en la mitad central (21.6.3.2), así que la espiga sigue
+  // hasta allí: sale del tramo dibujado
+  const cambio = !cx.ultimo && cx.cambioSup ? cx.cambioSup : null;
+  const kx = b / ancho, zTope = H + Hn;
+  const [xbMin, xbMax] = [Math.min(...posX), Math.max(...posX)];
+  const corrimiento = (x: number) => {
+    if (!cambio) return 0;
+    const t = xbMax > xbMin ? (x - xbMin) / (xbMax - xbMin) : 0.5;
+    return cambio.izq * (1 - t) - cambio.der * t;
+  };
+  const dbMax = Math.max(...r.seccion.barras.map((q) => q.db));
+  const ld = (r.fy * dbMax) / ((dbMax <= 1.905 + 1e-6 ? 8.2 : 6.6) * Math.sqrt(r.fc));     // 12.2.2 (cm)
+  const porticos = [r.sistema?.X, r.sistema?.Y].some((q) => q === "SPE" || q === "Dual tipo II");
+  const lsEspiga = r.empalme?.Ls ? r.empalme.Ls : 1.3 * ld;                                // el empalme normal de la columna
+  const rotulos16: { x: number; y: number; hacia: number }[] = [];
   const barras = posX.map((x) => {
     const hacia = x < xm ? -1 : 1;                 // gancho de la cimentación hacia afuera; el del techo, hacia adentro
+    const e = corrimiento(x);
+    const adentro = e * hacia < -0.5;               // la cara de arriba entra: la barra se corre hacia el centro
+    const espiga = adentro && Math.abs(e) >= 7.5;
     const tramos: [number, number, number][] = emp ? [[x, zBarraInf, emp[1]], [x - hacia * desplazo, emp[0], zBarraSup]] : [[x, zBarraInf, zBarraSup]];
+    const [xs, za, zb] = tramos[tramos.length - 1];
+    let ultimo: ReactNode;
+    if (espiga) {
+      const zFin = zTope - REC_EXTREMO;
+      ultimo = <>
+        <line x1={xs} x2={xs} y1={Y(za)} y2={Y(zFin)} /><line x1={xs} x2={xs - hacia * ganchoTecho} y1={Y(zFin)} y2={Y(zFin)} />
+        <line x1={xs + e * kx} x2={xs + e * kx} y1={Y(Math.max(za, zTope - ld))} y2={Y(Math.min(zb, porticos ? Infinity : zTope + lsEspiga))} />
+      </>;
+    } else if (adentro) {
+      const zq = Math.max(za, zTope - 6 * Math.abs(e));
+      if (rotulos16.every((q) => q.hacia !== hacia)) rotulos16.push({ x: xs + (e * kx) / 2, y: Y((zq + zTope) / 2), hacia });
+      ultimo = <polyline points={`${xs},${Y(za)} ${xs},${Y(zq)} ${xs + e * kx},${Y(zTope)} ${xs + e * kx},${Y(zb)}`} />;
+    } else ultimo = <line x1={xs} x2={xs} y1={Y(za)} y2={Y(zb)} />;
     return (
-      <g key={`b${x}`} stroke={p.barra} strokeWidth={1.3} fill="none" strokeLinecap="round">
-        {tramos.map(([xb, za, zb]) => <line key={za} x1={xb} x2={xb} y1={Y(za)} y2={Y(zb)} />)}
+      <g key={`b${x}`} stroke={p.barra} strokeWidth={1.3} fill="none" strokeLinecap="round" strokeLinejoin="round">
+        {tramos.slice(0, -1).map(([xb, a, zb2]) => <line key={a} x1={xb} x2={xb} y1={Y(a)} y2={Y(zb2)} />)}
+        {ultimo}
         {cx.cimentacion && <line x1={x} x2={x + hacia * ganchoCim} y1={Y(zBarraInf)} y2={Y(zBarraInf)} />}
-        {cx.ultimo && (() => { const xs = emp ? x - hacia * desplazo : x; return <line x1={xs} x2={xs - hacia * ganchoTecho} y1={Y(zBarraSup)} y2={Y(zBarraSup)} />; })()}
+        {cx.ultimo && <line x1={xs} x2={xs - hacia * ganchoTecho} y1={Y(zBarraSup)} y2={Y(zBarraSup)} />}
       </g>
     );
   });
@@ -216,6 +256,26 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
   // Separación de cada zona: a la derecha de la columna, a la altura del centro de la zona (sin líneas guía)
   const ysTexto = separar(zonas.map(([a, zb]) => Y((a + zb) / 2) + fs * 0.35), fs * 1.4);
 
+  // Espesor del cimiento: centrado en el vuelo derecho, entre la cara de la columna y el corte, con aire a cada lado.
+  // Si no cabe en una línea va en dos (nombre / e = …) y, si aún no cabe, con letra algo menor.
+  let rotuloCimiento: ReactNode = null;
+  if (cx.cimentacion) {
+    const AIRE = 7, libre = Math.max(0, vuelo - 2 * AIRE);
+    const nombre = cx.conZapata ? "Zapata" : "Cimiento", esp = `e = ${formatoCota(CIMIENTO / 100)}`;
+    const una = `${nombre} ${esp}`;
+    let fc = fs * 0.92;
+    const lineas = anchoTexto(una, fc) <= libre ? [una] : [nombre, esp];
+    const ancho = Math.max(...lineas.map((t) => anchoTexto(t, fc)));
+    if (ancho > libre) fc = Math.max(fs * 0.75, (fc * libre) / ancho);
+    const paso = fc * 1.15, y0 = Y(-CIMIENTO / 2) + fc * 0.35 - ((lineas.length - 1) * paso) / 2;
+    rotuloCimiento = (
+      <text x={xr + vuelo / 2} y={y0} textAnchor="middle" fill={p.texto} fontSize={fc}
+            stroke={p.concreto} strokeWidth={2.6} strokeLinejoin="round" paintOrder="stroke">
+        {lineas.map((t, i) => <tspan key={t} x={xr + vuelo / 2} dy={i ? paso : 0}>{t}</tspan>)}
+      </text>
+    );
+  }
+
   return (
     <g fontSize={fs}>
       {/* Abajo: cimentación, o el nudo del piso de abajo con su tramo de columna */}
@@ -226,9 +286,7 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
           {corteV(xl - vuelo, Y(0), Y(-CIMIENTO))}{corteV(xr + vuelo, Y(0), Y(-CIMIENTO))}
           {corteH(Y(-CIMIENTO), xl - vuelo, xr + vuelo)}
           {/* Espesor de la zapata (planta de la base; 0.75 m fijo mientras no haya diseño) */}
-          <text x={xr + vuelo * 0.55} y={Y(-CIMIENTO / 2) + fs * 0.35} textAnchor="middle" fill={p.texto} fontSize={fs * 0.92}>
-            {`${cx.conZapata ? "Zapata" : "Cimiento"} e = ${formatoCota(CIMIENTO / 100)}`}
-          </text>
+          {rotuloCimiento}
         </g>
       ) : (
         <>
@@ -238,22 +296,28 @@ export function AlzadoEstribos({ r, w, h, p, fs, ctx, resalte, onEstribos }: {
       )}
       {/* Nudo superior, y la columna que sigue si no es el último piso */}
       {nudo(H, H + Hn, cx.sup, "nsup", cx.ultimo, false)}
-      {!cx.ultimo && tramo(H + Hn, zMax, true)}
+      {!cx.ultimo && tramo(H + Hn, zMax, true, Math.max(-b * 0.3, (cambio?.izq ?? 0) * kx), Math.max(-b * 0.3, (cambio?.der ?? 0) * kx))}
       {/* Altura libre: zonas de confinamiento y empalme */}
       <rect x={xl} y={Y(H)} width={b} height={H * k} fill={p.columna} />
       {!c.zuncho && [[0, Lo], [H - Lo, H]].map(([a, zb]) => <rect key={a} x={xl} y={Y(zb)} width={b} height={(zb - a) * k} fill={p.zonaLo} />)}
       {emp && <rect x={xl} y={Y(emp[1])} width={b} height={(emp[1] - emp[0]) * k} fill={p.empalme} />}
       {borde(xl, Y(0), xl, Y(H))}{borde(xr, Y(0), xr, Y(H))}
       {/* Estribos: libres sólidos; en los nudos, punteados (dentro de la viga); en los tramos que siguen, tenues */}
-      {c.posiciones.map((z) => <line key={z} x1={xe1} x2={xe2} y1={Y(z)} y2={Y(z)} stroke={p.estribo} strokeWidth={0.6} />)}
-      {c.posiciones_nudo.map((z) => <line key={`n${z}`} x1={xe1} x2={xe2} y1={Y(H + z)} y2={Y(H + z)} stroke={p.estribo} strokeWidth={0.6} strokeDasharray="3 2" />)}
-      {nudoInf.map((z) => <line key={`ni${z}`} x1={xe1} x2={xe2} y1={Y(z)} y2={Y(z)} stroke={p.estribo} strokeWidth={0.6} strokeDasharray="3 2" />)}
+      {c.posiciones.map((z) => <line key={z} x1={xe1} x2={xe2} y1={Y(z)} y2={Y(z)} stroke={p.estribo} strokeWidth={GROSOR_ESTRIBO} />)}
+      {c.posiciones_nudo.map((z) => <line key={`n${z}`} x1={xe1} x2={xe2} y1={Y(H + z)} y2={Y(H + z)} stroke={p.estribo} strokeWidth={0.7} strokeDasharray="3 2" />)}
+      {nudoInf.map((z) => <line key={`ni${z}`} x1={xe1} x2={xe2} y1={Y(z)} y2={Y(z)} stroke={p.estribo} strokeWidth={0.7} strokeDasharray="3 2" />)}
       {continuos.map((z) => <line key={`t${z}`} x1={xe1} x2={xe2} y1={Y(z)} y2={Y(z)} stroke={p.estribo} strokeWidth={0.6} opacity={0.4} />)}
       {barras}
-      {/* Separación de cada zona; sobre la viga, con un halo del color del fondo */}
-      {zonas.map(([a, , t], i) => (
-        <text key={`z${a}`} x={xTexto} y={ysTexto[i]} fontSize={fs} fill={p.texto} stroke={p.columna} strokeWidth={2.6} strokeLinejoin="round" paintOrder="stroke">{t}</text>
+      {rotulos16.map((q) => (
+        <text key={`p${q.hacia}`} x={q.x - q.hacia * 4} y={q.y + fs * 0.35} textAnchor={q.hacia < 0 ? "start" : "end"} fontSize={fs * 0.9} fill={p.texto}
+              stroke={p.concreto} strokeWidth={2.6} strokeLinejoin="round" paintOrder="stroke">1:6</text>
       ))}
+      {/* Separación de cada zona; sobre la viga, con un halo del color del fondo */}
+      {zonas.map(([a, zb, t], i) => {
+        // Sobre la viga del nudo, halo del concreto (no una caja blanca sobre el gris)
+        const sobreViga = (a >= H && cx.sup.der) || (zb <= 0 && !!inf?.der);
+        return <text key={`z${a}`} x={xTexto} y={ysTexto[i]} fontSize={fs} fill={p.texto} stroke={sobreViga ? p.concreto : p.columna} strokeWidth={2.6} strokeLinejoin="round" paintOrder="stroke">{t}</text>;
+      })}
       {/* Cotas: zonas, altura libre y empalme junto a la columna; el peralte del nudo en el extremo de la viga */}
       {cadena(cadena1, xCad1)}
       {cadena(cadena2, xCad2)}

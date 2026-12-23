@@ -70,8 +70,12 @@ class FuenteEtabs:
                  usar_articulado_vg: bool = False, usar_corregido_axiales: bool = False,
                  metodo_gravedad: str = "modificadores_ea", factor_axial_columnas: float = 100.0,
                  factor_axial_muros: float = 100.0, casos_asignados: Optional[Dict[str, List[str]]] = None,
-                 envolvente_propia: bool = False) -> None:
+                 envolvente_propia: bool = False, ruta_articulado_usuario: Optional[str] = None,
+                 ruta_axial_usuario: Optional[str] = None) -> None:
         self.ruta_modelo = ruta_modelo or None
+        # Modelos auxiliares hechos por el usuario (si no, el programa crea sus copias)
+        self.ruta_articulado_usuario = ruta_articulado_usuario or None
+        self.ruta_axial_usuario = ruta_axial_usuario or None
         self.config = config
         self.combo_envolvente = combo_envolvente or None
         self.combo_servicio = combo_servicio or None
@@ -84,7 +88,7 @@ class FuenteEtabs:
         self.metodo_gravedad = metodo_gravedad
         self.factor_axial_columnas = float(factor_axial_columnas)
         self.factor_axial_muros = float(factor_axial_muros)
-
+        self.reacciones_muros = False           # modelo para la cimentación: reacciones por nudo de los muros
     def disponible(self) -> bool:
         try:
             import comtypes.client  # noqa: F401
@@ -133,7 +137,8 @@ class FuenteEtabs:
         finally:
             conector.desconectar()
         env, serv = sugerir_combos(cargas)
-        filas: List[Dict[str, Any]] = [{"nombre": c.nombre, "tipo": f"Combinación: {c.tipo}", "es_combo": True}
+        # Una combinación sin casos (creada y dejada vacía) da cero: se marca para no asignarla por error
+        filas: List[Dict[str, Any]] = [{"nombre": c.nombre, "tipo": f"Combinación: {c.tipo}" + ("" if c.items else " (vacía)"), "es_combo": True}
                                        for c in cargas.combinaciones]
         filas += [{"nombre": c.nombre, "tipo": f"Caso ({c.tipo})", "es_combo": False} for c in cargas.casos]
         return {"archivo": meta.archivo, "programa": meta.version_programa, "analizado": meta.analizado,
@@ -179,7 +184,8 @@ class FuenteEtabs:
             factor_axial_muros=self.factor_axial_muros, combo_envolvente=self.combo_envolvente,
             combo_servicio=self.combo_servicio, config_armado=self.config,
             casos_columnas=self.casos_columnas, casos_asignados=self.casos_asignados,
-            envolvente_propia=self.envolvente_propia)).ejecutar()
+            envolvente_propia=self.envolvente_propia, ruta_articulado_usuario=self.ruta_articulado_usuario,
+            ruta_axial_usuario=self.ruta_axial_usuario)).ejecutar()
         self._guardar_cache(res.modelo_integrado)
         return res.edificio_integrado
 
@@ -198,7 +204,7 @@ class FuenteEtabs:
                                             envolvente_propia=self.envolvente_propia).extraer()
         finally:
             conector.desconectar()
-        edificio = ConversorEdificio.convertir(modelo, config=self.config)
+        edificio = ConversorEdificio.convertir(modelo, config=self.config, reacciones_muros=self.reacciones_muros)
         self._guardar_cache(modelo)     # en segundo plano, después de lo que la app espera
         return edificio
 
@@ -234,7 +240,8 @@ def obtener_fuente(nombre: str, config: Optional[ConfiguracionArmado] = None, ru
                    usar_corregido_axiales: bool = False, metodo_gravedad: str = "modificadores_ea",
                    factor_axial_columnas: float = 100.0, factor_axial_muros: float = 100.0,
                    casos_asignados: Optional[Dict[str, List[str]]] = None,
-                   envolvente_propia: bool = False) -> FuenteModelo:
+                   envolvente_propia: bool = False, ruta_articulado_usuario: Optional[str] = None,
+                   ruta_axial_usuario: Optional[str] = None) -> FuenteModelo:
     if nombre == "demo":
         return FuenteDemo(config)
     if nombre == "etabs":
@@ -245,7 +252,8 @@ def obtener_fuente(nombre: str, config: Optional[ConfiguracionArmado] = None, ru
                            combo_servicio=combo_servicio, casos_columnas=casos_columnas,
                            usar_articulado_vg=usar_articulado_vg, usar_corregido_axiales=usar_corregido_axiales,
                            metodo_gravedad=metodo_gravedad, factor_axial_columnas=factor_axial_columnas,
-                           factor_axial_muros=factor_axial_muros)
+                           factor_axial_muros=factor_axial_muros, ruta_articulado_usuario=ruta_articulado_usuario,
+                           ruta_axial_usuario=ruta_axial_usuario)
     if nombre == "etabs_json":
         return FuenteEtabsJSON(ruta, config)
     raise ValueError(f"Fuente de modelo desconocida: '{nombre}'. Opciones: {list(FUENTES)}")

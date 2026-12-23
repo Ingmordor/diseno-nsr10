@@ -1,30 +1,26 @@
 // Panel «Zapata»: verificaciones de la zapata activa con los gráficos de graficosZapata.tsx (los mismos de la memoria) y
 // la vista AUTOCAD, que dibuja el plano de lib/planoZapata.ts primitiva por primitiva (planta con el armado total y el
 // corte A-A). Se abre con doble clic en una zapata de la planta de la base; necesita un resultado vigente (Verificar).
-import * as d3 from "d3";
-import { ChevronLeft, ChevronRight, FileText } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { elementosDeZapata } from "../../lib/cimentacion";
+import { elementosDeZapata, hrZapata } from "../../lib/cimentacion";
 import { fmt2 } from "../../lib/geometria";
 import { planoZapata } from "../../lib/planoZapata";
-import { extensionZoom, sinAutoscroll } from "../../lib/zoomSeguro";
 import { useBeamStore } from "../../store/useBeamStore";
 import { resultadoVigente, useCimentacionStore, type ModoZapata, type Zapata } from "../../store/useCimentacionStore";
 import type { ResultadoZapata } from "../../types/cimentacionDTO";
-import { BotonHerramienta, Separador } from "../ui/MenuDesplegable";
-import { useTamano } from "./graficosComunes";
+import { BotonHerramienta } from "../ui/MenuDesplegable";
 import { Lienzo } from "./graficosMuro";
 import { GraficoCorte, GraficoFlexion, GraficoPresion, GraficoPunzonamiento, type GeoZapata } from "./graficosZapata";
-import { BotonVistaAutocad, VistaPlanoMuro } from "./VistaPlanoMuro";
-import { FONDO_AUTOCAD, setVistaAutocadFiel, tintaAutocad, useVistaAutocadFiel } from "../../lib/estiloAutocad";
+import { PlanoConZoom } from "./PlanoConZoom";
 
 const GRUPOS: { id: ModoZapata; et: string; desc: string }[] = [
-  { id: "presiones", et: "PRESIONES", desc: "Presión de contacto de servicio y última por los ejes del elemento" },
-  { id: "corte", et: "CORTE", desc: "Corte en una dirección a d de la cara (E.060 11.3)" },
-  { id: "punzonamiento", et: "PUNZON.", desc: "Punzonamiento a d/2 de la cara (E.060 11.12)" },
-  { id: "flexion", et: "FLEXIÓN", desc: "Momentos de diseño a lo ancho y acero (E.060 15.4)" },
-  { id: "cad", et: "AUTOCAD", desc: "Plano: planta con el armado total y corte A-A" },
+  { id: "presiones", et: "PRESIONES", desc: "Presión de contacto" },
+  { id: "corte", et: "CORTE", desc: "Corte a d de la cara" },
+  { id: "punzonamiento", et: "PUNZON.", desc: "Punzonamiento a d/2 de la cara" },
+  { id: "flexion", et: "FLEXIÓN", desc: "Flexión" },
+  { id: "cad", et: "AUTOCAD", desc: "Plano de la zapata" },
 ];
 
 /** Zapata activa con su resultado vigente y su geometría local. */
@@ -35,10 +31,16 @@ export function useZapataActiva(): { z: Zapata | null; r: ResultadoZapata | null
   const z = cim.zapatas.find((q) => q.id === cim.zapataActiva) ?? null;
   const r = z && resultadoVigente(cim) ? cim.resultado?.zapatas[z.id] ?? null : null;
   const elementos = useMemo(() => (ed && z ? elementosDeZapata(ed, offs, z) : []), [ed, offs, z]);
+  const hrZ = z ? hrZapata(cim, z) : 0;                                                  // relleno sobre esta zapata (fondo común)
   const geo = useMemo<GeoZapata | null>(() => (z ? {
-    Lx: z.x1 - z.x0, Ly: z.y1 - z.y0, h: z.espesor, x0: z.x0, y0: z.y0,
+    Lx: z.x1 - z.x0, Ly: z.y1 - z.y0, h: z.espesor, x0: z.x0, y0: z.y0, hr: hrZ,                // con el relleno: terreno y Df, como en la memoria
     piezas: elementos.flatMap((e) => e.piezas.map((pz) => pz.map(([x, y]) => [x - z.x0, y - z.y0] as [number, number]))),
-  } : null), [z, elementos]);
+    // Contorno unido de cada elemento (placas en L, T o C de una pieza), como en las plantas
+    dibujo: {
+      rellenos: elementos.flatMap((e) => e.dibujo.rellenos.map((pz) => pz.map(([x, y]) => [x - z.x0, y - z.y0] as [number, number]))),
+      bordes: elementos.flatMap((e) => e.dibujo.bordes.map(([a, b]) => [[a[0] - z.x0, a[1] - z.y0], [b[0] - z.x0, b[1] - z.y0]] as [[number, number], [number, number]])),
+    },
+  } : null), [z, elementos, hrZ]);
   return { z, r, geo, elementos };
 }
 
@@ -50,21 +52,22 @@ export function ZapataView() {
   const aviso = (t: string) => <div className="flex h-full items-center justify-center text-[11px] text-[var(--sb-text-dim)]">{t}</div>;
   if (!z) return aviso("Doble clic en una zapata de la planta de la base.");
   if (!r || !geo) return aviso("Sin verificar: use Verificar en la planta de la base.");
-  const par = (a: (w: number, h: number) => JSX.Element, b: (w: number, h: number) => JSX.Element) => (
-    <div className="grid h-full grid-cols-2"><Lienzo>{a}</Lienzo><Lienzo>{b}</Lienzo></div>
+  const par = (a: (w: number, h: number) => JSX.Element, b: (w: number, h: number) => JSX.Element, abajo = true) => (
+    <div className={`grid h-full grid-cols-2${abajo ? " pb-[26px]" : ""}`}><Lienzo>{a}</Lienzo><Lienzo>{b}</Lienzo></div>
   );
   return (
     <div className="relative h-full w-full">
       {modo === "presiones" && (
-        <div className="grid h-full grid-rows-2">
-          {par((w, h) => <GraficoPresion r={r} g={geo} dir="x" clave="servicio" w={w} h={h} />, (w, h) => <GraficoPresion r={r} g={geo} dir="y" clave="servicio" w={w} h={h} />)}
-          {par((w, h) => <GraficoPresion r={r} g={geo} dir="x" clave="ultima" w={w} h={h} />, (w, h) => <GraficoPresion r={r} g={geo} dir="y" clave="ultima" w={w} h={h} />)}
+        // Con la franja de la botonera libre abajo (como el análisis de la escalera): las últimas cotas no quedan tapadas
+        <div className="grid h-full grid-rows-2 pb-[26px]">
+          {par((w, h) => <GraficoPresion r={r} g={geo} dir="x" clave="servicio" w={w} h={h} />, (w, h) => <GraficoPresion r={r} g={geo} dir="y" clave="servicio" w={w} h={h} />, false)}
+          {par((w, h) => <GraficoPresion r={r} g={geo} dir="x" clave="ultima" w={w} h={h} />, (w, h) => <GraficoPresion r={r} g={geo} dir="y" clave="ultima" w={w} h={h} />, false)}
         </div>
       )}
       {modo === "corte" && par((w, h) => <GraficoCorte r={r} g={geo} dir="x" w={w} h={h} />, (w, h) => <GraficoCorte r={r} g={geo} dir="y" w={w} h={h} />)}
-      {modo === "punzonamiento" && <Lienzo>{(w, h) => <GraficoPunzonamiento r={r} g={geo} w={w} h={h} />}</Lienzo>}
+      {modo === "punzonamiento" && <div className="h-full pb-[26px]"><Lienzo>{(w, h) => <GraficoPunzonamiento r={r} g={geo} w={w} h={h} />}</Lienzo></div>}
       {modo === "flexion" && par((w, h) => <GraficoFlexion r={r} g={geo} dir="x" w={w} h={h} />, (w, h) => <GraficoFlexion r={r} g={geo} dir="y" w={w} h={h} />)}
-      {modo === "cad" && <PlanoZapataZoom z={z} r={r} elementos={elementos} hr={config.hr} rec={config.recubrimiento} />}
+      {modo === "cad" && <PlanoZapataZoom z={z} r={r} elementos={elementos} hr={hrZapata(useCimentacionStore.getState(), z)} rec={config.recubrimiento} />}
       {/* Botonera de vistas, como en muros */}
       <div className="absolute bottom-1 right-1.5 z-10 flex items-center gap-[2px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-[2px] text-[9px] shadow-sm">
         {GRUPOS.map((g) => (
@@ -78,44 +81,15 @@ export function ZapataView() {
   );
 }
 
-/** Vista AUTOCAD con zoom y paneo; doble clic en el fondo vuelve a encuadrar. */
+/** Vista AUTOCAD: el plano de la zapata con zoom y paneo. */
 function PlanoZapataZoom({ z, r, elementos, hr, rec }: { z: Zapata; r: ResultadoZapata; elementos: ReturnType<typeof elementosDeZapata>; hr: number; rec: number }) {
-  const [ref, { w, h }] = useTamano<HTMLDivElement>();
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [t, setT] = useState<d3.ZoomTransform>(d3.zoomIdentity);
-  const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null);
   const plano = useMemo(() => planoZapata({ z, r, elementos, hr, rec }), [z, r, elementos, hr, rec]);
-  const fiel = useVistaAutocadFiel();
-  const tinta = useMemo(() => tintaAutocad(), [fiel]);   // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const zoom = d3.zoom<SVGSVGElement, unknown>().extent(extensionZoom).scaleExtent([0.3, 30]).on("zoom", (e) => setT(e.transform));
-    zoomRef.current = zoom;
-    d3.select(svg).call(zoom).on("dblclick.zoom", () => d3.select(svg).call(zoom.transform, d3.zoomIdentity));
-    return sinAutoscroll(svg);
-  }, [w > 0]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [x0, y0, x1, y1] = plano.caja;
-  const km = w > 0 && h > 0 ? Math.min(w / (x1 - x0), h / (y1 - y0)) * 0.94 : 1;   // px por metro
-  const ox = (w - (x1 - x0) * km) / 2 - x0 * km, oy = (h + (y1 - y0) * km) / 2 + y0 * km;
-  return (
-    <div ref={ref} className="absolute inset-0 bg-[var(--sb-bg)]">
-      <BotonVistaAutocad fiel={fiel} onCambiar={setVistaAutocadFiel} />
-      {w > 0 && (
-        <svg ref={svgRef} width={w} height={h} style={{ background: fiel ? FONDO_AUTOCAD : undefined }}>
-          <g transform={t.toString()}>
-            <VistaPlanoMuro plano={plano} X={(xc) => ox + (xc / 100) * km} Y={(yc) => oy - (yc / 100) * km} k={km / 100} autocad={fiel ? tinta : undefined} />
-          </g>
-        </svg>
-      )}
-    </div>
-  );
+  return <PlanoConZoom plano={plano} />;
 }
 
-/** Barra inferior: zapata activa (con su D/C), anterior / siguiente, dimensiones y memoria. */
+/** Barra inferior: zapata activa (con su D/C), anterior / siguiente y dimensiones. */
 export function BarraZapata() {
   const cim = useCimentacionStore(useShallow((q) => ({ zapatas: q.zapatas, zapataActiva: q.zapataActiva, setZapataActiva: q.setZapataActiva, seleccionar: q.seleccionar, resultado: q.resultado })));
-  const abrirModal = useBeamStore((s) => s.abrirModal);
   const { z, r } = useZapataActiva();
   const ids = cim.zapatas.map((q) => q.id);
   const mover = (d: 1 | -1) => {
@@ -132,8 +106,7 @@ export function BarraZapata() {
       </select>
       <BotonHerramienta titulo="Zapata anterior" onClick={() => mover(-1)}><ChevronLeft size={12} /></BotonHerramienta>
       <BotonHerramienta titulo="Zapata siguiente" onClick={() => mover(1)}><ChevronRight size={12} /></BotonHerramienta>
-      <Separador />
-      <BotonHerramienta titulo="Memoria de cálculo de la zapata" onClick={() => abrirModal("memoria_zapata")} deshabilitado={!r}><FileText size={12} /></BotonHerramienta>
+      {/* La memoria se abre con «pdf» de la barra superior (o clic derecho en la zapata): aquí no se repite */}
       {z && <span className="ml-1 text-[10px] text-[var(--sb-text-dim)]">{fmt2(z.x1 - z.x0)} × {fmt2(z.y1 - z.y0)} × {fmt2(z.espesor)} m{r ? ` · D/C ${r.dc.toFixed(2)} · ${r.estado === "ok" ? "Cumple" : "No cumple"}` : " · sin verificar"}</span>}
     </div>
   );

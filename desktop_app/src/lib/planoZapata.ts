@@ -9,15 +9,18 @@
 // cotas de h, del relleno y de Df, solado (e = .10, C:H 1:12) y nivel de fondo NFZ. Sin ayudas de vista.
 import { pataGancho90 } from "../engine/capacidad";
 import { formatoCota } from "./geometria";
+import { encadenar } from "./lienzoPlano";
 import { diametroCm } from "./piezasMuro";
 import type { P2 } from "./piezasTransversales";
 import {
-  FILA_COTA_PLANO, H_COTA, H_TEXTO, SEP_COTA_PLANO, type BarraPlano, type CotaPlano, type PlanoMuro, type TextoPlano, type TrazoPlano,
+  FILA_COTA_PLANO, H_ACERO, H_COTA, SEP_COTA_PLANO, type BarraPlano, type CotaPlano, type PlanoMuro, type TextoPlano, type TrazoPlano,
 } from "./planoMuro";
-import { NOMBRE_TIPO_ZAPATA, type Zapata } from "../store/useCimentacionStore";
+import { NOMBRE_TIPO_ZAPATA } from "../types/cimentacionDTO";
+import type { Zapata } from "../store/useCimentacionStore";
 import type { ResultadoZapata } from "../types/cimentacionDTO";
 
-export interface ElementoEnZapata { id: string; etiqueta: string; piezas: P2[][] }
+/** `dibujo`: contorno unido de una placa en L, T o C (lib/cimentacion.DibujoElemento); sin él, cada pieza por separado. */
+export interface ElementoEnZapata { id: string; etiqueta: string; piezas: P2[][]; dibujo?: { rellenos: P2[][]; bordes: [P2, P2][] } }
 
 export interface DatosPlanoZapata {
   z: Zapata;
@@ -26,7 +29,7 @@ export interface DatosPlanoZapata {
   /** Relleno sobre la zapata (m) y recubrimiento contra el suelo (cm). */
   hr: number;
   rec: number;
-  /** Diámetro de las barras de la columna que se anclan (texto, p. ej. 3/4"). */
+  /** Diámetro de las barras de la columna que se anclan (texto, p. ej. 3/4"); sin él, el de su anclaje en el diseño. */
   dCol?: string;
 }
 
@@ -36,7 +39,6 @@ const SEP_COTA = SEP_COTA_PLANO * ESCALA, FILA_COTA = FILA_COTA_PLANO * ESCALA;
 const REC_COL = 0.06;          // m, eje de la barra de la columna a su cara (4 cm + estribo + db/2)
 const ALTO_COLUMNA = 0.40;     // m, columna dibujada sobre el N.P.T.
 const SEP_VISTAS = 0.55 * 2;       // m, de las cotas de la planta al título «PLANTA» y de ahí al corte
-const PASO_RAYADO = 0.06;      // m, rayado de las huellas cortadas
 const SOLADO = 0.10;           // m, solado de concreto pobre bajo la zapata
 
 const extremos = (pz: P2[]) => {
@@ -53,19 +55,7 @@ export function posiciones(a: number, b: number, s: number): number[] {
 /** Pata del gancho (m) de una barra de db (m): la del gancho estándar a 90° (16 db), no menos de 15 cm. */
 export const gancho = (db: number) => Math.max(0.15, pataGancho90(db * 100));
 
-/** Rayado a 45° de una huella cortada (rectángulo alineado con los ejes): segmentos y = x − t recortados. */
-export function rayado(pz: P2[], paso = PASO_RAYADO): P2[][] {
-  const [a, b, c, d] = extremos(pz);
-  if (pz.length !== 4 || Math.abs((c - a) * (d - b) - areaPol(pz)) > 1e-4) return [];
-  const out: P2[][] = [];
-  for (let t = a - d + paso / 2; t < c - b; t += paso) {
-    const x1 = Math.max(a, b + t), x2 = Math.min(c, d + t);
-    if (x2 - x1 > 1e-4) out.push([[x1, x1 - t], [x2, x2 - t]]);
-  }
-  return out;
-}
-
-export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPlanoZapata): PlanoMuro {
+export function planoZapata({ z, r, elementos, hr, rec, dCol }: DatosPlanoZapata): PlanoMuro {
   const trazos: TrazoPlano[] = [], barras: BarraPlano[] = [], textos: TextoPlano[] = [], cotas: CotaPlano[] = [];
   const Lx = z.x1 - z.x0, Ly = z.y1 - z.y0, h = z.espesor, rc = rec / 100;
   const loc = (q: P2): P2 => [q[0] - z.x0, q[1] - z.y0];
@@ -76,10 +66,12 @@ export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPl
     trazos.push({ capa, rol, puntos, cerrado, segmentado, grosor });
 
   // ------------------------------------------------------------------------------------------------- planta
-  linea("concreto", "contorno", [[0, 0], [Lx, 0], [Lx, Ly], [0, Ly]], false, undefined, true);
-  piezas.forEach((pz) => {
-    linea("concreto", "limite", pz, false, undefined, true);
-    rayado(pz).forEach((s) => linea("concreto", "simbolo", s));
+  // Como la planta de cimentación: zapata en magenta, columnas y placas en amarillo
+  linea("zapatas", "contorno", [[0, 0], [Lx, 0], [Lx, Ly], [0, Ly]], false, undefined, true);
+  // Cada elemento con su contorno: una placa en L, T o C es una sola polilínea cerrada, sin los rectángulos de sus paños
+  elementos.forEach((e) => {
+    if (!e.dibujo) { e.piezas.forEach((pz) => linea("columnas_planta", "limite", pz.map(loc), false, undefined, true)); return; }
+    encadenar(e.dibujo.bordes.map(([a, b]) => [loc(a), loc(b)] as [P2, P2])).forEach((c) => linea("columnas_planta", "limite", c.puntos, false, undefined, c.cerrado));
   });
   // Parrilla inferior: barras en X (a lo largo de X, repartidas en Y) y en Y; la superior a trazos
   const ysX = fx.s_inf ? posiciones(rc, Ly - rc, fx.s_inf) : [];
@@ -92,11 +84,11 @@ export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPl
   const sup = (f: typeof fx) => (f.armado_sup ? ` (sup. ${f.armado_sup})` : "");
   if (ysX.length) {
     const y = ysX[Math.max(0, Math.round((ysX.length - 1) / 4))];
-    textos.push({ capa: "rotulos", texto: `${fx.armado_inf}${sup(fx)}`, p: [Lx / 2, y + 0.6 * H_TEXTO * ESCALA], altura: "texto", alinear: "centro" });
+    textos.push({ capa: "rotulos", texto: `${fx.armado_inf}${sup(fx)}`, p: [Lx / 2, y + 0.6 * H_ACERO * ESCALA], altura: "acero", alinear: "centro" });
   }
   if (xsY.length) {
     const x = xsY[Math.max(0, Math.round((xsY.length - 1) / 4))];
-    textos.push({ capa: "rotulos", texto: `${fy.armado_inf}${sup(fy)}`, p: [x - 0.6 * H_TEXTO * ESCALA, Ly / 2], altura: "texto", alinear: "centro", giro: 90 });
+    textos.push({ capa: "rotulos", texto: `${fy.armado_inf}${sup(fy)}`, p: [x - 0.6 * H_ACERO * ESCALA, Ly / 2], altura: "acero", alinear: "centro", giro: 90 });
   }
   // Corte A-A por el eje del primer elemento
   const yA = piezas.length ? (extremos(piezas[0])[1] + extremos(piezas[0])[3]) / 2 : Ly / 2;
@@ -109,10 +101,10 @@ export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPl
   const cy = unicos([0, Ly, ...piezas.flatMap((pz) => [extremos(pz)[1], extremos(pz)[3]])].filter((v) => v >= -1e-6 && v <= Ly + 1e-6));
   const yC = -SEP_COTA, xC = Lx + SEP_COTA;
   const filaX = cx.length > 2 ? 1 : 0, filaY = cy.length > 2 ? 1 : 0;
-  if (filaX) cx.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: x, b: cx[i + 1], pos: yC, ref: 0, texto: formatoCota(cx[i + 1] - x) }));
-  cotas.push({ vertical: false, a: 0, b: Lx, pos: yC - filaX * FILA_COTA, ref: 0, texto: formatoCota(Lx) });
-  if (filaY) cy.slice(0, -1).forEach((y, i) => cotas.push({ vertical: true, a: y, b: cy[i + 1], pos: xC, ref: Lx, texto: formatoCota(cy[i + 1] - y) }));
-  cotas.push({ vertical: true, a: 0, b: Ly, pos: xC + filaY * FILA_COTA, ref: Lx, texto: formatoCota(Ly) });
+  if (filaX) cx.slice(0, -1).forEach((x, i) => cotas.push({ vertical: false, a: x, b: cx[i + 1], pos: yC, ref: 0, texto: formatoCota(cx[i + 1] - x), detalle: true }));
+  cotas.push({ vertical: false, a: 0, b: Lx, pos: yC - filaX * FILA_COTA, ref: 0, texto: formatoCota(Lx), detalle: true });
+  if (filaY) cy.slice(0, -1).forEach((y, i) => cotas.push({ vertical: true, a: y, b: cy[i + 1], pos: xC, ref: Lx, texto: formatoCota(cy[i + 1] - y), detalle: true }));
+  cotas.push({ vertical: true, a: 0, b: Ly, pos: xC + filaY * FILA_COTA, ref: Lx, texto: formatoCota(Ly), detalle: true });
   const yPlanta = yC - filaX * FILA_COTA - SEP_VISTAS / 2;
   textos.push({ capa: "titulos", texto: "PLANTA", p: [Lx / 2, yPlanta], altura: "titulo", alinear: "centro" });
   textos.push({ capa: "titulos", texto: `${z.id} - ZAPATA ${NOMBRE_TIPO_ZAPATA[z.tipo].toUpperCase()}`, p: [Lx / 2, Ly + 0.40], altura: "titulo", alinear: "centro" });
@@ -146,7 +138,9 @@ export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPl
   }
   // Barras de la columna con su pata sobre la parrilla
   if (col) {
-    const dbc = diametroCm(dCol) / 100, yApoyo = yBy + dby / 2 + dbc / 2, pata = gancho(dbc);
+    // El diámetro real de la columna del corte (el de su anclaje en la memoria)
+    const dc = dCol ?? r.anclaje_columna?.[elementos.find((e) => e.piezas.length)?.id ?? ""]?.diametro ?? Object.values(r.anclaje_columna ?? {})[0]?.diametro ?? '3/4"';
+    const dbc = diametroCm(dc) / 100, yApoyo = yBy + dby / 2 + dbc / 2, pata = gancho(dbc);
     [[col[0] + REC_COL, -1], [col[2] - REC_COL, 1]].forEach(([x, s]) =>
       linea("acero", "barra", [[x, yCol - 0.02], [x, yApoyo], [x + s * pata, yApoyo]], false, dbc));
   }
@@ -159,21 +153,15 @@ export function planoZapata({ z, r, elementos, hr, rec, dCol = '3/4"' }: DatosPl
   linea("rotulos", "guia", [[-0.40, yB], [-0.45, yB + 0.06], [-0.35, yB + 0.06]], false, undefined, true);
   textos.push({ capa: "rotulos", texto: `NFZ=${formatoCota(-(hr + h))}`, p: [-0.75, yB + 0.10], altura: "texto", alinear: "izq" });
   // Cotas del corte: ancho abajo; h y relleno a la derecha, Df total
-  cotas.push({ vertical: false, a: 0, b: Lx, pos: ySol - SEP_COTA, ref: ySol, texto: formatoCota(Lx) });
-  cotas.push({ vertical: true, a: yB, b: yT, pos: Lx + SEP_COTA, ref: Lx, texto: formatoCota(h) });
+  cotas.push({ vertical: false, a: 0, b: Lx, pos: ySol - SEP_COTA, ref: ySol, texto: formatoCota(Lx), detalle: true });
+  cotas.push({ vertical: true, a: yB, b: yT, pos: Lx + SEP_COTA, ref: Lx, texto: formatoCota(h), detalle: true });
   if (hr > 0.005) {
-    cotas.push({ vertical: true, a: yT, b: yNPT, pos: Lx + SEP_COTA, ref: Lx, texto: formatoCota(hr) });
-    cotas.push({ vertical: true, a: yB, b: yNPT, pos: Lx + SEP_COTA + FILA_COTA, ref: Lx, texto: formatoCota(hr + h) });
+    cotas.push({ vertical: true, a: yT, b: yNPT, pos: Lx + SEP_COTA, ref: Lx, texto: formatoCota(hr), detalle: true });
+    cotas.push({ vertical: true, a: yB, b: yNPT, pos: Lx + SEP_COTA + FILA_COTA, ref: Lx, texto: formatoCota(hr + h), detalle: true });
   }
   const yTitulo = ySol - SEP_COTA - SEP_VISTAS / 2;
   textos.push({ capa: "titulos", texto: "CORTE A-A", p: [Lx / 2, yTitulo], altura: "titulo", alinear: "centro" });
 
   const xMax = Lx + SEP_COTA + 2 * FILA_COTA + 2 * H_COTA * ESCALA;
   return { nombre: z.id, trazos, barras, textos, cotas, escala: ESCALA, caja: [-0.8, yTitulo - 0.3, Math.max(xMax + 1.4, Lx + 0.6), Ly + 0.6] };
-}
-
-function areaPol(p: P2[]): number {
-  let a = 0;
-  p.forEach((q, i) => { const r = p[(i + 1) % p.length]; a += q[0] * r[1] - r[0] * q[1]; });
-  return Math.abs(a) / 2;
 }

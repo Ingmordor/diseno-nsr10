@@ -1,15 +1,20 @@
 """Modelos de material de los muros, réplica de los valores por defecto de SAP2000 v24 (leídos por la API).
 
-Concreto (SAP «Mander», sin confinar): ε'c = 2·f'c/Ec (SAP lo fija así por defecto), εu = 0.005 y pendiente
-final −0.1·Ec. SAP no integra la Mander continua: la discretiza en una poligonal por los puntos x = ε/ε'c =
-0.1, 0.488, 0.784, 1, 1.512 y 2 (sobre la Mander) y una recta hasta cero en εu (tabla «Material Stress-Strain Data»
-de SAP v24, verificada). La tracción (fr = 7.5√f'c psi) no entra en el equilibrio del M-φ del SD.
+Leyes deducidas de las fuerzas «Conc. Comp.», «Steel Comp.» y «Steel Ten.» de 17 tablas M-φ del Section Designer
+(muros rectangulares, L, T y C; validacion_sap/ y tests/datos/):
+
+Concreto (SAP «Mander», sin confinar): ε'c = 2·f'c/Ec (SAP lo fija así por defecto), εu = 0.005. El SD integra la
+Mander f = f'c·x·r/(r − 1 + x^r), x = ε/ε'c, r = Ec/(Ec − f'c/ε'c), y desde 2·ε'c una recta hasta cero en εu, sobre el
+área neta (descuenta el área de las barras), como poligonal de once tramos iguales entre 0 y 2·ε'c (con ese número
+coinciden la fila de compresión pura y las fuerzas del concreto de todas las tablas). La tabla «Material Stress-Strain
+Data» solo muestra los puntos x = 0.1, 0.488, 0.784, 1, 1.512 y 2 de la curva. La tracción no entra en el M-φ.
+Con modelo «continuo» el concreto sigue la Mander sin discretizar.
 
 Acero (SAP «Simple», el que SAP asigna por defecto a un material de refuerzo nuevo): fu = 1.5·fy, εsh = 0.01,
-εsu = 0.09, pendiente final −0.1·Es. SAP lo usa como poligonal por (εy, fy), (εsh, fy), (εsh + Δ/9, fy + (fu−fy)/3),
-(εsh + 4Δ/9, fy + 2(fu−fy)/3), (εsu, fu) y (1.2·εsu, fu − 0.1·Es·0.2·εsu), Δ = εsu − εsh, simétrica.
-En el M-φ del SD se usan fy y f'c nominales (verificado: la tracción del acero coincide exacta con fy).
-Con modelo «continuo» se usan las curvas analíticas (Mander y raíz) en lugar de las poligonales.
+εsu = 0.09. El endurecimiento es fy + (fu − fy)·√t, t = (ε − εsh)/(εsu − εsh); el SD lo integra como poligonal de
+cinco tramos iguales de deformación (t = 0.2, 0.4, 0.6, 0.8 y 1), simétrica, y la barra que pasa εsu deja de aportar.
+Se usan fy y f'c nominales (la tabla de SAP muestra la curva con fye = 1.1·fy, pero el M-φ no la usa).
+Con modelo «continuo» el acero sigue la raíz sin discretizar.
 
 Convención interna: kgf y cm; deformación de compresión POSITIVA en el concreto; en el acero tracción positiva.
 """
@@ -22,6 +27,10 @@ from typing import Any, Dict
 import numpy as np
 
 
+N_TRAMOS_ENDURECIMIENTO = 5    # tramos iguales de deformación entre εsh y εsu de la poligonal del acero en el SD
+N_TRAMOS_MANDER = 11           # tramos iguales entre 0 y 2·ε'c de la poligonal del concreto en el SD
+
+
 @dataclass
 class ConcretoMuro:
     fc: float = 280.0                  # kgf/cm²
@@ -30,7 +39,7 @@ class ConcretoMuro:
     eps_u: float = 0.005               # deformación última sin confinar (SAP)
     pendiente_final: float = -0.1      # × Ec (SAP), solo informativo: SAP baja en recta hasta εu
     eps_cu_diagrama: float = 0.003     # diagrama de interacción (código)
-    modelo: str = "sap"                # "sap" (poligonal de SAP) | "continuo" (Mander analítica)
+    modelo: str = "sap"                # "sap": Mander en tramos rectos, como la integra el SD | "continuo": analítica
     nombre: str = ""
 
     # puntos x = ε/ε'c de la poligonal de SAP (rama ascendente y descendente de la Mander)
@@ -58,8 +67,12 @@ class ConcretoMuro:
         return fc * x * r / (r - 1.0 + np.power(x, r))
 
     def puntos_sap(self) -> tuple[np.ndarray, np.ndarray]:
-        """Poligonal de compresión de SAP: (ε, σ) desde 0 hasta εu."""
-        xs = np.array(self.X_SAP)
+        """Poligonal de compresión de SAP: (ε, σ) desde 0 hasta εu. Se calcula una vez por material (el M-φ la pide
+        miles de veces); los arreglos son de solo lectura."""
+        return _poligonal(self, self.fc, self.ec, self.e0, self.eps_u)
+
+    def _puntos_sap(self) -> tuple[np.ndarray, np.ndarray]:
+        xs = np.linspace(0.0, 2.0, N_TRAMOS_MANDER + 1)
         e = list(xs * self.e0) + [max(self.eps_u, 2.0 * self.e0 + 1e-9)]
         f = list(self._mander(xs)) + [0.0]
         return np.array(e), np.array(f)
@@ -98,7 +111,7 @@ class AceroMuro:
     eps_sh: float = 0.01
     eps_su: float = 0.09
     pendiente_final: float = -0.1      # × Es
-    modelo: str = "simple"             # "simple" (poligonal de SAP) | "continuo" (raíz) | "park" | "elastoplastico"
+    modelo: str = "simple"             # "simple" (poligonal del SD) | "continuo" (raíz) | "park" | "elastoplastico"
     nombre: str = ""
 
     @property
@@ -118,12 +131,16 @@ class AceroMuro:
         return self.eps_su if self.modelo == "simple" else 1.2 * self.eps_su
 
     def puntos_sap(self) -> tuple[np.ndarray, np.ndarray]:
-        """Poligonal «Simple» de SAP: (ε, σ) desde 0 hasta la rotura (1.2·εsu)."""
+        """Poligonal «Simple» con que el SD integra el acero: (ε, σ) desde 0 hasta 1.2·εsu, una vez por material."""
+        return _poligonal(self, self.fy, self.fu_, self.Es, self.eps_sh, self.eps_su, self.pendiente_final)
+
+    def _puntos_sap(self) -> tuple[np.ndarray, np.ndarray]:
         fy, fu, Es = self.fy, self.fu_, self.Es
         d = self.eps_su - self.eps_sh
-        e = [0.0, fy / Es, self.eps_sh, self.eps_sh + d / 9, self.eps_sh + 4 * d / 9, self.eps_su, 1.2 * self.eps_su]
-        f = [0.0, fy, fy, fy + (fu - fy) / 3, fy + 2 * (fu - fy) / 3, fu,
-             max(fu + self.pendiente_final * Es * 0.2 * self.eps_su, 0.0)]
+        t = [k / N_TRAMOS_ENDURECIMIENTO for k in range(1, N_TRAMOS_ENDURECIMIENTO + 1)]
+        e = [0.0, fy / Es, self.eps_sh] + [self.eps_sh + q * d for q in t] + [1.2 * self.eps_su]
+        f = [0.0, fy, fy] + [fy + (fu - fy) * math.sqrt(q) for q in t] + [
+            max(fu + self.pendiente_final * Es * 0.2 * self.eps_su, 0.0)]
         return np.array(e), np.array(f)
 
     def esfuerzo(self, eps: np.ndarray) -> np.ndarray:
@@ -169,3 +186,17 @@ class MaterialesMuro:
 
     def to_dict(self) -> Dict[str, Any]:
         return {"concreto": self.concreto.to_dict(), "acero": self.acero.to_dict()}
+
+
+_POLIGONALES: Dict[tuple, tuple] = {}
+
+
+def _poligonal(mat: Any, *clave: float) -> tuple[np.ndarray, np.ndarray]:
+    """Poligonal de SAP del material, guardada por tipo y por los valores que la definen (si cambian, se rehace)."""
+    k = (type(mat).__name__,) + clave
+    if k not in _POLIGONALES:
+        e, f = mat._puntos_sap()
+        e.setflags(write=False)
+        f.setflags(write=False)
+        _POLIGONALES[k] = (e, f)
+    return _POLIGONALES[k]

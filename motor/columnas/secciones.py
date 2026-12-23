@@ -38,10 +38,12 @@ class Barra:
 
 @dataclass
 class RectCorte:
-    """Rectángulo resistente al corte en una dirección (d = 0.8·largo)."""
+    """Rectángulo resistente al corte en una dirección. d: de la fibra extrema a la barra más alejada (E.060 cap. 2);
+    0.8·largo solo en secciones circulares (11.3.3) o si el rectángulo no tiene barras."""
     rol: str                        # "Sección", "Principal", "Secundario"
     piezas: list[Rect]
     direccion: str                  # "X" o "Y"
+    d_real: float | None = None
 
     @property
     def largo(self) -> float:       # dimensión paralela al cortante
@@ -53,7 +55,7 @@ class RectCorte:
 
     @property
     def d(self) -> float:
-        return 0.8 * self.largo
+        return self.d_real if self.d_real is not None else 0.8 * self.largo
 
     @property
     def area(self) -> float:
@@ -155,6 +157,9 @@ class Seccion:
 
     @property
     def centroide(self) -> tuple[float, float]:
+        ref = self.__dict__.get("_centroide_ref")    # núcleo como sección (21.6.4.1 d): el centro de la sección completa
+        if ref is not None:
+            return ref
         _, cx, cy = self._geo("ac_contorno", self.contorno, area_centroide)
         return cx, cy
 
@@ -224,7 +229,23 @@ class Seccion:
         def largo(r: Rect) -> float:
             return r.ancho if direccion == "X" else r.alto
         dec = max(self._decomp, key=lambda d: max(largo(p) for p in d[0][1]))
-        return [RectCorte(rol, piezas, direccion) for rol, piezas in dec]
+        return [RectCorte(rol, piezas, direccion, self._d_corte(piezas, direccion)) for rol, piezas in dec]
+
+    def _d_corte(self, piezas: list[Rect], direccion: str) -> float | None:
+        """d (cm) del rectángulo en la dirección del corte: de la cara a la barra más alejada, en el sentido que da el
+        menor (el corte cambia de signo). None si en la pieza más larga no hay barras."""
+        p = max(piezas, key=lambda r: r.ancho if direccion == "X" else r.alto)
+        cs = [b.x if direccion == "X" else b.y for b in self.barras if p.contiene(b.x, b.y)]
+        if not cs:
+            return None
+        lo, hi = (p.x0, p.x1) if direccion == "X" else (p.y0, p.y1)
+        return min(hi - min(cs), max(cs) - lo)
+
+    @property
+    def d_corto(self) -> float:
+        """d (cm) en la dirección más corta, para el tope d/2 de 11.5.5.1: la menor dimensión menos el recubrimiento al
+        eje de la barra más gruesa."""
+        return self.dim_min - self.inset(max((b.diametro for b in self.barras), key=lambda d: acero(d).db))
 
     def brazos(self) -> list[Rect]:
         """Brazos completos de la sección para el confinamiento: el rectángulo principal de cada descomposición.

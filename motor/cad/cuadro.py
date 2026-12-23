@@ -19,8 +19,8 @@ PISO», «3ER. PISO A AZOTEA»); el f'c va en vertical y se une en las filas seg
 datos tienen el mismo ancho y cada fila el alto de su celda más alta; las celdas sin elemento quedan vacías. El
 contenido de cada celda lo dibuja quien llama, centrado en el punto que se le pasa.
 
-También los rótulos de armado de las secciones, con la notación de los planos de detalle: «•8Ø5/8" + •4Ø1/2"» (punto
-del color de su diámetro) y «2▢+1◁ Ø3/8": 1@.05; 7@.10; R@.20 c/e» (estribos cerrados y grapas por juego).
+También los rótulos de armado de las secciones, con la notación de los planos de detalle: «8Ø5/8" + 4Ø1/2"» y
+«2□+1◁Ø3/8":1@.05,7@.10,rto@.20 c/ext.» (estribos cerrados y grapas por juego), armados con rotulo_armado.
 """
 
 from __future__ import annotations
@@ -29,21 +29,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Hashable, List, Optional, Sequence, Tuple
 
-from .autocad_engine import H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_TEXTO_GEN, LAY_TITULOS, GeneradorPlanoAutoCAD
+from .autocad_engine import (H_TXT_ACERO, H_TXT_GEN, H_TXT_TITULO, LAY_ACERO, LAY_CUADRO, LAY_TEXTO_GEN, LAY_TITULOS,
+                             GeneradorPlanoAutoCAD, formatear_cota)
+from .fuente import ancho_romans
+from .rotulo_armado import Parte, ancho_rotulo, dibujar_rotulo, partes_estribos
 
 PAD = 0.25              # m, holgura del contenido dentro de su celda
 ALTO_NIVEL = 0.35       # fila NIVEL (nombres)
 ANCHO_FC = 0.36         # columna del f'c (texto vertical) y «RESISTENCIA»
 ANCHO_PISOS = 0.40      # columna de los pisos (texto vertical)
-ANCHO_CAR = 0.62        # ancho de un carácter ROMANS respecto de su altura
-
-# Color de una barra por su diámetro (índice ACI): 1/2" verde, 5/8" rojo, 3/4" azul, 1" magenta (= lib/planoMuro.ts)
-ACI_DIAMETRO: Dict[str, int] = {'1/2"': 3, '5/8"': 1, '3/4"': 5, '1"': 6}
-
-
-def aci_diametro(d: str) -> Optional[int]:
-    return ACI_DIAMETRO.get(d.replace("Ø", "").replace("%%C", "").strip())
-
 
 @dataclass
 class Celda:
@@ -115,15 +109,15 @@ def dibujar_cuadro(gen: GeneradorPlanoAutoCAD, titulo: str, filas: Sequence[Fila
         return {"ancho": 0.0, "alto": 0.0}
     arriba_abajo = list(reversed(filas))
     ancho = max(c.ancho for f in filas for c in f.celdas.values()) + 2 * PAD
-    ancho = max(ancho, max(len(n) * H_TXT_TITULO * ANCHO_CAR for n in nombres) + 2 * PAD)
-    altos = [max(max(c.alto for c in f.celdas.values()) + 2 * PAD, len(texto_pisos(f.pisos, niveles)) * H_TXT_GEN * ANCHO_CAR + 2 * PAD)
+    ancho = max(ancho, max(ancho_romans(n, H_TXT_TITULO) for n in nombres) + 2 * PAD)
+    altos = [max(max(c.alto for c in f.celdas.values()) + 2 * PAD, ancho_romans(texto_pisos(f.pisos, niveles), H_TXT_GEN) + 2 * PAD)
              for f in arriba_abajo]
     x_fc = x0 + ANCHO_PISOS                                            # columna del f'c
     xd = x_fc + ANCHO_FC                                               # inicio de las celdas de datos
     x1 = xd + ancho * len(nombres)
     y_niv = y0 - sum(altos)                                            # borde superior de la fila NIVEL
     y1 = y_niv - ALTO_NIVEL
-    capa = LAY_TEXTO_GEN
+    capa = LAY_CUADRO                                                  # marco, divisiones y títulos de fila: amarillo
 
     gen.rectangulo(x0, y1, x1 - x0, y0 - y1, capa)
     gen.linea(x0, y_niv, x1, y_niv, capa)
@@ -156,7 +150,7 @@ def dibujar_cuadro(gen: GeneradorPlanoAutoCAD, titulo: str, filas: Sequence[Fila
     for fc, ya, yb in tramos_fc:
         if ya < y0 - 1e-9:
             gen.linea(x_fc, ya, xd, ya, capa)
-        gen.draw_text_compact(f"f'c = {fc:g} kgf/cm2", x_fc + ANCHO_FC / 2, (ya + yb) / 2, capa, rot_deg=90.0)
+        gen.draw_text_compact(f"f'c = {fc:g} kgf/cm²", x_fc + ANCHO_FC / 2, (ya + yb) / 2, capa, rot_deg=90.0)
 
     gen.draw_text_compact(f"%%U{titulo}", x0, y1 - 0.30, LAY_TITULOS, h_text=H_TXT_TITULO, align="left")
     gen.draw_text_compact(f"ESC.=1/{int(round(gen.escala))}", x0, y1 - 0.44, LAY_TEXTO_GEN, align="left")
@@ -164,61 +158,64 @@ def dibujar_cuadro(gen: GeneradorPlanoAutoCAD, titulo: str, filas: Sequence[Fila
 
 
 # ----------------------------------------------------------------------------------------------- rótulos de armado
-def _ancho(texto: str, h: float) -> float:
-    """Ancho de un tramo de rótulo: más holgado que ANCHO_CAR, porque los tramos se encadenan uno tras otro."""
-    return len(texto.replace("%%C", "Ø")) * h * 0.80
+# Con el compositor común (rotulo_armado, el mismo de la app: lib/rotuloArmado.ts): el acero es un solo texto y los
+# estribos llevan □ y ◁ del tamaño de la letra, con los textos medidos con su ancho real.
+def ancho_rotulo_acero(texto_acero: str, h: float = H_TXT_ACERO, factor: float = 1.0) -> float:
+    return ancho_rotulo([texto_acero], h, factor)
 
 
-def ancho_rotulo_acero(texto_acero: str, h: float = H_TXT_GEN) -> float:
-    grupos = [g.strip() for g in texto_acero.split("+") if g.strip()]
-    return sum(1.6 * h + _ancho(g, h) for g in grupos) + (len(grupos) - 1) * _ancho(" + ", h)
+def rotulo_acero(gen: GeneradorPlanoAutoCAD, texto_acero: str, xc: float, y: float, h: float = H_TXT_ACERO) -> None:
+    """«8Ø5/8" + 4Ø1/2"» centrado en (xc, y): un solo texto."""
+    dibujar_rotulo(gen, [texto_acero], xc, y - h / 2, LAY_TEXTO_GEN, h, "centro")
 
 
-def rotulo_acero(gen: GeneradorPlanoAutoCAD, texto_acero: str, xc: float, y: float, h: float = H_TXT_GEN) -> None:
-    """«•8Ø5/8" + •4Ø1/2"» centrado en (xc, y): cada grupo con un punto del color de su diámetro delante."""
-    grupos = [g.strip() for g in texto_acero.split("+") if g.strip()]
-    x = xc - ancho_rotulo_acero(texto_acero, h) / 2
-    for k, g in enumerate(grupos):
-        if k:
-            gen.draw_text_compact("+", x + _ancho(" + ", h) / 2, y, LAY_TEXTO_GEN, h_text=h)
-            x += _ancho(" + ", h)
-        m = re.match(r"^\d+\s*Ø?(.+)$", g)
-        gen.color_forzado = aci_diametro(m.group(1)) if m else None
-        gen.circulo_cad(x + 0.5 * h, y, 0.35 * h, LAY_ACERO)
-        gen.color_forzado = None
-        gen.draw_text_compact(g, x + 1.6 * h, y - h / 2, LAY_TEXTO_GEN, h_text=h, align="left")
-        x += 1.6 * h + _ancho(g, h)
+_ZUNCHO = re.compile(r"^\s*(?:Zuncho|Espiral)\b")
+
+
+def _notacion_cotas(t: str) -> str:
+    """Cada medida en metros con la notación del plano: 0.050 → .05, 0.075 → .075."""
+    return re.sub(r"\d*\.\d+", lambda q: formatear_cota(float(q.group())), t)
 
 
 def texto_distribucion(texto: str) -> Tuple[str, str]:
-    """«Estribos Ø3/8": 1@0.05, 7@0.075, Rto@0.125» → («Ø3/8"», «1@.05; 7@.075; R@.125 c/e»)."""
+    """Distribución de estribos del motor (columnas/confinamiento.py, Espaciamiento.texto) con la notación del plano;
+    la misma regla que textoDistribucion de la app (lib/planoColumna.ts), fijada por tests/test_rotulo_estribos_columna.py:
+
+    «Estribos Ø3/8": 1@0.05, 7@0.075, Rto@0.125»            → («Ø3/8"», «1@.05,7@.075,rto@.125 c/ext.»)
+    «Estribos Ø3/8": @0.10 en toda la altura (el 1.º a 0.05)» → («Ø3/8"», «1@.05,rto@.10 c/ext.»)
+    «Estribos Ø3/8": @0.10 en toda la altura»                 → («Ø3/8"», «1@.10,rto@.10 c/ext.»): el 1.º también a S
+    «… Rto@0.25 (@0.10 en empalme)»                         → («Ø3/8"», «1@.05,8@.10,rto@.25 c/ext. (@.10 en empalme)»)
+    «Zuncho Ø3/8": @0.050 continuo, …»                      → («Ø3/8"», «@.05»): paso continuo, sin «c/ext.»"""
     m = re.match(r"^\s*(?:Estribos|Zuncho|Espiral)?\s*(Ø[^:]+):\s*(.*)$", texto)
     if not m:
         return "", texto
-    dist = re.sub(r"(?<![\d.])0\.", ".", m.group(2)).replace("Rto@", "R@").replace(", ", "; ").strip()
-    return m.group(1).strip(), f"{dist} c/e"
+    d, cuerpo = m.group(1).strip(), m.group(2).strip()
+    if _ZUNCHO.match(texto):
+        p = re.search(r"@\s*(\d*\.\d+)", cuerpo)
+        return d, f"@{formatear_cota(float(p.group(1)))}" if p else cuerpo
+    nota = re.search(r"\s*\((@[^)]*en empalme)\)\s*$", cuerpo)       # va después de «c/ext.»
+    if nota:
+        cuerpo = cuerpo[:nota.start()]
+    toda = re.match(r"^@\s*(\d*\.\d+)\s+en toda la altura(?:\s*\(el 1\.º a (\d*\.\d+)\))?", cuerpo)
+    if toda:                                          # confinada en toda la altura: el 1.º siempre escrito
+        cuerpo = f"1@{toda.group(2) or toda.group(1)},rto@{toda.group(1)}"
+    dist = re.sub(r"\s*,\s*", ",", re.sub(r"Rto\.?@", "rto@", _notacion_cotas(cuerpo), flags=re.I))
+    return d, f"{dist} c/ext." + (f" ({_notacion_cotas(nota.group(1))})" if nota else "")
 
 
-def ancho_rotulo_estribos(n_est: int, n_grap: int, texto: str, h: float = H_TXT_GEN) -> float:
+def partes_rotulo_estribos(n_est: int, n_grap: int, texto: str) -> List[Parte]:
+    """«2□+1◁Ø3/8":1@.05,7@.10,rto@.20 c/ext.»: estribos cerrados (□) y grapas (◁) por juego y su distribución. El
+    zuncho, sin juego: «Zuncho Ø3/8"@.05»."""
     d, dist = texto_distribucion(texto)
-    w = _ancho(str(n_est), h) + 1.1 * h
-    if n_grap:
-        w += _ancho(f"+{n_grap}", h) + 1.1 * h
-    return w + _ancho(f" {d}: {dist}", h)
+    if _ZUNCHO.match(texto):
+        return [f"Zuncho {d}{dist}"]
+    return partes_estribos(n_est, n_grap, f"{d}:{dist}" if d else dist)
 
 
-def rotulo_estribos(gen: GeneradorPlanoAutoCAD, n_est: int, n_grap: int, texto: str, xc: float, y: float, h: float = H_TXT_GEN) -> None:
-    """«2▢+1◁ Ø3/8": 1@.05; 7@.10; R@.20 c/e» centrado en (xc, y): estribos cerrados (▢) y grapas (◁) por juego."""
-    d, dist = texto_distribucion(texto)
-    x, yb, s = xc - ancho_rotulo_estribos(n_est, n_grap, texto, h) / 2, y - h / 2, 0.8 * h
-    gen.draw_text_compact(str(n_est), x, yb, LAY_TEXTO_GEN, h_text=h, align="left")
-    x += _ancho(str(n_est), h) + 0.15 * h
-    gen.rectangulo(x, yb, s, s, LAY_TEXTO_GEN)                         # ▢ estribo cerrado
-    x += 0.95 * h
-    if n_grap:
-        gen.draw_text_compact(f"+{n_grap}", x, yb, LAY_TEXTO_GEN, h_text=h, align="left")
-        x += _ancho(f"+{n_grap}", h) + 0.15 * h
-        for (a, b), (c, e) in (((x + s, yb), (x, yb + s / 2)), ((x, yb + s / 2), (x + s, yb + s))):   # ◁ grapa
-            gen.linea(a, b, c, e, LAY_TEXTO_GEN)
-        x += 0.95 * h
-    gen.draw_text_compact(f" {d}: {dist}", x, yb, LAY_TEXTO_GEN, h_text=h, align="left")
+def ancho_rotulo_estribos(n_est: int, n_grap: int, texto: str, h: float = H_TXT_ACERO, factor: float = 1.0) -> float:
+    return ancho_rotulo(partes_rotulo_estribos(n_est, n_grap, texto), h, factor)
+
+
+def rotulo_estribos(gen: GeneradorPlanoAutoCAD, n_est: int, n_grap: int, texto: str, xc: float, y: float, h: float = H_TXT_ACERO) -> None:
+    """«2□+1◁Ø3/8":1@.05,7@.10,rto@.20 c/ext.» centrado en (xc, y)."""
+    dibujar_rotulo(gen, partes_rotulo_estribos(n_est, n_grap, texto), xc, y - h / 2, LAY_TEXTO_GEN, h, "centro")

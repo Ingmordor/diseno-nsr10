@@ -24,7 +24,8 @@ from typing import Any, Dict, List, Optional
 # "no_sismica": viga solo por gravedad (sótanos bajo la base sísmica, vigas chatas o a pedido): sin los requisitos del
 # cap. 21 (Vu del análisis sin capacidad, sin zona de confinamiento, sin M⁺ ≥ k·M⁻) y con ρmáx = 0.75ρb (10.3.4)
 SISTEMAS_VALIDOS = ("porticos", "muros", "albanileria", "no_sismica")
-TIPOS_APOYO_VALIDOS = ("columna", "placa")
+# «viga»: viga de otra dirección donde se apoya (gravedad); «libre»: extremo de un voladizo (ancho 0)
+TIPOS_APOYO_VALIDOS = ("columna", "placa", "viga", "libre")
 METODOS_PERALTE = ("practico", "automatico_exacto")
 FORMULAS_VC = ("simplificada", "detallada")
 CRITERIOS_CORTE = ("envolvente_exacta", "coeficientes", "critico")
@@ -40,19 +41,17 @@ class ConfiguracionArmado:
     # Norma de diseño: versión de la E.060 y, adicionalmente, los criterios del ACI 318 adoptados en el proyecto
     norma_e060: str = "2009"
     criterios_aci: bool = True
+    # E.060 10.5.3 (4/3·As requerido en lugar del mínimo) también en vigas sísmicas: la E.060 lo excluye (21.4.4.1 y
+    # 21.5.2.1), pero se deja como opción del proyecto, activada por defecto (Luis, 2026-12-21, R2-VIG-03)
+    regla_4_3: bool = True
     # ACI 318 18.6.5.2 (aparte de los demás criterios ACI): Vc = 0 en Lo de pórticos si el cortante sísmico ≥ 50 % de Vu
     vc_cero_confinamiento: bool = False
+    # E.060 12.5.3(a): ldg × 0.7 en el gancho del nudo si el recubrimiento lateral es ≥ 6.5 cm (cola: 5 cm del apoyo)
+    factor_07_gancho: bool = True
     diametros_corridas: List[str] = field(default_factory=lambda: ['5/8"', '3/4"'])
     diametros_bastones: List[str] = field(default_factory=lambda: ['5/8"', '3/4"', '1"'])
     diametros_estribos: List[str] = field(default_factory=lambda: ['3/8"'])
     n_ramas_estribo: int = 2
-
-    # Regla de número de barras corridas por cara según el ancho b
-    n_corridas_base: int = 2
-    b_umbral_corridas_1: float = 40.0
-    n_corridas_umbral_1: int = 3
-    b_umbral_corridas_2: float = 60.0
-    n_corridas_umbral_2: int = 4
 
     # Peralte efectivo
     metodo_peralte_d: str = "practico"
@@ -70,25 +69,61 @@ class ConfiguracionArmado:
     coef_baston_inf_continuo: float = 5.0   # balancín inferior: Ln/5 desde un extremo continuo
     coef_baston_inf_apoyado: float = 7.0    # balancín inferior: Ln/7 desde el inicio o el final de la viga
     distancia_minima_extender_gancho: float = 0.30  # m
+    # Dos barras iguales (mismo diámetro y cantidad) que quedan a menos de esto, en una placa o dentro de un tramo, van de
+    # corrido: una sola barra en vez de dos anclajes o dos bastones que casi se tocan (criterio del proyecto). Las que se
+    # cruzan van siempre como una sola; 0 = solo esas
+    distancia_unir_barras: float = 0.50     # m
     max_escalones: int = 2
     ahorro_minimo_escalon: float = 0.15     # m, diferencia mínima entre escalones
 
     # Ganchos estándar a 90° en extremos de la viga completa (m)
     h_gancho_sup: float = 0.20
     h_gancho_inf: float = 0.15
+    # Pata fija de los ganchos (m), sin subir a la del gancho estándar: la usan las vigas chatas (detalle típico de
+    # Luis: 15 cm con 3 cm de recubrimiento). 0 = gancho estándar
+    pata_gancho_fija: float = 0.0
 
-    # Vigas chatas
+    # Vigas chatas (h ≤ h_max: 17, 20 o 25 cm, del espesor de la losa)
     viga_chata_sin_vc_estribos: bool = True
     h_max_viga_chata: float = 25.0          # cm
     s_estribo_montaje: float = 0.25         # m
+    # Cada tramo chato se diseña solo por gravedad (sin cap. 21), aunque el resto del pórtico sea sísmico
+    chatas_gravedad: bool = True
+    rec_libre_chata: float = 3.0            # cm, recubrimiento práctico de las vigas chatas
+    # Sistema mixto (albañilería en una dirección, concreto armado en la otra): momentos × 1.25 en las vigas peraltadas
+    # de la dirección de albañilería que trabajan a flexión. Criterio del proyecto, opcional y desactivado; la app solo
+    # lo ofrece en el sistema mixto (en albañilería pura las soleras trabajan a tracción con el muro).
+    amplificar_albanileria: bool = False
 
     # Flexión
     considerar_as_compresion: bool = False
     considerar_4_3: bool = True
     verificar_pandeo_estribos_16db: bool = True
 
-    # Placas interiores
-    anclaje_placas: str = "corrido"
+    # Torsión de compatibilidad (E.060 11.6.2.2): en estructuras hiperestáticas donde la torsión se redistribuye tras
+    # fisurarse, Tu se reduce a ϕ·1.1·√f'c·Acp²/Pcp. No vale si la torsión es necesaria para el equilibrio (11.6.2.1).
+    torsion_compatibilidad: bool = False
+
+    # Placas interiores (y columnas anchas): «anclado_ld» (defecto) ancla el acero de cada tramo dentro del apoyo —la corrida
+    # con Ld recto, de corrido si las puntas de los dos lados quedan a ≤ distancia_unir_barras; los bastones con Ld recto o
+    # gancho—; «corrido» lo pasa de un tramo al otro, como en una columna
+    anclaje_placas: str = "anclado_ld"
+    # m: una columna interior con este largo o más a lo largo de la viga se ancla como una placa (0 = nunca)
+    ancho_columna_como_placa: float = 1.00
+    # Decisión por apoyo (la marca el usuario con clic derecho): {índice de apoyo: {"corrida": pasa, "bastones": pasan}},
+    # True = el acero pasa de corrido por el apoyo, False = se ancla en él; lo que no se marca sigue a `anclaje_placas`
+    continuidad_apoyos: Dict[str, Dict[str, bool]] = field(default_factory=dict)
+    # Luz del cortante por capacidad (Mn,i + Mn,d)/L: «libre», la luz libre ln de la E.060 21.4.3 / 21.5.4.1 (la del
+    # proyecto), o «modelo», la del elemento en ETABS
+    luz_cortante: str = "libre"
+    # Tramos (índices) que se diseñan solo por gravedad aunque el pórtico sea sísmico: los marca el usuario, uno por uno
+    tramos_gravedad: List[int] = field(default_factory=list)
+    # Torsión por tramo (E.060 11.6.2): por defecto de compatibilidad, Tu ≤ ϕTcr (la mayoría de vigas); los tramos de
+    # equilibrio (la torsión es necesaria para el equilibrio, p. ej. una viga que sostiene un voladizo) se marcan a mano.
+    # `tramos_torsion_compatibilidad` sirve si el defecto fuera «equilibrio»
+    torsion_por_defecto: str = "compatibilidad"
+    tramos_torsion_equilibrio: List[int] = field(default_factory=list)
+    tramos_torsion_compatibilidad: List[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.sistema_estructural = self.sistema_estructural.lower().strip()
@@ -102,6 +137,7 @@ class ConfiguracionArmado:
             ("formula_vc", self.formula_vc, FORMULAS_VC),
             ("criterio_corte", self.criterio_corte, CRITERIOS_CORTE),
             ("anclaje_placas", self.anclaje_placas, ANCLAJES_PLACA),
+            ("luz_cortante", self.luz_cortante, ("modelo", "libre")),
             ("norma_e060", self.norma_e060, NORMAS_E060),
         )
         for nombre, valor, validos in reglas:
@@ -114,21 +150,21 @@ class ConfiguracionArmado:
 
     @property
     def factor_sismo(self) -> float:
-        """Factor de amplificación del sismo (1.25 en albañilería, 1.0 en otros sistemas)."""
-        return 1.25 if self.sistema_estructural == "albanileria" else 1.0
+        """Factor de amplificación de los momentos: 1.25 en las vigas de albañilería si se pidió, 1.0 en otro caso."""
+        return 1.25 if self.sistema_estructural == "albanileria" and self.amplificar_albanileria else 1.0
+
+    def es_chata(self, h_cm: float) -> bool:
+        """Tramo chato: peralte de losa, h ≤ h_max_viga_chata."""
+        return h_cm <= self.h_max_viga_chata + 1.0e-9
+
+    def gravedad_tramo(self, h_cm: float) -> bool:
+        """El tramo se diseña solo por gravedad: toda la viga lo está o es chato y así se pidió."""
+        return self.sistema_estructural == "no_sismica" or (self.chatas_gravedad and self.es_chata(h_cm))
 
     @property
     def sistema_flexion(self) -> str:
         """Sistema equivalente para límites de cuantía y capacidad (albañilería → muros)."""
         return "muros" if self.sistema_estructural == "albanileria" else self.sistema_estructural
-
-    def n_barras_corridas(self, b_cm: float) -> int:
-        """Número de barras corridas por cara según el ancho b; nunca menos de 2 (E.060 21.4.4.1 y 21.5.2.1). Un ancho 0 desactiva ese caso."""
-        if 0 < self.b_umbral_corridas_2 <= b_cm:
-            return max(2, self.n_corridas_umbral_2)
-        if 0 < self.b_umbral_corridas_1 <= b_cm:
-            return max(2, self.n_corridas_umbral_1)
-        return max(2, self.n_corridas_base)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -155,7 +191,7 @@ class NudoApoyoDTO:
         self.tipo = self.tipo.lower().strip()
         if self.tipo not in TIPOS_APOYO_VALIDOS:
             raise ValueError(f"Tipo de apoyo '{self.tipo}' inválido. Opciones: {TIPOS_APOYO_VALIDOS}")
-        if self.dimension_paralela <= 0.0:
+        if self.dimension_paralela <= 0.0 and self.tipo != "libre":
             raise ValueError(f"Apoyo {self.id_apoyo}: dimension_paralela debe ser > 0.")
         if not self.label:
             prefijo = "C" if self.tipo == "columna" else "P"
@@ -187,6 +223,7 @@ class TramoContinuoDTO:
     fc: float = 210.0
     fy: float = 4200.0
     Es: float = 2000000.0
+    Ec: float = 0.0              # kgf/cm², del material de ETABS (0: 15000·√f'c)
     x: List[float] = field(default_factory=list)
     Mmax: List[float] = field(default_factory=list)
     Mmin: List[float] = field(default_factory=list)
@@ -204,6 +241,8 @@ class TramoContinuoDTO:
     # la resistencia mínima sísmica ϕMn+ ≥ k1·ϕMn- de la cara (E.060 21.4.3 / 21.5.2.2)
     liberado_izq: bool = False
     liberado_der: bool = False
+    # Luz del elemento en el modelo, de nudo a nudo de ETABS (m); 0 = desconocida (se toma de eje a eje de los apoyos)
+    L_modelo: float = 0.0
 
     def __post_init__(self) -> None:
         if self.L_n <= 0.0:
@@ -302,6 +341,9 @@ class NivelDTO:
     nombre: str
     z: float                # m, cota del nivel (cara superior de losa)
     altura: float           # m, altura de entrepiso
+    # Pisos típicos de ETABS: el piso maestro y, en los demás, a qué maestro son similares (Story Data: Similar To)
+    es_maestro: bool = False
+    similar_a: Optional[str] = None
 
 
 @dataclass
@@ -326,16 +368,29 @@ class ColumnaDTO:
     # --- diseño de columnas (opcionales: los JSON anteriores siguen siendo válidos)
     forma: str = "R"                     # "R", "C", "T", "L" (de ETABS); bx/by valen para "R"
     dims: Dict[str, float] = field(default_factory=dict)   # cm, como app_column (T: bf, h, tf, bw, giro; L: bx, by, tx, ty, giro; C: D)
-    fc: float = 0.0                      # kgf/cm², de ETABS ya normalizado (0: el de la configuración)
+    fc: float = 0.0                      # kgf/cm², de ETABS (0: el de la configuración)
     fy: float = 0.0                      # kgf/cm²
+    Ec: float = 0.0                      # kgf/cm², del material de ETABS (0: 15000·√f'c)
     # Fuerzas por caso en los extremos del entrepiso, convención de ETABS (P < 0 compresión, ejes locales):
     # {"CM": {"inf": [P, V2, V3, T, M2, M3], "sup": [...]}, "CV": ..., "SX": ..., "SY": ...}
     fuerzas_casos: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
     h_viga: float = 0.0                  # m, peralte máximo de las vigas que llegan al nudo superior
+    area: float = 0.0                    # m², área de la sección del modelo (0: bx·by); una L o T llega con su caja en bx, by
     # Solo para planos (modelo físico): centro real de la sección respecto al eje analítico (x, y), en m, por el punto
     # de inserción (cardinal point) y los desplazamientos de ETABS. El diseño sigue con x, y.
     dx_fisico: float = 0.0
     dy_fisico: float = 0.0
+    # Modelo analítico: longitud de los extremos dentro del nudo (m, «End Length Offsets» de ETABS, abajo y arriba) y la
+    # fracción que es rígida («Rigid-zone factor»)
+    brazo_inf: float = 0.0
+    brazo_sup: float = 0.0
+    factor_rigido: float = 0.0
+    nu: float = 0.0                      # módulo de Poisson del material de ETABS (0: 0.2)
+    # Columna que arranca en un apoyo: reacción de su nudo por caso (globales, la del apoyo sobre la columna), como en las
+    # placas: [{"xy": [x, y], "CM": [F1, F2, F3, M1, M2, M3], ...}]. Es la carga de la cimentación
+    reacciones_base: List[Dict[str, List[float]]] = field(default_factory=list)
+    # Fuerzas de su pie en el modelo base cuando `fuerzas_casos` trae los axiales de un modelo auxiliar
+    casos_pie_base: Dict[str, Dict[str, List[float]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -350,7 +405,8 @@ class ConfiguracionColumnas:
     estribo: str = 'Ø3/8"'
     rho_inicial: float = 0.01            # armado automático: cuantía mínima, uniforme y simétrico
     criterio_dc: str = "RADIAL"          # nombre de columnas.config.CriterioDC
-    norma_diagrama: str = "ACI318"       # nombre de columnas.config.Norma
+    norma_diagrama: str = "E060"         # nombre de columnas.config.Norma (ACI318: criterio ACI, aún no disponible)
+    mpr_por_fy: bool = False             # criterio ACI: Mpr con 1.25·fy (E.060: Mpr = 1.25·Mn)
     empalme: bool = False
     paso_estribos: float = 2.5     # cm, redondeo hacia abajo de So y S
     confinar_toda: bool = False
@@ -361,7 +417,7 @@ class ConfiguracionColumnas:
     # Pisos típicos marcados desde la elevación de una columna, por agrupador (la etiqueta, o "Sección <clave>" si la
     # sección es uniforme): {"C1": [["T1", "T2", "T3"], ["T4"]]}. Priman sobre ``pisos_tipicos``.
     pisos_tipicos_columna: Dict[str, List[List[str]]] = field(default_factory=dict)
-    h_viga_defecto: float = 0.60         # m, si no se conoce la viga que llega
+    h_viga_defecto: float = 0.50         # m, si no se conoce la viga que llega
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -395,6 +451,15 @@ class PlacaDTO:
     # largo del muro): {"CM": [P, V2, V3, T, M2, M3], ...}. Los paneles de un mismo pier comparten el valor.
     fuerzas_casos: Dict[str, List[float]] = field(default_factory=dict)
     angulo_pier: Optional[float] = None   # grados del eje 2 del pier con +X (None: el del panel)
+    fc: Optional[float] = None            # kgf/cm², f'c del material del muro en ETABS (placas)
+    Ec: Optional[float] = None            # kgf/cm², Ec del material del muro en ETABS
+    # Muro que arranca en la base sin fuerzas de pier: reacción de cada nudo de su borde inferior por caso (globales, la
+    # del apoyo sobre el muro), [{"xy": [x, y], "CM": [F1, F2, F3, M1, M2, M3], ...}]. Los paneles de un muro la comparten.
+    reacciones_base: List[Dict[str, List[float]]] = field(default_factory=list)
+    # Objetos de muro de ETABS en que está partido (x1, y1, x2, y2 de cada uno; vacío: uno solo). El modelo de losas
+    # pone un elemento por objeto, como ETABS
+    paneles: List[List[float]] = field(default_factory=list)
+    nu: float = 0.0                      # módulo de Poisson del material de ETABS (0: 0.2)
 
 
 @dataclass
@@ -406,6 +471,22 @@ class LosaDTO:
     espesor: float = 0.20
     id: str = ""
     z: List[float] = field(default_factory=list)
+    # --- diseño de losas (opcionales: los modelos guardados antes siguen siendo válidos)
+    seccion: str = ""                    # sección del modelo
+    tipo: str = ""                       # "aligerada" | "maciza" | "" (membrana o sin espesor real: se define en la app)
+    h: float = 0.0                       # m, peralte total (0: no se conoce)
+    hf: float = 0.05                     # m, losa superior de la aligerada
+    bw: float = 0.10                     # m, ancho del nervio
+    s: float = 0.40                      # m, entre ejes de nervios
+    angulo: float = 0.0                  # grados con +X de los nervios (aligerada) o del eje local 1
+    cm: float = 0.0                      # tonf/m², carga muerta del modelo sobre el paño (con el peso propio que le da ETABS)
+    cv: float = 0.0                      # tonf/m², carga viva
+    fc: float = 0.0                      # kgf/cm² (0: el de la configuración)
+    Ec: float = 0.0                      # kgf/cm², del material de ETABS (0: 15000·√f'c)
+    liberados: List[int] = field(default_factory=list)   # bordes con el momento liberado (borde k: vértice k → k + 1)
+    nu: float = 0.0                      # módulo de Poisson del material de ETABS (0: 0.2)
+    una_direccion: bool = False          # reparte su carga en una dirección, la de ``angulo`` (membrana de un aligerado)
+    membrana: bool = False               # membrana delgada del modelo, sin sección real: la app propone su peralte
 
 
 @dataclass
@@ -429,6 +510,38 @@ class VigaSecundariaDTO:
     # (-uy, ux) del sentido 1→2), y cara superior respecto al nivel (m), por el punto de inserción de ETABS.
     excentricidad: float = 0.0
     dz_superior: float = 0.0
+    cargas: Dict[str, float] = field(default_factory=dict)   # {"CM", "CV"} tonf/m sobre la viga, sin su peso propio
+    fc: float = 0.0                      # kgf/cm², del material de ETABS (0: el de la configuración)
+    Ec: float = 0.0                      # kgf/cm², del material de ETABS (0: 15000·√f'c)
+
+
+@dataclass
+class VigaAnaliticaDTO:
+    """Viga del modelo analítico de ETABS: una barra de nudo a nudo, tal como está en el modelo, con sus rótulas, su zona
+    rígida y sus cargas donde están. Es la que entra en los análisis de la app (losas); los pórticos y las secundarias
+    son el modelo de detalle (diseño y planos)."""
+
+    id: str
+    label: str
+    nivel: str
+    x1: float               # nudo I
+    y1: float
+    x2: float               # nudo J
+    y2: float
+    b: float                # cm
+    h: float                # cm
+    seccion: str = ""
+    articulada_i: bool = False           # momento M3 liberado en el extremo
+    articulada_j: bool = False
+    brazo_i: float = 0.0                 # m, extremo dentro del nudo («End Length Offset»)
+    brazo_j: float = 0.0
+    factor_rigido: float = 0.0           # fracción rígida de los brazos («Rigid-zone factor»)
+    excentricidad: float = 0.0           # m, eje real en planta respecto al analítico (hacia la normal): huella de apoyo
+    cargas: List[List[Any]] = field(default_factory=list)      # ["CM" | "CV", desde, hasta, w desde, w hasta]: m desde I, tonf/m, sin peso propio
+    puntuales: List[List[Any]] = field(default_factory=list)   # ["CM" | "CV", distancia desde I (m), P (tonf)]
+    fc: float = 0.0                      # kgf/cm², del material de ETABS (0: el de la configuración)
+    Ec: float = 0.0                      # kgf/cm², del material de ETABS (0: 15000·√f'c)
+    nu: float = 0.0                      # módulo de Poisson del material de ETABS (0: 0.2)
 
 
 @dataclass
@@ -451,10 +564,13 @@ class VigaEdificioDTO:
     # Solo para planos (como en VigaSecundariaDTO): el diseño sigue con el eje analítico
     excentricidad: float = 0.0
     dz_superior: float = 0.0
+    cargas: Dict[str, float] = field(default_factory=dict)   # {"CM", "CV"} tonf/m sobre la viga, sin su peso propio
+    etiquetas: List[str] = field(default_factory=list)       # nombre de la viga del modelo en cada tramo («B23»)
+    secciones: List[str] = field(default_factory=list)       # sección del modelo en cada tramo («VS1-05»): la que va en los planos en planta
 
     def to_dict(self) -> Dict[str, Any]:
-        d = {k: getattr(self, k) for k in ("id_viga", "label", "nivel", "eje", "direccion",
-                                            "x1", "y1", "x2", "y2", "b", "h", "nodos", "excentricidad", "dz_superior")}
+        d = {k: getattr(self, k) for k in ("id_viga", "label", "nivel", "eje", "direccion", "x1", "y1", "x2", "y2", "b", "h",
+                                            "nodos", "excentricidad", "dz_superior", "cargas", "etiquetas", "secciones")}
         d["viga"] = self.viga.to_dict()
         return d
 
@@ -463,7 +579,9 @@ class VigaEdificioDTO:
         campos = {k: data[k] for k in ("id_viga", "label", "nivel", "eje", "direccion",
                                         "x1", "y1", "x2", "y2", "b", "h")}
         return cls(**campos, viga=VigaContinuaInputDTO.from_dict(data["viga"]), nodos=data.get("nodos"),
-                   excentricidad=float(data.get("excentricidad", 0.0)), dz_superior=float(data.get("dz_superior", 0.0)))
+                   excentricidad=float(data.get("excentricidad", 0.0)), dz_superior=float(data.get("dz_superior", 0.0)),
+                   cargas=dict(data.get("cargas") or {}), etiquetas=[str(q) for q in data.get("etiquetas") or []],
+                   secciones=[str(q) for q in data.get("secciones") or []])
 
 
 @dataclass
@@ -478,6 +596,7 @@ class EdificioDTO:
     vigas: List[VigaEdificioDTO]
     vigas_secundarias: List[VigaSecundariaDTO] = field(default_factory=list)
     info: Dict[str, Any] = field(default_factory=dict)   # archivo, versión, combinaciones, advertencias
+    vigas_analiticas: List[VigaAnaliticaDTO] = field(default_factory=list)   # modelo analítico (vacío: modelo guardado antes)
 
     def viga(self, id_viga: str) -> VigaEdificioDTO:
         for v in self.vigas:
@@ -492,6 +611,7 @@ class EdificioDTO:
             "columnas": [asdict(c) for c in self.columnas], "placas": [asdict(p) for p in self.placas],
             "losas": [asdict(lo) for lo in self.losas], "vigas": [v.to_dict() for v in self.vigas],
             "vigas_secundarias": [asdict(v) for v in self.vigas_secundarias], "info": dict(self.info),
+            "vigas_analiticas": [asdict(v) for v in self.vigas_analiticas],
         }
 
     @classmethod
@@ -503,6 +623,7 @@ class EdificioDTO:
             losas=[LosaDTO(**lo) for lo in data["losas"]], vigas=[VigaEdificioDTO.from_dict(v) for v in data["vigas"]],
             vigas_secundarias=[VigaSecundariaDTO(**v) for v in data.get("vigas_secundarias", [])],
             info=dict(data.get("info", {})),
+            vigas_analiticas=[VigaAnaliticaDTO(**v) for v in data.get("vigas_analiticas", [])],
         )
 
 
@@ -541,35 +662,137 @@ class ZapataDTO:
 
 @dataclass
 class VigaCimentacionDTO:
+    """Viga de cimentación entre dos extremos: el nudo de ETABS de una columna (``colA``: su id) o un nudo de una placa
+    (``colA``: la etiqueta del pier; ``nudoA``: el punto de su eje, p. ej. un extremo del muro), como en SAFE."""
     id: str
     colA: str
     colB: str
     seccion: str
     resorte: bool = True     # resorte lineal ks·b en los tramos fuera de las zapatas
+    nudoA: Optional[List[float]] = None   # m, [x, y]
+    nudoB: Optional[List[float]] = None
 
 
 @dataclass
 class ConfiguracionCimentacion:
     qadm: float = 2.0                    # kgf/cm²
-    hr: float = 1.00                     # m, profundidad hasta la cara superior de la zapata (relleno)
+    hr: float = 1.00                     # m, relleno sobre la zapata de mayor peralte (NPT a su cara superior)
+    # Todas las zapatas y los cimientos corridos se fundan al mismo nivel: NFZ = −(hr + h de la zapata de mayor
+    # peralte); una zapata más delgada lleva más relleno encima. Sin él, cada zapata a hr de su cara superior.
+    fondo_comun: bool = True
     gamma_relleno: float = 1.8           # tonf/m³
     sc_piso: float = 0.25                # tonf/m², va a CV
+    h_piso: float = 0.10                 # m, piso de concreto sobre el relleno (dentro de hr), con γ del concreto
     ks: Optional[float] = None           # kgf/cm³; None = Morrison(qadm)
     fc: float = 210.0                    # kgf/cm², zapatas y vigas de cimentación
     fy: float = 4200.0
     recubrimiento: float = 7.5           # cm, contra el suelo (E.060 7.7.1)
     h_min: float = 0.50                  # m
-    diametros: List[str] = field(default_factory=lambda: ['5/8"', '3/4"', '1"'])
+    diametros: List[str] = field(default_factory=lambda: ['1/2"', '5/8"', '3/4"'])
     paso_dim: float = 0.05               # m, redondeo de B, L y h
+    sep_min_zapatas: float = 0.30        # m, separación libre mínima entre zapatas de Proponer (menos: una combinada)
     paso_s: float = 0.025                # m, redondeo de espaciamientos
     contacto_min_sismo: float = 0.80     # NCh433 7.2.1
     tam_malla: float = 0.25              # m
+    criterios_aci: bool = True           # ACI 318: 14/fy en el As mín de vigas de cimentación y λs en el punzonamiento
+    incremento_sismo: bool = True        # 1.3·qadm con sismo (E.060 15.2.4)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ConfiguracionCimentacion":
+        validos = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in (data or {}).items() if k in validos})
+
+
+@dataclass
+class ConfiguracionAlbanileria:
+    """Albañilería confinada (NTE E.070). Los casos SX y SY del modelo son el sismo severo (R = 3)."""
+    # Albañilería confinada de arcilla (la única que diseña la app): Tabla 9 de la E.070 (King Kong industrial: f'm = 65,
+    # v'm = 8.1); Em = 500·f'm. f'm y v'm son independientes; en diseño v'm ≤ √f'm (5.1.8)
+    fm: float = 65.0                     # kgf/cm²
+    vm: float = 8.1                      # kgf/cm²
+    hilada: float = 0.10                 # m, ladrillo más junta
+    largo_con_columnas: bool = True      # L hasta las caras exteriores de las columnas modeladas en sus extremos (7.1.1b)
+    profundidad_base: float = 0.0        # m, base del modelo bajo el piso (0: arranca en el NPT, como en cimentación y pórticos)
+    # m, altura libre de los muros del primer piso (sobre el sobrecimiento) para todos a la vez; 0: la del modelo. El
+    # modelo suele empotrarse en la zapata, así que su primer entrepiso es más alto que el muro (t ≥ h/20, 7.1.1a)
+    h_primer_piso: float = 0.0
+    ladrillo: str = "LADRILLO TIPO IV|KK 18H"   # rótulo del muro en los planos («|»: salto de línea)
+    # Confinamientos
+    fc: float = 175.0                    # kgf/cm² (7.2.1f: mínimo 175)
+    fy: float = 4200.0
+    recubrimiento: float = 2.0           # cm, al estribo (11.10)
+    mu: float = 1.0                      # corte-fricción: 0.8 junta sin tratamiento, 1.0 junta rugosa (8.6.3-a.2)
+    peralte_minimo: float = 15.0         # cm (7.2.5)
+    paso_peralte: float = 5.0            # cm
+    diametros: List[str] = field(default_factory=lambda: ['8mm', '3/8"', '1/2"', '5/8"', '3/4"'])
+    estribos: List[str] = field(default_factory=lambda: ['6mm', '8mm', '3/8"'])
+    h_solera: float = 20.0               # cm, peralte de la solera: el espesor de la losa (7.2.4)
+    agrupar_armado: float = 0.65         # un mismo tipo reúne los armados de una sección con al menos esta fracción del mayor
+    # Sismo (E.030)
+    Z: float = 0.45
+    U: float = 1.0
+    S: float = 1.0
+    factor_moderado: float = 0.5         # sismo moderado = mitad del severo (8.2.2b)
+    fraccion_cv: float = 0.25            # carga viva en Pg (E.030 art. 26; 0.5 en edificaciones A y B)
+    zona_1: bool = False                 # zona sísmica 1: t ≥ h/25 (7.1.1a)
+    # Cimiento corrido y sobrecimiento (qadm: el de la cimentación). Su fondo (NFC, bajo el NPT) es propio, como en los
+    # planos de Luis (NFC = −1.00), o el de las zapatas (NFZ) con ``fondo_con_zapatas``
+    fondo_cimiento: float = 1.00         # m bajo el NPT
+    fondo_con_zapatas: bool = False
+    ancho_minimo_cimiento: float = 0.40  # m
+    paso_cimiento: float = 0.10          # m
+    sobre_npt: float = 0.20              # m, sobrecimiento por encima del piso
+    bajo_npt: float = 0.30               # m, del piso a la cara superior del cimiento (falso piso y relleno)
+    sobrecimiento_armado: bool = False
+    gamma_ciclopeo: float = 2.3          # tonf/m³
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ConfiguracionAlbanileria":
+        validos = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in (data or {}).items() if k in validos})
+
+
+
+@dataclass
+class ConfiguracionEscaleras:
+    """Escaleras de concreto armado: losa en una dirección, solo gravedad (NTE E.060). Diseño por metro de ancho."""
+    fc: float = 210.0                    # kgf/cm²
+    fy: float = 4200.0
+    recubrimiento: float = 2.0           # cm, libre a la barra (7.7.1: losas)
+    gamma: float = 2.4                   # tonf/m³, concreto armado
+    # Armado: el principal inferior no baja de ``d_inferior``; el superior y el transversal parten de los suyos
+    d_inferior: str = '1/2"'
+    d_superior: str = '3/8"'
+    d_transversal: str = '3/8"'
+    diametros: List[str] = field(default_factory=lambda: ['3/8"', '1/2"', '5/8"', '3/4"'])
+    s_max: float = 0.25                  # m, separación máxima que se coloca (la norma: 3·t y 0.40 m)
+    # Como los planos de detalle: el principal inferior se elige con reserva sobre el As calculado (queda entre 1.3 y 1.5
+    # en el tramo más exigido de cada lámina; con 1.06 ya pasan a la separación siguiente) y todos los tramos llevan el
+    # armado del más exigido. El transversal sigue la separación del principal.
+    holgura_inferior: float = 1.25
+    uniformar: bool = True
+    superior: str = "corrido"            # "corrido" | "bastones" (hipotenusa / 3.5 desde cada extremo de la rampa)
+    transversal: str = "cada_capa"       # 0.0018·b·t "cada_capa" | "repartido" entre las dos capas (lo que pide 9.7.2)
+    # Criterios
+    relacion_peralte: float = 25.0       # garganta mínima t = Ln / relación (predimensionamiento usual: 20 a 25)
+    # Cimiento del arranque
+    qadm: float = 2.0                    # kgf/cm²
+    gamma_ciclopeo: float = 2.3          # tonf/m³
+    # Uso de la edificación: la app da con él la sobrecarga de los tramos (E.020: vivienda 0.20; oficinas y centros
+    # educativos 0.40 tonf/m²). El motor usa la CV de cada tramo
+    uso: str = "vivienda"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ConfiguracionEscaleras":
         validos = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in (data or {}).items() if k in validos})
 
@@ -600,7 +823,12 @@ class ModeloCimentacionDTO:
         return next((s for s in self.secciones_viga if s.nombre == nombre), self.secciones_viga[0])
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        for v in d["vigas"]:                     # sin nudo: el extremo es una columna (como guarda la app)
+            for k in ("nudoA", "nudoB"):
+                if v[k] is None:
+                    del v[k]
+        return d
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ModeloCimentacionDTO":
@@ -631,3 +859,156 @@ class ModeloCimentacionDTO:
             vigas.append(VigaCimentacionDTO(**{k: x for k, x in v.items() if k in VigaCimentacionDTO.__dataclass_fields__}))
         return cls(zapatas=zapatas, vigas=vigas, secciones_zapata=sz or [SECCION_ZAPATA_DEFECTO],
                    secciones_viga=sv or [SECCION_VIGA_CIM_DEFECTO])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Losas (aligeradas y macizas) de un entrepiso, analizadas por elementos finitos. Unidades: m, tonf/m², tonf/m.
+
+@dataclass
+class SeccionLosaDTO:
+    nombre: str
+    tipo: str                # "aligerada" | "maciza"
+    h: float                 # m, peralte total
+    hf: float = 0.05         # m, losa superior (aligerada)
+    bw: float = 0.10         # m, ancho del nervio
+    s: float = 0.40          # m, entre ejes de nervios
+
+
+@dataclass
+class PanoLosaDTO:
+    """Paño de losa del nivel: su sección, la dirección de las viguetas y sus cargas repartidas."""
+    id: str
+    poligono: List[List[float]]
+    seccion: str
+    direccion: str = "X"                 # "X" | "Y": hacia dónde corren las viguetas (la maciza trabaja en las dos)
+    cm: float = 0.40                     # tonf/m², carga muerta total: con el peso propio, como el caso muerto del modelo
+    cv: float = 0.20                     # tonf/m², carga viva
+    liberados: List[int] = field(default_factory=list)   # bordes simplemente apoyados (borde k: vértice k → k + 1)
+    continuos: List[int] = field(default_factory=list)   # bordes que se dejan continuos aunque la regla los libere
+    etabs: str = ""                      # sección de la losa en el modelo (informativo)
+    Ec: float = 0.0                      # kgf/cm², del material de la losa en ETABS (0: 15000·√f'c de la configuración)
+    nu: float = 0.0                      # módulo de Poisson del material de ETABS (0: 0.2)
+
+
+@dataclass
+class CargaLinealDTO:
+    """Carga a lo largo de un segmento (tabique): tonf/m."""
+    id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    w: float
+    caso: str = "CM"
+
+
+@dataclass
+class VigaChataLosaDTO:
+    """Viga chata o de borde dibujada en la app (de cara a cara de sus apoyos): barra b × h del concreto de la losa."""
+    id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    b: float                 # m
+    h: float                 # m
+
+
+@dataclass
+class FranjaDTO:
+    """Franja de diseño dibujada por el usuario: eje de (x1, y1) a (x2, y2), paralelo a X o a Y, y su ancho."""
+    id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    ancho: float = 0.40
+
+
+SECCIONES_LOSA_DEFECTO = [SeccionLosaDTO("A-17", "aligerada", 0.17), SeccionLosaDTO("A-20", "aligerada", 0.20),
+                          SeccionLosaDTO("A-25", "aligerada", 0.25), SeccionLosaDTO("A-30", "aligerada", 0.30),
+                          SeccionLosaDTO("M-15", "maciza", 0.15), SeccionLosaDTO("M-20", "maciza", 0.20)]
+
+
+@dataclass
+class ConfiguracionLosas:
+    fc: float = 210.0                    # kgf/cm²
+    fy: float = 4200.0
+    recubrimiento: float = 3.0           # cm, al centro del acero: d = h − 3
+    tam_malla: float = 0.40              # m, como «Approximate Maximum Mesh Size» de ETABS
+    # Agrietamiento (modificadores de rigidez, como en ETABS)
+    mod_losa: float = 0.20               # flexión de la losa: m11 de la aligerada en sus nervios; m11 = m22 = m12 de la maciza
+    mod_transversal: float = 0.01        # aligerada: m22 y m12 (casi nulos: trabaja en una dirección)
+    mod_viga: float = 0.50               # inercia de las vigas
+    mod_torsion_viga: float = 0.001
+    mod_columna: float = 1.0
+    mod_muro: float = 1.0                # flexión del muro fuera de su plano
+    peso_vigas: bool = True              # peso propio de las vigas en CM
+    # Combinación de diseño (E.060 9.2.1)
+    f_cm: float = 1.4
+    f_cv: float = 1.7
+    # Armado
+    diametros: List[str] = field(default_factory=lambda: ['3/8"', '1/2"'])
+    diametros_maciza: List[str] = field(default_factory=lambda: ['8mm', '3/8"', '1/2"'])
+    # Losa maciza: malla corrida a ``s_malla`` con 0.0012 abajo y 0.0006 arriba (0.0018 entre las dos, E.060 9.7.2)
+    s_malla: float = 0.20                # m; casa con las viguetas @ .40 del aligerado vecino
+    cuantia_inferior: float = 0.0012
+    cuantia_superior: float = 0.0006
+    malla_superior: str = "2s"           # "2s" (mismo Ø al doble) | "menor" (Ø anterior a S) | "igual" a la inferior
+    luz_malla_igual: float = 4.5         # m: desde esta luz la malla superior es igual a la inferior
+    considerar_4_3: bool = True          # E.060 10.5.3
+    momento_minimo_borde: bool = True    # M⁻ ≥ wu·ln²/24 en los apoyos extremos (E.060 8.3.3)
+    extremos_apoyados: bool = True       # aligerada: extremo de viguetas sin losa que continúe, simplemente apoyado (edge release)
+    paso_corte: float = 0.05             # m: los largos de corte de las barras, múltiplos de 5 cm (o de 10 cm)
+    temperatura: str = 'Ø1/4"@.25'       # acero de temperatura de la aligerada (o 'Ø6mm@.25')
+    ancho_franja_maciza: float = 1.0     # m
+    # Deflexiones (E.060 9.6.2)
+    cv_sostenida: float = 0.30           # fracción de la carga viva que actúa de forma permanente
+    xi: float = 2.0                      # 5 años o más
+    techo: bool = False                  # techo plano: inmediata por carga viva ≤ l/180 (piso: l/360)
+    elementos: str = "no_danables"       # elementos no estructurales ligados: "ninguno" | "danables" (l/480) | "no_danables" (l/240)
+    # Sistema estructural del proyecto en cada dirección (el de Parámetros de diseño; no es un parámetro de losas):
+    # de él salen los estribos de las vigas chatas
+    sistema_x: str = "porticos"
+    sistema_y: str = "porticos"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ConfiguracionLosas":
+        validos = set(cls.__dataclass_fields__)
+        return cls(**{k: v for k, v in (data or {}).items() if k in validos})
+
+
+@dataclass
+class ModeloLosasDTO:
+    """Losas de un nivel tal como están en la app."""
+    nivel: str
+    panos: List[PanoLosaDTO] = field(default_factory=list)
+    secciones: List[SeccionLosaDTO] = field(default_factory=lambda: list(SECCIONES_LOSA_DEFECTO))
+    cargas_lineales: List[CargaLinealDTO] = field(default_factory=list)       # tabiques (sin cargas puntuales)
+    vigas_chatas: List[VigaChataLosaDTO] = field(default_factory=list)       # chatas y vigas de borde dibujadas en la app
+    franjas: List[FranjaDTO] = field(default_factory=list)
+    franjas_automaticas: bool = True
+    # Armado fijado a mano por franja: {"sup": {apoyo: texto}, "supc": texto, "inf": texto, "bast": {tramo: texto}}
+    armado: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def seccion(self, nombre: str) -> SeccionLosaDTO:
+        return next((s for s in self.secciones if s.nombre == nombre), self.secciones[0])
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ModeloLosasDTO":
+        data = data or {}
+
+        def lista(tipo: Any, clave: str) -> List[Any]:
+            campos = set(tipo.__dataclass_fields__)
+            return [tipo(**{k: v for k, v in q.items() if k in campos}) for q in data.get(clave) or []]
+        return cls(nivel=str(data.get("nivel") or ""), panos=lista(PanoLosaDTO, "panos"),
+                   secciones=lista(SeccionLosaDTO, "secciones") or list(SECCIONES_LOSA_DEFECTO),
+                   cargas_lineales=lista(CargaLinealDTO, "cargas_lineales"), vigas_chatas=lista(VigaChataLosaDTO, "vigas_chatas"),
+                   franjas=lista(FranjaDTO, "franjas"), franjas_automaticas=bool(data.get("franjas_automaticas", True)),
+                   armado=dict(data.get("armado") or {}))

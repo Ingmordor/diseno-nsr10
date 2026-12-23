@@ -33,8 +33,14 @@ export function ModalImportarEtabs() {
   const cargarModelo = useBeamStore((s) => s.cargarModelo);
   const modo = useBeamStore((s) => s.modo);
   const ocupado = useBeamStore((s) => s.ocupado);
-  // Por defecto, solo el modelo original: los auxiliares corren copias en ETABS y tardan
+  // Por defecto, solo el modelo original (Luis, 2026-12-21): los auxiliares corren copias en ETABS y tardan. Con ellos,
+  // Vg isostático del modelo articulado para el cortante por capacidad (E.060 21.4.3 y 21.5.4.1) y gravedad sin
+  // acortamiento axial; la opción sigue disponible
   const [auxiliares, setAuxiliares] = useState(false);
+  // Modelos auxiliares: los crea el programa o los indica el usuario (sus copias ya corregidas)
+  const [propios, setPropios] = useState(false);
+  const [rutaArt, setRutaArt] = useState("");
+  const [rutaAx, setRutaAx] = useState("");
   const [articulado, setArticulado] = useState(true);
   const [gravitatorio, setGravitatorio] = useState(true);
   const [metodoGravedad, setMetodoGravedad] = useState<"modificadores_ea" | "apoyos_z">("modificadores_ea");
@@ -75,6 +81,21 @@ export function ModalImportarEtabs() {
 
   const setUso = (i: number, uso: Uso) => setCasos(casos.map((q, k) => (k === i ? { ...q, uso } : q)));
 
+  /** Elige el .EDB de un modelo auxiliar y lo valida (existe, es .EDB y no es el modelo original). */
+  const elegirModelo = async (nombre: string, poner: (r: string) => void) => {
+    const r = await backend.elegirArchivo({ nombre: "Modelo de ETABS", extensiones: ["EDB", "edb"] });
+    if (!r) return;
+    const v = await backend.validarModeloAuxiliar(r, conexion?.archivo ?? null, nombre);
+    if (v.ok) { poner(v.ruta); setAviso(null); } else setAviso(v.mensaje);
+  };
+  const campoModelo = (ruta: string, nombre: string, poner: (r: string) => void) => (
+    <div className="ml-5 flex items-center gap-1">
+      <input className="sb-input h-[19px] flex-1 px-1 text-[10.5px]" value={ruta} placeholder="Copia del modelo con esta corrección (.EDB)"
+             onChange={(e) => poner(e.target.value)} title={ruta} />
+      <button type="button" className="sb-btn h-[19px] px-2 text-[10.5px]" onClick={() => void elegirModelo(nombre, poner)}>Examinar…</button>
+    </div>
+  );
+
   const sinAsignar = USOS_CASO.filter((u) => u !== "Sismo Vertical" && !casos.some((q) => q.uso === u));
 
   const importar = async () => {
@@ -88,7 +109,11 @@ export function ModalImportarEtabs() {
     const nombres = (u: Uso) => casos.filter((q) => q.uso === u).map((q) => q.caso);
     const casos_asignados = { CM: nombres("CM"), CV: nombres("CV"), SX: nombres("SX DISEÑO"), SY: nombres("SY DISEÑO"), SZ: nombres("Sismo Vertical") };
     const fCol = parseFloat(factorCol), fMuros = parseFloat(factorMuros);
-    if (auxiliares && gravitatorio && metodoGravedad === "modificadores_ea" && !(fCol > 0 && fMuros > 0)) {
+    if (auxiliares && propios && ((articulado && !rutaArt) || (gravitatorio && !rutaAx))) {
+      setAviso("Indique el archivo de cada modelo auxiliar marcado.");
+      return;
+    }
+    if (auxiliares && !propios && gravitatorio && metodoGravedad === "modificadores_ea" && !(fCol > 0 && fMuros > 0)) {
       setAviso("Los factores de rigidez axial deben ser mayores que cero.");
       return;
     }
@@ -100,6 +125,8 @@ export function ModalImportarEtabs() {
       combo_envolvente: null, combo_servicio: serv,
       usar_articulado_vg: auxiliares && articulado, usar_corregido_axiales: auxiliares && gravitatorio,
       metodo_gravedad: metodoGravedad, factor_axial_columnas: fCol || 100, factor_axial_muros: fMuros || 100,
+      ruta_articulado_usuario: auxiliares && propios && articulado ? rutaArt : null,
+      ruta_axial_usuario: auxiliares && propios && gravitatorio ? rutaAx : null,
       ...(casos.length ? { casos_asignados, envolvente_propia: true } : {}),
     });
     // Recién importado: planta a la izquierda y 3D a la derecha; se revisan los parámetros de diseño antes de diseñar
@@ -135,18 +162,24 @@ export function ModalImportarEtabs() {
                   onClick={() => void detectar()}>{conexion ? "Reconectar" : "Conectar"}</button>
         </div>
 
-        {/* Modelos auxiliares: función en desarrollo (src/lib/funciones.ts) */}
+        {/* Modelos auxiliares (src/lib/funciones.ts) */}
         {FUNCIONES.modelosAuxiliares && (<>
         <div className="mb-1 mt-4 text-[var(--sb-text-dim)]">2. Modelos de análisis</div>
         <label className="flex items-center gap-1.5"><input type="radio" className="sb-check" checked={!auxiliares} onChange={() => setAuxiliares(false)} /> Solo el modelo original</label>
         <label className="mt-1.5 flex items-center gap-1.5"><input type="radio" className="sb-check" checked={auxiliares} onChange={() => setAuxiliares(true)} /> Con modelos auxiliares</label>
         {auxiliares && (
           <div className="ml-5 mt-1 flex flex-col gap-1">
+            <div className="flex items-center gap-3">
+              <label className="flex items-center gap-1"><input type="radio" className="sb-check" name="origen_aux" checked={!propios} onChange={() => setPropios(false)} /> Los crea el programa</label>
+              <label className="flex items-center gap-1"><input type="radio" className="sb-check" name="origen_aux" checked={propios} onChange={() => setPropios(true)} /> Indicar mis modelos</label>
+            </div>
             <label className="flex items-center gap-1.5"><input type="checkbox" className="sb-check" checked={articulado} onChange={(e) => setArticulado(e.target.checked)} />
               Usar modelo articulado para cortante isostático (Vg)</label>
+            {propios && articulado && campoModelo(rutaArt, "modelo articulado", setRutaArt)}
             <label className="flex items-center gap-1.5"><input type="checkbox" className="sb-check" checked={gravitatorio} onChange={(e) => setGravitatorio(e.target.checked)} />
               Usar modelo gravitatorio corregido de axiales</label>
-            {gravitatorio && (
+            {propios && gravitatorio && campoModelo(rutaAx, "modelo corregido de axiales", setRutaAx)}
+            {!propios && gravitatorio && (
               <div className="ml-5 flex flex-col gap-1 text-[10.5px] text-[var(--sb-text-dim)]">
                 <div className="flex items-center gap-3">
                   <label className="flex items-center gap-1"><input type="radio" className="sb-check" name="metodo_gravedad"

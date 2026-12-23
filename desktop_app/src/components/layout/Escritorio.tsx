@@ -4,14 +4,20 @@ import {
   type IDockviewPanelProps,
 } from "dockview";
 import "dockview/dist/styles/dockview.css";
-import { Maximize2, Minimize2, PictureInPicture2, SquareArrowDownLeft, X } from "lucide-react";
+import { Maximize2, Minimize2, SquareArrowDownLeft, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useReducer, useRef, useState, type FunctionComponent } from "react";
-import { useBeamStore, vigaDe, type Vista } from "../../store/useBeamStore";
+import { nombrePortico, useBeamStore, vigaDe, type Vista } from "../../store/useBeamStore";
 import { baseEdificio } from "../../lib/cimentacion";
+import { pisoMaestro, rangoPisos } from "../../lib/pisosEtabs";
 import { escritorio, VistaContext } from "../../store/vistaPanel";
 import { LimiteError } from "../ui/LimiteError";
+import { esPestanaDiseno, PESTANAS_DISENO, type PestanaDiseno } from "../ui/PanelFiltro";
 import { useColumnStore } from "../../store/useColumnStore";
 import { useCimentacionStore } from "../../store/useCimentacionStore";
+import { useLosaStore } from "../../store/useLosaStore";
+import { useMuroStore } from "../../store/useMuroStore";
+import { useAlbanileriaStore } from "../../store/useAlbanileriaStore";
+import { useEscaleraStore } from "../../store/useEscaleraStore";
 import { BarraColumna } from "../views/BarraColumna";
 import { BarraDetallado } from "../views/BarraDetallado";
 import { DetalladoView } from "../views/DetalladoView";
@@ -25,27 +31,43 @@ const MuroView = lazy(() => import("../views/MuroView").then((m) => ({ default: 
 const BarraMuro = lazy(() => import("../views/MuroView").then((m) => ({ default: m.BarraMuro })));
 const ZapataView = lazy(() => import("../views/ZapataView").then((m) => ({ default: m.ZapataView })));
 const BarraZapata = lazy(() => import("../views/ZapataView").then((m) => ({ default: m.BarraZapata })));
+const FranjaView = lazy(() => import("../views/FranjaView").then((m) => ({ default: m.FranjaView })));
+const BarraFranja = lazy(() => import("../views/FranjaView").then((m) => ({ default: m.BarraFranja })));
+const AlbanileriaView = lazy(() => import("../views/AlbanileriaView").then((m) => ({ default: m.AlbanileriaView })));
+const BarraAlbanileria = lazy(() => import("../views/AlbanileriaView").then((m) => ({ default: m.BarraAlbanileria })));
+const EscaleraView = lazy(() => import("../views/EscaleraView").then((m) => ({ default: m.EscaleraView })));
+const BarraEscalera = lazy(() => import("../views/EscaleraView").then((m) => ({ default: m.BarraEscalera })));
 const cargando = <div className="flex h-full items-center justify-center text-[11px] text-[var(--sb-text-dim)]">Cargando…</div>;
 
-/** Las ventanas de diseño son únicas; las de vista (planta, 3D, elevación) pueden ser varias y su id es el de la vista. */
-const DISENO = ["detallado", "columna", "muro", "zapata"] as const;
-type IdDiseno = (typeof DISENO)[number];
-const esDiseno = (id: string): id is IdDiseno => (DISENO as readonly string[]).includes(id);
+/** Diseñadores que ocupan todo el escritorio (no se comparten con otra vista). Vigas sí, junto a una planta; en
+ *  escaleras el detallador es la única ventana que se abre. */
+const EXCLUSIVOS: readonly string[] = ["columna", "muro", "albanileria"];
 
 /** Tema de dockview mapeado a la paleta de la app (clase en index.css). */
 const TEMA: DockviewTheme = { name: "structural", className: "dockview-theme-sd", gap: 5, dndOverlayMounting: "absolute" };
 
 /** Título de una ventana según su contenido (nivel, eje, viga activa). */
 function useTitulo(id: string): string {
-  const s = useBeamStore(useShallow((q) => ({ edificio: q.edificio, elementoActivo: q.elementoActivo, modoDiseno: q.modoDiseno, nivel: q.nivel, vigaActiva: q.vigaActiva, vistas: q.vistas })));
+  const s = useBeamStore(useShallow((q) => ({ edificio: q.edificio, elementoActivo: q.elementoActivo, modoDiseno: q.modoDiseno, nivel: q.nivel, vigaActiva: q.vigaActiva, vistas: q.vistas, gruposPisos: q.gruposPisos })));
   const idCol = useColumnStore((c) => c.columnaActiva);
   const zapataActiva = useCimentacionStore((c) => c.zapataActiva);
+  const franjaActiva = useLosaStore((c) => c.franjaActiva);
+  const muroAlb = useAlbanileriaStore((c) => c.muroActivo);
+  const muroSec = useMuroStore((c) => c.muroActivo);
+  const tramo = useEscaleraStore((c) => (c.escaleras.find((q) => q.id === c.activa) ?? c.escaleras[0])?.nombre);
   if (id === "muro") {
     const pl = s.edificio?.placas.find((p) => `placa:${p.id}` === s.elementoActivo);
-    return `Muro - ${pl ? `${pl.label} (${pl.nivel ?? s.nivel})` : "-"}`;
+    // Una sección dibujada lleva su nombre (S1, S2…)
+    return `Placa - ${pl ? `${pl.label} (${pl.nivel ?? s.nivel})` : muroSec ? muroSec.slice(muroSec.indexOf("|") + 1) : "-"}`;
   }
-  if (id === "detallado") return `Detallado - ${vigaDe(s.edificio, s.vigaActiva)?.label ?? "-"}`;
+  if (id === "detallado") {
+    const v = vigaDe(s.edificio, s.vigaActiva);
+    return `Viga - ${v ? nombrePortico(v) : "-"}`;
+  }
   if (id === "zapata") return `Zapata - ${zapataActiva ?? "-"}`;
+  if (id === "franja") return `Franja - ${franjaActiva ? `${franjaActiva.id} (${franjaActiva.nivel})` : "-"}`;
+  if (id === "albanileria") return `Muro - ${muroAlb ? `${muroAlb.split("|")[1]} (${muroAlb.split("|")[0]})` : "-"}`;
+  if (id === "escalera") return `Escalera - ${tramo ?? "-"}`;
   if (id === "columna") {
     const col = s.edificio?.columnas.find((c) => c.id === idCol);
     return `Columna - ${col ? `${col.label} (${col.nivel ?? s.nivel})` : "-"}`;
@@ -54,8 +76,17 @@ function useTitulo(id: string): string {
   if (v?.tipo === "3d") return "Vista 3D";
   if (v?.tipo === "elevacion") return `Elevación - Eje ${v.eje?.eje ?? "-"}`;
   // Diseño de cimentación: toda planta muestra la base del edificio (solo se ve en este modo)
-  if (s.modoDiseno === "cimentacion") return `Planta - Base - Z = ${s.edificio ? baseEdificio(s.edificio).z.toFixed(2) : "-"} (m)`;
-  const nombre = v?.nivel ?? s.nivel;
+  if (s.modoDiseno === "cimentacion") {
+    const ed = useCimentacionStore.getState().edificioCim ?? s.edificio;
+    return `Planta - Base - Z = ${ed ? baseEdificio(ed).z.toFixed(2) : "-"} (m)`;
+  }
+  let nombre = v?.nivel ?? s.nivel;
+  // Vigas: la planta es la del piso maestro, con los pisos que engloba («Story1–Story9»)
+  if (s.modoDiseno === "vigas" && s.edificio && nombre) {
+    nombre = pisoMaestro(s.edificio, s.gruposPisos, nombre);
+    const rango = rangoPisos(s.edificio, s.gruposPisos, nombre);
+    if (rango) return `Planta - ${rango}`;
+  }
   const nivel = s.edificio?.niveles.find((n) => n.nombre === nombre);
   return `Planta - ${nombre} - Z = ${nivel ? nivel.z.toFixed(2) : "-"} (m)`;
 }
@@ -83,25 +114,43 @@ const COMPONENTES: Record<string, FunctionComponent<IDockviewPanelProps>> = {
   detallado: () => (
     <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
       <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="el detallado"><DetalladoView /></LimiteError></div></div>
-      <BarraDetallado />
+      <LimiteError nombre="la barra" enLinea><BarraDetallado /></LimiteError>
     </div>
   ),
   columna: () => (
     <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
       <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="la columna"><Suspense fallback={cargando}><ColumnaView /></Suspense></LimiteError></div></div>
-      <BarraColumna />
+      <LimiteError nombre="la barra" enLinea><BarraColumna /></LimiteError>
     </div>
   ),
   muro: () => (
     <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
-      <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="el muro"><Suspense fallback={cargando}><MuroView /></Suspense></LimiteError></div></div>
-      <Suspense fallback={null}><BarraMuro /></Suspense>
+      <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="la placa"><Suspense fallback={cargando}><MuroView /></Suspense></LimiteError></div></div>
+      <LimiteError nombre="la barra" enLinea><Suspense fallback={null}><BarraMuro /></Suspense></LimiteError>
     </div>
   ),
   zapata: () => (
     <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
       <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="la zapata"><Suspense fallback={cargando}><ZapataView /></Suspense></LimiteError></div></div>
-      <Suspense fallback={null}><BarraZapata /></Suspense>
+      <LimiteError nombre="la barra" enLinea><Suspense fallback={null}><BarraZapata /></Suspense></LimiteError>
+    </div>
+  ),
+  franja: () => (
+    <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
+      <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="la franja"><Suspense fallback={cargando}><FranjaView /></Suspense></LimiteError></div></div>
+      <LimiteError nombre="la barra" enLinea><Suspense fallback={null}><BarraFranja /></Suspense></LimiteError>
+    </div>
+  ),
+  albanileria: () => (
+    <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
+      <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="el muro"><Suspense fallback={cargando}><AlbanileriaView /></Suspense></LimiteError></div></div>
+      <LimiteError nombre="la barra" enLinea><Suspense fallback={null}><BarraAlbanileria /></Suspense></LimiteError>
+    </div>
+  ),
+  escalera: () => (
+    <div className="flex h-full w-full flex-col bg-[var(--sb-bg)]">
+      <div className="relative min-h-0 flex-1"><div className="absolute inset-0"><LimiteError nombre="la escalera"><Suspense fallback={cargando}><EscaleraView /></Suspense></LimiteError></div></div>
+      <LimiteError nombre="la barra" enLinea><Suspense fallback={null}><BarraEscalera /></Suspense></LimiteError>
     </div>
   ),
 };
@@ -109,7 +158,7 @@ const COMPONENTES: Record<string, FunctionComponent<IDockviewPanelProps>> = {
 /** Pestaña: título y ×; se arrastra para acoplarla en otro lado y doble clic maximiza su grupo. */
 function Pestana(props: IDockviewPanelHeaderProps) {
   const titulo = useTitulo(props.api.id);
-  const activa = useBeamStore((s) => s.vistaActiva === props.api.id && !(DISENO as readonly string[]).includes(s.pestanaIzq));
+  const activa = useBeamStore((s) => s.vistaActiva === props.api.id && !esPestanaDiseno(s.pestanaIzq));
   return (
     <div className="flex h-full items-center gap-1.5 px-2" title="Arrastre para mover la ventana · doble clic para maximizar"
          onDoubleClick={() => (props.api.group.api.isMaximized() ? props.api.group.api.exitMaximized() : props.api.group.api.maximize())}>
@@ -122,7 +171,7 @@ function Pestana(props: IDockviewPanelHeaderProps) {
   );
 }
 
-/** Acciones del grupo: ventana flotante / acoplar, maximizar / restaurar y cerrar. */
+/** Acciones del grupo: maximizar / restaurar (se cierra con la × de su pestaña; una ventana flotante de un proyecto anterior se puede acoplar). */
 function AccionesGrupo(props: IDockviewHeaderActionsProps) {
   const [, refrescar] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
@@ -135,13 +184,9 @@ function AccionesGrupo(props: IDockviewHeaderActionsProps) {
   const btn = "flex h-[15px] w-[15px] items-center justify-center rounded-sm text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)] hover:text-[var(--sb-text)]";
   return (
     <div className="flex h-full items-center gap-1 pr-1.5">
-      {flotante ? (
+      {flotante && (
         <button type="button" className={btn} title="Acoplar la ventana" onClick={() => props.api.moveTo({ position: "right" })}>
           <SquareArrowDownLeft size={11} strokeWidth={1.6} />
-        </button>
-      ) : (
-        <button type="button" className={btn} title="Ventana flotante" onClick={() => props.containerApi.addFloatingGroup(props.group)}>
-          <PictureInPicture2 size={11} strokeWidth={1.6} />
         </button>
       )}
       {!flotante && (
@@ -150,9 +195,6 @@ function AccionesGrupo(props: IDockviewHeaderActionsProps) {
           {maximizado ? <Minimize2 size={10} strokeWidth={1.6} /> : <Maximize2 size={10} strokeWidth={1.6} />}
         </button>
       )}
-      <button type="button" className={btn} title="Cerrar" onClick={() => props.panels.forEach((p) => p.api.close())}>
-        <X size={11} strokeWidth={1.6} />
-      </button>
     </div>
   );
 }
@@ -163,15 +205,18 @@ function AccionesGrupo(props: IDockviewHeaderActionsProps) {
  */
 export function Escritorio() {
   const [api, setApi] = useState<DockviewApi | null>(null);
-  const s = useBeamStore(useShallow((q) => ({ columnaAbierta: q.columnaAbierta, detalladoAbierto: q.detalladoAbierto, edificio: q.edificio, maximizarColumna: q.maximizarColumna, muroAbierto: q.muroAbierto, zapataAbierta: q.zapataAbierta, pestanaIzq: q.pestanaIzq, vigaActiva: q.vigaActiva, vistaActiva: q.vistaActiva, vistas: q.vistas })));
-  const abiertos: Record<IdDiseno, boolean> = {
+  const s = useBeamStore(useShallow((q) => ({ columnaAbierta: q.columnaAbierta, detalladoAbierto: q.detalladoAbierto, edificio: q.edificio, maximizarColumna: q.maximizarColumna, muroAbierto: q.muroAbierto, zapataAbierta: q.zapataAbierta, franjaAbierta: q.franjaAbierta, albanileriaAbierta: q.albanileriaAbierta, escaleraAbierta: q.escaleraAbierta, pestanaIzq: q.pestanaIzq, vigaActiva: q.vigaActiva, vistaActiva: q.vistaActiva, vistas: q.vistas })));
+  const abiertos: Record<PestanaDiseno, boolean> = {
     detallado: s.detalladoAbierto && !!vigaDe(s.edificio, s.vigaActiva),
     columna: s.columnaAbierta,
     muro: s.muroAbierto,
     zapata: s.zapataAbierta,
+    franja: s.franjaAbierta,
+    albanileria: s.albanileriaAbierta,
+    escalera: s.escaleraAbierta,
   };
   const idsVistas = s.vistas.map((q) => q.id).join("|");
-  const objetivo = esDiseno(s.pestanaIzq) ? s.pestanaIzq : s.vistaActiva;
+  const objetivo = esPestanaDiseno(s.pestanaIzq) ? s.pestanaIzq : s.vistaActiva;
   const [version, refrescar] = useReducer((n: number) => n + 1, 0);
   const cerrandoDesdeStore = useRef(false);
   const ultimaActiva = useRef<string | null>(null);
@@ -211,7 +256,7 @@ export function Escritorio() {
     const quitar = api.onDidRemovePanel((p) => {
       if (cerrandoDesdeStore.current || moviendo.current) return;
       const st = useBeamStore.getState();
-      if (esDiseno(p.id)) st.cerrarPestana(p.id);
+      if (esPestanaDiseno(p.id)) st.cerrarPestana(p.id);
       else st.cerrarVista(p.id);
       refrescar();   // si el store no permite cerrarla (única ventana), la sincronización la vuelve a abrir
     });
@@ -219,8 +264,12 @@ export function Escritorio() {
       if (!p || moviendo.current) return;
       ultimaActiva.current = p.id;
       const st = useBeamStore.getState();
-      if (esDiseno(p.id)) { if (st.pestanaIzq !== p.id) st.setPestanaIzq(p.id); }
-      else if (st.vistaActiva !== p.id || esDiseno(st.pestanaIzq)) st.activarVista(p.id);
+      if (esPestanaDiseno(p.id)) {
+        if (st.pestanaIzq !== p.id) st.setPestanaIzq(p.id);
+        // Columnas, placas y albañilería: siempre a pantalla completa del escritorio
+        if (EXCLUSIVOS.includes(p.id) && p.api.location.type === "grid") requestAnimationFrame(() => { if (!p.api.isMaximized()) p.api.maximize(); });
+      }
+      else if (st.vistaActiva !== p.id || esPestanaDiseno(st.pestanaIzq)) st.activarVista(p.id);
     });
     return () => { quitar.dispose(); activa.dispose(); };
   }, [api]);
@@ -259,7 +308,7 @@ export function Escritorio() {
         moviendo.current = false;
       }
     };
-    api.panels.filter((p) => !esDiseno(p.id) && !s.vistas.some((q) => q.id === p.id)).forEach((p) => cerrar(p.id));
+    api.panels.filter((p) => !esPestanaDiseno(p.id) && !s.vistas.some((q) => q.id === p.id)).forEach((p) => cerrar(p.id));
     s.vistas.forEach((v, i) => {
       if (api.getPanel(v.id)) return;
       const previa = s.vistas.slice(0, i).reverse().map((q) => api.getPanel(q.id)).find(Boolean) ?? api.panels[0];
@@ -268,10 +317,11 @@ export function Escritorio() {
         position: previa ? { referencePanel: previa, direction: v.tipo === "elevacion" ? "within" as const : "right" as const } : undefined,
       });
     });
-    DISENO.forEach((id) => {
+    PESTANAS_DISENO.forEach((id) => {
       if (abiertos[id] && !api.getPanel(id)) {
         const vecina = api.panels.find((p) => p.id !== "3d");
-        api.addPanel({ id, component: id, tabComponent: "pestana", position: vecina ? { referencePanel: vecina, direction: "within" as const } : undefined });
+        api.addPanel({ id, component: id, tabComponent: "pestana",
+          position: vecina ? { referencePanel: vecina, direction: "within" as const } : undefined });
         if (id === "detallado") planta3DaDetalladoPlanta();
       } else if (!abiertos[id]) cerrar(id);
     });
@@ -279,13 +329,28 @@ export function Escritorio() {
       ultimaActiva.current = objetivo;
       api.getPanel(objetivo)?.api.setActive();
     }
-  }, [api, abiertos.detallado, abiertos.columna, abiertos.muro, abiertos.zapata, idsVistas, objetivo, version]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [api, abiertos.detallado, abiertos.columna, abiertos.muro, abiertos.zapata, abiertos.franja, abiertos.albanileria, abiertos.escalera, idsVistas, objetivo, version]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Clic en una columna de la planta o la 3D: su ventana ocupa todo el escritorio y las demás quedan ocultas tras sus pestañas
+  // Losas y cimentación: su única planta ocupa todo el escritorio (sin grupos maximizados ni flotantes de antes)
+  const modo = useBeamStore((q) => q.modoDiseno);
+  useEffect(() => {
+    if (!api || (modo !== "losas" && modo !== "cimentacion")) return;
+    const id = requestAnimationFrame(() => {
+      if (api.hasMaximizedGroup()) api.exitMaximizedGroup();
+      const unica = api.panels.filter((p) => !esPestanaDiseno(p.id));
+      if (unica.length === 1 && unica[0].api.location.type !== "grid") unica[0].api.moveTo({ position: "center" });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [api, modo]);
+
+  // Clic en una columna, placa o muro de albañilería de la planta o la 3D: su ventana ocupa todo el escritorio y las demás
+  // quedan ocultas tras sus pestañas
   useEffect(() => {
     if (!api || !s.maximizarColumna) return;
     const id = requestAnimationFrame(() => {
-      const panel = api.getPanel(useBeamStore.getState().pestanaIzq === "muro" ? "muro" : "columna");
+      const pest = useBeamStore.getState().pestanaIzq;
+      if (pest === "escalera") return;
+      const panel = api.getPanel(pest === "muro" || pest === "albanileria" ? pest : "columna");
       if (!panel || panel.api.location.type === "floating") return;
       panel.api.setActive();
       if (!panel.api.isMaximized()) panel.api.maximize();

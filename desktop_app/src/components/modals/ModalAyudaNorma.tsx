@@ -34,7 +34,7 @@ function FlexionCorte() {
       {cfg.criterios_aci
         ? <P>Acero mínimo con criterios del ACI 318: <Tex f="A_{s,min} = \max(0.7\sqrt{f'_c},\ 14.06)\,b\,d/f_y" />. Si el análisis pide menos, basta el menor entre <Tex f="A_{s,min}" /> y <Tex f="\tfrac{4}{3}A_s" /> del análisis.</P>
         : <P>Acero mínimo por disposición sísmica (21.4.4.1 y 21.5.2.1): <Tex f="\max(\rho_{\min}\,b\,d,\ A_s \text{ de } 1.2\,M_{cr})" />, siempre, sin aplicar <Tex f="\tfrac{4}{3}A_s" />.</P>}
-      <P>Cuantía máxima: <Tex f="\rho_{\max} = 0.50\,\rho_b" /> en pórticos (21.5) y <Tex f="0.75\,\rho_b" /> en muros o dual (10.3.4). Con acero en
+      <P>Cuantía máxima: <Tex f="\rho_{\max} = 0.75\,\rho_b" /> en todo elemento en flexión (10.3.4) y, en pórticos, además <Tex f="\rho \le 0.025" /> (21.5.2.1). Con acero en
         compresión se suma <Tex f="A'_s f'_s / f_y" />, siempre que los estribos cumplan 7.11.1 (s ≤ 16 d<sub>b</sub>, 48 d<sub>e</sub> y b).</P>
       <H>Resistencias mínimas en las caras (21.4.4.3 / 21.5.2.2)</H>
       <Tex bloque f="\phi M_n^+ \ge \tfrac{1}{3}\,\phi M_n^- \;(\text{muros}),\quad \tfrac{1}{2}\,\phi M_n^- \;(\text{pórticos}),\qquad \phi M_n \ge \tfrac{1}{4}\,\phi M_{n,\max}\ \text{en toda sección}" />
@@ -54,14 +54,18 @@ function FlexionCorte() {
 function Anclaje() {
   return (
     <>
-      <H>Longitud de desarrollo en tracción (12.2.2)</H>
-      <Tex bloque f="l_d = \frac{\psi_t\,\psi_e\,f_y}{6.6\sqrt{f'_c}}\,d_b \;\;(d_b \le 3/4''),\qquad l_d = \frac{\psi_t\,\psi_e\,f_y}{5.3\sqrt{f'_c}}\,d_b \;\;(d_b > 3/4''),\qquad l_d \ge 30\text{ cm}" />
+      <H>Longitud de desarrollo en tracción (12.2.2, Tabla 12.1)</H>
+      <Tex bloque f="l_d = \frac{\psi_t\,\psi_e\,f_y}{8.2\sqrt{f'_c}}\,d_b \;\;(d_b \le 3/4''),\qquad l_d = \frac{\psi_t\,\psi_e\,f_y}{6.6\sqrt{f'_c}}\,d_b \;\;(d_b > 3/4''),\qquad l_d \ge 30\text{ cm}" />
+      <P>Constantes en kgf/cm² del Anexo II de la E.060-2009 (en el SI de la norma: 2.6·√f'c y 2.1·√f'c). Con «Proyecto E.060 (2019)» se usan las del ACI 318: 6.6 y 5.3.
+        No se reduce por As requerido / As colocado en elementos con responsabilidad sísmica (12.2.5).</P>
       <P><Tex f="\psi_t = 1.3" /> para barras superiores con más de 30 cm de concreto fresco debajo (barra alta); 1.0 en los demás casos.
         <Tex f="\;\psi_e = 1.0" /> para barras sin recubrimiento epóxico.</P>
       <H>Gancho estándar a 90° (12.5)</H>
       <Tex bloque f="l_{dh} = \frac{0.075\,\psi_e\,f_y}{\sqrt{f'_c}}\,d_b \ge 8\,d_b,\ 15\text{ cm} \qquad\text{extensión recta } 12\,d_b" />
-      <P>En nudos de elementos sismorresistentes (21.7.5): <Tex f="l_{dh} = \dfrac{f_y\,d_b}{17.2\sqrt{f'_c}}" />, medido desde la cara del apoyo y
-        dentro del núcleo confinado.</P>
+      <P>En nudos de elementos sismorresistentes la E.060-2009 (21.7.5.1) remite a esta misma fórmula, con el gancho dentro del núcleo confinado de la
+        columna y medido desde su cara. Con la casilla de Parámetros de diseño se aplica el factor 0.7 de 12.5.3(a) cuando el recubrimiento lateral es ≥ 65 mm
+        (columna más ancha que la viga); el 0.8 por estribos a ≤ 3 d<sub>b</sub> no se aplica.
+        Con «Proyecto E.060 (2019)» se usa <Tex f="l_{dh} = \dfrac{f_y\,d_b}{17.2\sqrt{f'_c}}" /> (ACI 318).</P>
       <H>Corte de bastones (12.10 – 12.12)</H>
       <Tex bloque f="L = x_{teo} + \max(d,\ 12\,d_b) \ge l_d" />
       <P>x<sub>teo</sub> es la sección donde el acero que continúa ya resiste M<sub>u</sub> (12.10.3). El refuerzo negativo se prolonga al menos
@@ -80,7 +84,7 @@ function Empalmes() {
       <H>Ubicación en elementos sismorresistentes (21.4.4 / 21.5.2.3)</H>
       <P>No se permiten traslapes dentro de los nudos, dentro de <Tex f="L_o = 2h" /> desde la cara de los apoyos, ni donde el análisis indique
         fluencia por desplazamientos inelásticos del pórtico.</P>
-      <P>En la longitud de traslape se colocan estribos cerrados de confinamiento con <Tex f="s \le \min(d/4,\ 10\text{ cm})" />.</P>
+      <P>En la longitud de traslape se colocan estribos cerrados de confinamiento con <Tex f="s \le \min(d/4,\ 15\text{ cm})" /> (21.5.2.3; el ACI 318 pide 10 cm).</P>
     </>
   );
 }

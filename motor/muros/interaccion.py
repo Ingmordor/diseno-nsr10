@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import shapely
 
+from ..core.factores import phi_flexocompresion_e060
 from .materiales import MaterialesMuro
 from .seccion import SeccionMuro
 
@@ -77,24 +77,46 @@ class SuperficieInteraccion:
         for pg in polys:
             coords.extend(pg.exterior.coords)
         self._vert = np.array(coords)
+        self._anillos = sec.anillos
         self._curvas: Optional[List[CurvaPM]] = None
 
     # ---------------------------------------------------------------- núcleo
-    def _semiplanos(self, u: np.ndarray, lim: np.ndarray) -> np.ndarray:
-        """Polígonos {p : p·u ≥ lim} (grandes) para recortar la sección."""
-        R = 1e5
-        v = np.array([-u[1], u[0]])
-        p0 = lim[:, None] * u[None, :]
-        pts = np.stack([p0 + R * v, p0 - R * v, p0 - R * v + R * u, p0 + R * v + R * u], axis=1)
-        return shapely.polygons(pts)
-
     def _bloques(self, u: np.ndarray, a: np.ndarray, ext: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        inter = shapely.intersection(self.sec.geom, self._semiplanos(u, ext - a))
-        A = shapely.area(inter)
-        cen = shapely.centroid(inter)
-        cx = np.where(A > 0, np.nan_to_num(shapely.get_x(cen)), 0.0)
-        cy = np.where(A > 0, np.nan_to_num(shapely.get_y(cen)), 0.0)
-        return A, cx, cy
+        """Área y centroide de la zona comprimida {p·u ≥ ext − a} para cada profundidad a, exactos (fórmula de Green).
+
+        Cada lado del contorno se recorta al semiplano y suma ½·(x1·y2 − x2·y1) y sus momentos; el cierre sobre el eje
+        neutro, q(t) = lim·u + t·v, aporta g(t) en cada entrada y −g(t) en cada salida, sin emparejar los cortes.
+        Vale para secciones no convexas (L, T, C) y con huecos (anillos horarios), igual que el recorte con Shapely.
+        """
+        lim = ext - a
+        v = np.array([-u[1], u[0]])
+        A = np.zeros(len(a))
+        Sx, Sy = np.zeros(len(a)), np.zeros(len(a))
+        for r in self._anillos:
+            q = np.roll(r, -1, axis=0)
+            s1 = (r @ u)[None, :] - lim[:, None]
+            s2 = (q @ u)[None, :] - lim[:, None]
+            in1, in2 = s1 >= 0.0, s2 >= 0.0
+            den = s1 - s2
+            t = np.divide(s1, den, out=np.zeros_like(s1), where=np.abs(den) > 1e-12)
+            X = r[None, :, 0] + t * (q[:, 0] - r[:, 0])[None, :]
+            Y = r[None, :, 1] + t * (q[:, 1] - r[:, 1])[None, :]
+            ax, ay = np.where(in1, r[None, :, 0], X), np.where(in1, r[None, :, 1], Y)
+            bx, by = np.where(in2, q[None, :, 0], X), np.where(in2, q[None, :, 1], Y)
+            k = np.where(in1 | in2, ax * by - bx * ay, 0.0)
+            A += k.sum(axis=1) / 2
+            Sx += ((ax + bx) * k).sum(axis=1) / 6
+            Sy += ((ay + by) * k).sum(axis=1) / 6
+            sg = np.where(~in1 & in2, 1.0, np.where(in1 & ~in2, -1.0, 0.0))     # entrada +, salida −
+            tq = X * v[0] + Y * v[1]
+            A += lim * (sg * tq).sum(axis=1) / 2
+            Sx += lim / 6 * (sg * (2 * lim[:, None] * u[0] * tq + v[0] * tq * tq)).sum(axis=1)
+            Sy += lim / 6 * (sg * (2 * lim[:, None] * u[1] * tq + v[1] * tq * tq)).sum(axis=1)
+        A = np.maximum(A, 0.0)
+        ok = A > 1e-9
+        cx = np.divide(Sx, A, out=np.zeros_like(A), where=ok)
+        cy = np.divide(Sy, A, out=np.zeros_like(A), where=ok)
+        return np.where(ok, A, 0.0), cx, cy
 
     def estados(self, theta_deg: float, cs: np.ndarray, fy: float | None = None):
         """P (kgf, comp +), M2, M3 (kgf·cm) y εt para profundidades c del eje neutro a un ángulo θ."""
@@ -121,6 +143,23 @@ class SuperficieInteraccion:
         et = (-eps).max(axis=1) if len(self.As) else np.zeros(len(cs))
         return P, M2, M3, et, ext
 
+    def eje_neutro(self, P_tonf: float, theta_deg: float) -> Optional[float]:
+        """c (cm) con la resistencia nominal (bloque de Whitney, εcu = 0.003) que equilibra Pu a un ángulo θ; el de
+        mayor c si hay varios. None si Pu no se equilibra."""
+        cs = self._profundidades(theta_deg)[::-1]                     # c creciente
+        f = self.estados(theta_deg, cs)[0] * KG_T - P_tonf
+        idx = np.nonzero((f[:-1] < 0) & (f[1:] >= 0))[0]
+        if not len(idx):
+            return None
+        lo, hi = float(cs[idx[-1]]), float(cs[idx[-1] + 1])
+        for _ in range(40):                                           # bisección
+            m = 0.5 * (lo + hi)
+            if self.estados(theta_deg, np.array([m]))[0][0] * KG_T < P_tonf:
+                lo = m
+            else:
+                hi = m
+        return 0.5 * (lo + hi)
+
     def _profundidades(self, theta_deg: float) -> np.ndarray:
         th = math.radians(theta_deg)
         u = np.array([math.cos(th), math.sin(th)])
@@ -139,10 +178,8 @@ class SuperficieInteraccion:
         if self.op.norma.startswith("ACI"):
             ey = self.mat.acero.eps_y
             return np.clip(pc + (pb - pc) * (et - ey) / 0.003, pc, pb)
-        pt = min(0.1 * self.mat.concreto.fc * self.Ag / pc, Pnb)
-        if pt <= 0:
-            return np.where(Pn > 0, pc, pb)
-        return np.clip(pb - (pb - pc) * Pn / pt, pc, pb)
+        # 9.3.2.2 con la recta en ØPn (C-07), la misma función de las columnas
+        return phi_flexocompresion_e060(Pn, Pnb, self.mat.concreto.fc, self.Ag, pc, pb)
 
     def curva(self, theta_deg: float, factor_fy: float = 1.0) -> CurvaPM:
         cs = self._profundidades(theta_deg)
@@ -192,23 +229,42 @@ class SuperficieInteraccion:
         return self._probables
 
     # ------------------------------------------------------- contornos y D/C
+    def _tablas(self, tipo: str, n: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """P, M2 y M3 de las n curvas en matrices (curvas × puntos); las cortas se rellenan repitiendo su último punto
+        (el de tracción pura, el menor P), que nunca es el primero con P ≤ nivel dentro del rango de la curva."""
+        cache: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = self.__dict__.setdefault("_cache_tablas", {})
+        if (tipo, n) not in cache:
+            cvs = self.curvas_probables(n) if tipo == "probable" else self.curvas_finas(n)
+            series = [(cv.Pu, cv.Mu2, cv.Mu3) if tipo == "reducido" else (cv.Pn, cv.M2, cv.M3) for cv in cvs]
+            N = max(len(q[0]) for q in series)
+            rell = lambda v: np.concatenate([v, np.full(N - len(v), v[-1])])  # noqa: E731
+            cache[(tipo, n)] = tuple(np.stack([rell(np.asarray(q[k], float)) for q in series]) for k in range(3))  # type: ignore[assignment]
+        return cache[(tipo, n)]
+
+    def contornos(self, Pv: np.ndarray, tipo: str = "reducido", n: int = 72) -> np.ndarray:
+        """Polígonos (M2, M3) de la superficie en varios niveles P (tonf, comp +) a la vez: forma (niveles, n, 2).
+
+        En cada curva, el primer punto con P ≤ nivel y el anterior se interpolan (las P decrecen de compresión a
+        tracción); fuera del rango de la curva, (0, 0). Todo vectorizado: niveles × curvas × puntos.
+        """
+        Pv = np.asarray(Pv, dtype=float)
+        Ps, a2, a3 = self._tablas(tipo, n)
+        filas = np.arange(Ps.shape[0])[None, :]
+        nivel = Pv[:, None]
+        dentro = (nivel <= Ps.max(axis=1)[None, :]) & (nivel >= Ps.min(axis=1)[None, :])
+        i = (Ps[None, :, :] <= Pv[:, None, None]).argmax(axis=2)
+        i0 = np.maximum(i - 1, 0)
+        p0, p1 = Ps[filas, i0], Ps[filas, i]
+        d = p0 - p1
+        t = np.divide(p0 - nivel, d, out=np.zeros_like(d), where=(i > 0) & (d != 0))
+        out = np.empty(i.shape + (2,))
+        out[..., 0] = np.where(dentro, a2[filas, i0] + t * (a2[filas, i] - a2[filas, i0]), 0.0)
+        out[..., 1] = np.where(dentro, a3[filas, i0] + t * (a3[filas, i] - a3[filas, i0]), 0.0)
+        return out
+
     def contorno(self, P: float, tipo: str = "reducido", n: int = 72) -> np.ndarray:
         """Polígono (M2, M3) de la superficie al nivel P (tonf, comp +)."""
-        pts = []
-        cvs = self.curvas_probables(n) if tipo == "probable" else self.curvas_finas(n)
-        for cv in cvs:
-            Ps, a2, a3 = (cv.Pu, cv.Mu2, cv.Mu3) if tipo == "reducido" else (cv.Pn, cv.M2, cv.M3)
-            # Ps decrece de compresión a tracción
-            if P > Ps.max() or P < Ps.min():
-                pts.append((0.0, 0.0))
-                continue
-            i = int(np.nonzero(Ps <= P)[0][0])
-            if i == 0:
-                pts.append((float(a2[0]), float(a3[0])))
-                continue
-            t = (Ps[i - 1] - P) / (Ps[i - 1] - Ps[i]) if Ps[i - 1] != Ps[i] else 0.0
-            pts.append((float(a2[i - 1] + t * (a2[i] - a2[i - 1])), float(a3[i - 1] + t * (a3[i] - a3[i - 1]))))
-        return np.array(pts)
+        return self.contornos(np.array([float(P)]), tipo, n)[0]
 
     @staticmethod
     def _rayo(poly: np.ndarray, dx: float, dy: float) -> float:
@@ -271,7 +327,7 @@ class SuperficieInteraccion:
             Pmax = max(float(serie(cv).max()) for cv in cvs)
             Pmin = min(float(serie(cv).min()) for cv in cvs)
             Ps = np.linspace(Pmax, Pmin, n)
-            cache[(tipo, n)] = (Ps, np.stack([self.contorno(float(p), tipo) for p in Ps]))
+            cache[(tipo, n)] = (Ps, self.contornos(Ps, tipo))
         return cache[(tipo, n)]
 
     @staticmethod

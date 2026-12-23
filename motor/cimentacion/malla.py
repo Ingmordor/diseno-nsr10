@@ -47,13 +47,17 @@ class VigaFEM:
 
 @dataclass
 class RegionFEM:
-    """Columna o placa: región rígida sobre su huella, cargada en su centroide."""
+    """Columna o placa: región rígida sobre su huella (la silueta Stiff de SAFE), cargada en (cx, cy): el nudo de ETABS de la
+    columna o el centroide de la placa. Con `puntos`
+    (placa con las reacciones de los nudos de su base), cada fuerza va en el nudo de la malla de su punto, dentro de la
+    región."""
     id: str
     tipo: str
     piezas: List[List[P2]]
     cx: float
     cy: float
     casos: Dict[str, List[float]] = field(default_factory=dict)   # [Fx, Fy, Fz, Mx, My, Mz]
+    puntos: List[Tuple[float, float, Dict[str, List[float]]]] = field(default_factory=list)
 
     def caja(self) -> Caja:
         xs = [p[0] for pz in self.piezas for p in pz]
@@ -62,6 +66,17 @@ class RegionFEM:
 
     def contiene(self, x: float, y: float, tol: float = 1e-4) -> bool:
         return any(_en_poligono(x, y, pz, tol) for pz in self.piezas)
+
+    def bajo_huella(self, xy: np.ndarray, tol: float = 1e-4) -> List[int]:
+        """Índices de los nodos (n, 2) dentro de alguna de sus piezas: ``contiene`` para todos a la vez."""
+        en = np.zeros(len(xy), dtype=bool)
+        for pz in self.piezas:
+            p = np.array(pz, dtype=float)
+            q = np.roll(p, -1, axis=0) - p
+            L = np.hypot(q[:, 0], q[:, 1])
+            c = (q[:, 0] * (xy[:, 1, None] - p[:, 1]) - q[:, 1] * (xy[:, 0, None] - p[:, 0])) / np.where(L > 0, L, 1.0)
+            en |= ~((c > tol).any(axis=1) & (c < -tol).any(axis=1))
+        return np.where(en)[0].tolist()
 
 
 def _en_poligono(x: float, y: float, pol: Sequence[P2], tol: float) -> bool:
@@ -94,13 +109,18 @@ class ComponenteFEM:
     zapata_elem: List[int]              # índice de zapata de cada elemento
     barras: List[Tuple[int, int, int]]  # (nodo i, nodo j, índice de viga)
     area_nodo: np.ndarray               # m², área tributaria de placa por nodo
-    largo_viga_nodo: np.ndarray         # m, longitud tributaria de viga (solo fuera de zapatas) por nodo
+    largo_viga_nodo: np.ndarray         # m, longitud tributaria de las barras de viga fuera de zapatas por nodo (L/2 en sus dos extremos)
     ancho_viga_nodo: np.ndarray         # m, ancho de la viga en esos nodos
     zapata_nodo: np.ndarray             # índice de zapata del nodo (−1: nodo solo de viga o maestro)
     maestro: Dict[str, int]             # región → nodo maestro
     esclavos: Dict[str, List[int]]      # región → nodos atados
     lineas_x: List[float]
     lineas_y: List[float]
+    puntos_nodo: Dict[str, List[Tuple[int, Dict[str, List[float]]]]] = field(default_factory=dict)   # región → (nodo, casos)
+    huella_nodos: Dict[str, List[int]] = field(default_factory=dict)   # región → nodos bajo su huella
+    zapata_barra: List[int] = field(default_factory=list)     # zapata bajo el centro de cada barra (−1: fuera de todas)
+    fraccion_huella: np.ndarray = field(default_factory=lambda: np.zeros(0))   # fracción del área del elemento bajo las huellas
+    area_viga_nodo: np.ndarray = field(default_factory=lambda: np.zeros(0))   # m², Σ b·L/2 de las barras fuera de zapatas
 
 
 def _lineas(valores: List[float], lo: float, hi: float, tam: float) -> List[float]:
@@ -184,43 +204,46 @@ def _mallar_componente(zs: List[ZapataFEM], vs: List[VigaFEM], rs: List[RegionFE
             ys += [c[1] - o, c[3] + o]
         xs.append(r.cx)
         ys.append(r.cy)
+        for pz in r.piezas:                 # los vértices de cada pieza: las caras interiores de una placa en L o T
+            xs += [p[0] for p in pz]
+            ys += [p[1] for p in pz]
+        for px, py, _ in r.puntos:          # los nudos de la base del muro son nudos de la malla
+            xs.append(px)
+            ys.append(py)
     for v in vs:
         if abs(v.a[0] - v.b[0]) < 1e-6:
             xs.append(v.a[0])
         if abs(v.a[1] - v.b[1]) < 1e-6:
             ys.append(v.a[1])
+        for x, y in (v.a, v.b):          # el extremo es un nudo de la malla (un nudo de placa no está en sus caras)
+            xs.append(x)
+            ys.append(y)
     if zs:
         x0, y0 = min(z.caja[0] for z in zs), min(z.caja[1] for z in zs)
         x1, y1 = max(z.caja[2] for z in zs), max(z.caja[3] for z in zs)
         lx, ly = _lineas(xs, x0, x1, tam), _lineas(ys, y0, y1, tam)
     else:
         lx, ly = [], []
-    # Celdas activas: centro dentro de alguna zapata
-    id_nodo: Dict[Tuple[int, int], int] = {}
-    nodos: List[P2] = []
-    elems: List[List[int]] = []
-    zap_elem: List[int] = []
-
-    def nodo(i: int, j: int) -> int:
-        k = id_nodo.get((i, j))
-        if k is None:
-            k = id_nodo[(i, j)] = len(nodos)
-            nodos.append((lx[i], ly[j]))
-        return k
-
-    for i in range(len(lx) - 1):
-        for j in range(len(ly) - 1):
-            xc, yc = (lx[i] + lx[i + 1]) / 2, (ly[j] + ly[j + 1]) / 2
-            zi = next((k for k, z in enumerate(zs) if _dentro(z.caja, xc, yc, 0.0)), -1)
-            if zi < 0:
-                continue
-            elems.append([nodo(i, j), nodo(i + 1, j), nodo(i + 1, j + 1), nodo(i, j + 1)])
-            zap_elem.append(zi)
+    # Celdas activas: centro dentro de alguna zapata (de la primera que lo contiene)
+    gx, gy = np.array(lx, dtype=float), np.array(ly, dtype=float)
+    xc, yc = (gx[1:] + gx[:-1]) / 2, (gy[1:] + gy[:-1]) / 2
+    zona = np.full((len(xc), len(yc)), -1)
+    for k in range(len(zs) - 1, -1, -1):
+        c = zs[k].caja
+        zona[np.ix_((c[0] <= xc) & (xc <= c[2]), (c[1] <= yc) & (yc <= c[3]))] = k
+    ci, cj = np.where(zona >= 0)
+    zap_elem: List[int] = zona[ci, cj].tolist()
+    ny = max(1, len(gy))
+    usados, elems = np.unique(np.stack([ci * ny + cj, (ci + 1) * ny + cj, (ci + 1) * ny + cj + 1, ci * ny + cj + 1], axis=1), return_inverse=True)
+    elems = elems.reshape(-1, 4)
+    nodos: List[P2] = list(zip(gx[usados // ny].tolist(), gy[usados % ny].tolist())) if len(usados) else []
     n_placa = len(nodos)
     # Vigas: estaciones en los cruces con la rejilla y cada `tam`; dentro de una zapata se usan los nodos de placa
     barras: List[Tuple[int, int, int]] = []
+    zap_barra: List[int] = []
     largo_extra: Dict[int, float] = {}
     ancho_extra: Dict[int, float] = {}
+    area_extra: Dict[int, float] = {}
     pn = np.array(nodos) if nodos else np.zeros((0, 2))
     for vi, v in enumerate(vs):
         L = math.hypot(v.b[0] - v.a[0], v.b[1] - v.a[1])
@@ -254,36 +277,89 @@ def _mallar_componente(zs: List[ZapataFEM], vs: List[VigaFEM], rs: List[RegionFE
                 ids.append(k)
         for a, b in zip(ids, ids[1:]):
             barras.append((a, b, vi))
-            if v.resorte:
+            # Por barra, como el resorte lineal de SAFE: fuera de las zapatas (su centro) k·L/2 en sus dos extremos, también
+            # en el nodo de placa del borde; dentro, el suelo es el resorte de área de la zapata
+            xm, ym = (nodos[a][0] + nodos[b][0]) / 2, (nodos[a][1] + nodos[b][1]) / 2
+            zap_barra.append(next((i for i, z in enumerate(zs) if _dentro(z.caja, xm, ym, 1e-6)), -1))
+            if v.resorte and zap_barra[-1] < 0:
                 lab = math.hypot(nodos[b][0] - nodos[a][0], nodos[b][1] - nodos[a][1])
                 for k in (a, b):
-                    if k >= n_placa:
-                        largo_extra[k] = largo_extra.get(k, 0.0) + lab / 2
-                        ancho_extra[k] = v.ancho
+                    largo_extra[k] = largo_extra.get(k, 0.0) + lab / 2
+                    ancho_extra[k] = v.ancho
+                    area_extra[k] = area_extra.get(k, 0.0) + v.ancho * lab / 2
     # Regiones rígidas: maestro al final, esclavos = nodos dentro de la huella (o el más cercano)
     maestro: Dict[str, int] = {}
     esclavos: Dict[str, List[int]] = {}
+    puntos_nodo: Dict[str, List[Tuple[int, Dict[str, List[float]]]]] = {}
+    huella_nodos: Dict[str, List[int]] = {}
+    pp = np.array(nodos[:n_placa]) if n_placa else np.zeros((0, 2))
+    pt = np.array(nodos, dtype=float).reshape(-1, 2)
     for r in rs:
-        dentro = [k for k, (x, y) in enumerate(nodos) if r.contiene(x, y)]
+        dentro = r.bajo_huella(pt)
+        huella_nodos[r.id] = list(dentro)
+        if r.puntos and len(pp):            # la fuerza de cada nudo de la base, en el nudo de la malla de su punto
+            puntos_nodo[r.id] = [(int(np.argmin((pp[:, 0] - px) ** 2 + (pp[:, 1] - py) ** 2)), casos) for px, py, casos in r.puntos]
         if not dentro and nodos:
             dentro = [int(np.argmin([(x - r.cx) ** 2 + (y - r.cy) ** 2 for x, y in nodos]))]
         maestro[r.id] = len(nodos)
         nodos.append((r.cx, r.cy))
         esclavos[r.id] = dentro
     n = len(nodos)
+    xy = np.array(nodos, dtype=float).reshape(-1, 2)
     area = np.zeros(n)
+    np.add.at(area, elems.ravel(), np.repeat(np.abs(np.prod(xy[elems[:, 2]] - xy[elems[:, 0]], axis=1)) / 4, 4))
     zap_nodo = np.full(n, -1)
-    for e, zi in zip(elems, zap_elem):
-        (xa, ya), (xb, yb) = nodos[e[0]], nodos[e[2]]
-        for k in e:
-            area[k] += abs((xb - xa) * (yb - ya)) / 4
-            zap_nodo[k] = zi
+    zap_nodo[elems.ravel()] = np.repeat(np.array(zap_elem, dtype=int), 4)
     largo = np.zeros(n)
     ancho = np.zeros(n)
+    area_v = np.zeros(n)
     for k, L in largo_extra.items():
-        largo[k], ancho[k] = L, ancho_extra[k]
-    return ComponenteFEM(zs, vs, rs, np.array(nodos, dtype=float), np.array(elems, dtype=int).reshape(-1, 4), zap_elem,
-                         barras, area, largo, ancho, zap_nodo, maestro, esclavos, lx, ly)
+        largo[k], ancho[k], area_v[k] = L, ancho_extra[k], area_extra[k]
+    return ComponenteFEM(zs, vs, rs, xy, elems, zap_elem, barras, area, largo, ancho, zap_nodo, maestro, esclavos, lx, ly,
+                         puntos_nodo, huella_nodos, zap_barra, _fraccion_huella(xy, elems, rs), area_v)
+
+
+def _area_en_caja(pol: Sequence[P2], caja: Caja) -> float:
+    """Área de un polígono convexo dentro de un rectángulo (recorte de Sutherland-Hodgman)."""
+    out = list(pol)
+    for k, lim, mayor in ((0, caja[0], True), (0, caja[2], False), (1, caja[1], True), (1, caja[3], False)):
+        nuevo: List[P2] = []
+        for i, v in enumerate(out):
+            u = out[i - 1]
+            en_v, en_u = (v[k] >= lim, u[k] >= lim) if mayor else (v[k] <= lim, u[k] <= lim)
+            if en_v != en_u:
+                t = (lim - u[k]) / (v[k] - u[k])
+                nuevo.append((u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t))
+            if en_v:
+                nuevo.append(v)
+        out = nuevo
+        if len(out) < 3:
+            return 0.0
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(out, out[1:] + out[:1]))) / 2
+
+
+def _fraccion_huella(xy: np.ndarray, el: np.ndarray, rs: Sequence[RegionFEM]) -> np.ndarray:
+    """Fracción del área de cada elemento bajo las huellas de columnas y placas (la silueta exacta que descuenta SAFE):
+    la suma de sus piezas, hasta 1. En una pieza de lados paralelos a los ejes (sus vértices son líneas de la malla) cada
+    elemento queda entero dentro o fuera; una pieza inclinada se recorta con cada elemento que toca."""
+    if not len(el):
+        return np.zeros(0)
+    p0, p1 = xy[el[:, 0]], xy[el[:, 2]]
+    area = (p1[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1])
+    cubierta = np.zeros(len(el))
+    for r in rs:
+        for pz in r.piezas:
+            px, py = [p[0] for p in pz], [p[1] for p in pz]
+            ox = np.minimum(p1[:, 0], max(px)) - np.maximum(p0[:, 0], min(px))
+            oy = np.minimum(p1[:, 1], max(py)) - np.maximum(p0[:, 1], min(py))
+            toca = np.where((ox > TOL) & (oy > TOL))[0]
+            recto = len(pz) == 4 and all(abs(a[0] - b[0]) < TOL or abs(a[1] - b[1]) < TOL for a, b in zip(pz, pz[1:] + pz[:1]))
+            if recto:
+                cubierta[toca] += ox[toca] * oy[toca]
+            else:
+                for e in toca:
+                    cubierta[e] += _area_en_caja(pz, (p0[e, 0], p0[e, 1], p1[e, 0], p1[e, 1]))
+    return np.minimum(1.0, cubierta / area)
 
 
 def zapata_de(comp: ComponenteFEM, id_zapata: str) -> Optional[int]:

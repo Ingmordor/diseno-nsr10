@@ -77,7 +77,7 @@ def _dataclass_de_dict(clase, d: dict):
 def columna_a_dict(c: Columna) -> dict:
     return {
         "nombre": c.nombre, "descripcion": c.descripcion, "nivel": c.nivel,
-        "hn": c.hn, "h_viga": c.h_viga, "m1_m2": c.m1_m2, "k_pandeo": c.k_pandeo, "beta_d": c.beta_d,
+        "hn": c.hn, "h_viga": c.h_viga, "nudo_confinado": c.nudo_confinado, "m1_m2": c.m1_m2, "k_pandeo": c.k_pandeo, "beta_d": c.beta_d,
         "seccion": seccion_a_dict(c.seccion),
         "materiales": asdict(c.materiales),
         "cargas": {k: list(asdict(getattr(c.cargas, k)).values()) for k in ("CM", "CV", "SX", "SY", "SZ") if getattr(c.cargas, k) is not None},
@@ -103,7 +103,7 @@ def columna_de_dict(d: dict) -> Columna:
         principales=None if d.get("principales") is None else [elem(e) for e in d["principales"]],
         nombre=d.get("nombre", "C-1"), descripcion=d.get("descripcion", ""), nivel=d.get("nivel", ""),
         k_pandeo=d.get("k_pandeo", 1.0), beta_d=d.get("beta_d", 1.0), m1_m2=d.get("m1_m2", 1.0),
-        h_viga=d.get("h_viga", 0.60), estribos=d.get("estribos"),
+        h_viga=d.get("h_viga", 0.60), estribos=d.get("estribos"), nudo_confinado=bool(d.get("nudo_confinado", False)),
         tabla_combinaciones=([tuple(t) for t in d["combinaciones"]] if "combinaciones" in d
                              else list(COMBINACIONES_E060)),
     )

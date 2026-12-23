@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
 
 from .constantes import TABLA_ACEROS
-from .nudo_apoyo import NudoApoyo
+from .constantes import PATA_GANCHO_CHATA
+from .nudo_apoyo import APOYOS_GRAVEDAD, NudoApoyo
 from .tramo_continuo import TramoContinuo
-from ..etabs.schemas import ConfiguracionArmado, VigaContinuaInputDTO
+from ..etabs.schemas import ConfiguracionArmado, NudoApoyoDTO, VigaContinuaInputDTO
+
+DIAMETROS_CHATA = ('1/2"', '5/8"')
 
 ArrayF = npt.NDArray[np.float64]
 
@@ -28,6 +32,18 @@ def recubrimiento_cg_1capa(config: ConfiguracionArmado, rec_libre: float,
     return rec_libre + dest + dlong / 2.0
 
 
+def _requiere_compresion(res: Dict[str, Any]) -> bool:
+    """Alguna cara o algún centro de vano no alcanza simplemente reforzado, o las barras comerciales colocadas pasan
+    ρmáx·b·d (el acero de la cara opuesta, en compresión, sube ese límite: E.060 10.3.4)."""
+    lados = [l for c in ("superior", "inferior") for n in res["nudos"][c] for l in n["lados"].values()]
+    return (any(not l["suficiente"] for l in lados) or any(t["balancin"].get("seccion_insuficiente") for t in res["tramos"])
+            or any(v["descripcion"].startswith("ρ ≤ ρmax") and not v["cumple"] for v in res["verificaciones"]))
+
+
+def _n_fallas(res: Dict[str, Any]) -> int:
+    return sum(1 for v in res["verificaciones"] if not v["cumple"] and not v["aviso"])
+
+
 class VigaContinua:
     """
     Eje de viga continua. Encadena apoyos y tramos y calcula las coordenadas globales
@@ -40,16 +56,47 @@ class VigaContinua:
         self.id_viga: str = dto.id_viga
         self.nombre: str = dto.nombre
         self.config: ConfiguracionArmado = dto.config
+        # Viga chata en todos sus tramos: armado sencillo de 1/2" y 5/8" (2Ø1/2" arriba y abajo, más si se requiere)
+        if self.config.chatas_gravedad and dto.tramos and all(self.config.es_chata(t.h) for t in dto.tramos):
+            self.config = replace(self.config, diametros_corridas=list(DIAMETROS_CHATA), diametros_bastones=list(DIAMETROS_CHATA),
+                                  pata_gancho_fija=PATA_GANCHO_CHATA)
 
-        self.apoyos: List[NudoApoyo] = [NudoApoyo(a, k, anclaje_placas=self.config.anclaje_placas)
-                                        for k, a in enumerate(dto.apoyos)]
+        self.apoyos: List[NudoApoyo] = [NudoApoyo(a, k, *self._anclajes_apoyo(a, k)) for k, a in enumerate(dto.apoyos)]
         self.tramos: List[TramoContinuo] = []
         for k, t_dto in enumerate(dto.tramos):
+            # Tramo chato por gravedad: su recubrimiento práctico (3 cm)
+            if self.config.chatas_gravedad and self.config.es_chata(t_dto.h):
+                t_dto = replace(t_dto, rec=self.config.rec_libre_chata)
             rec_cg = recubrimiento_cg_1capa(self.config, t_dto.rec, self.config.diametros_estribos[0],
                                             self.config.diametros_corridas[0])
-            self.tramos.append(TramoContinuo(t_dto, k, self.apoyos[k], self.apoyos[k + 1],
-                                             rec_cg_sup=rec_cg, rec_cg_inf=rec_cg))
+            tramo = TramoContinuo(t_dto, k, self.apoyos[k], self.apoyos[k + 1], rec_cg_sup=rec_cg, rec_cg_inf=rec_cg)
+            # Solo por gravedad: chato, toda la viga, el tramo que el usuario marcó, o el que no llega a dos elementos
+            # verticales (apoyado en una viga de otra dirección o voladizo: las liberaciones vienen del modelo de ETABS)
+            tramo.gravedad = (self.config.gravedad_tramo(t_dto.h) or k in self.config.tramos_gravedad
+                              or self.apoyos[k].tipo in APOYOS_GRAVEDAD or self.apoyos[k + 1].tipo in APOYOS_GRAVEDAD)
+            self.tramos.append(tramo)
+        # Pórticos y dual II (E.060 21.7.2.3): la barra que termina en una columna llega a la cara más distante de su núcleo
+        # confinado; no se ancla en la mitad de una columna ancha: pasa al otro tramo o, si solo un lado la lleva, dobla en
+        # la cara opuesta. Salvo que los dos tramos sean solo por gravedad (sin capítulo 21)
+        if self.config.sistema_flexion == "porticos":
+            for a in self.apoyos:
+                if a.tipo == "columna" and not a.es_extremo and any(
+                        not t.gravedad for t in self.tramos[max(0, a.indice - 1):a.indice + 1]):
+                    a.ancla_corrida = a.ancla_bastones = False
         self._calcular_coordenadas_globales()
+
+    def _anclajes_apoyo(self, a: NudoApoyoDTO, k: int) -> Tuple[bool, bool]:
+        """(ancla la corrida, ancla los bastones) en el apoyo k: solo en un apoyo interior ancho —placa, o columna de
+        ``ancho_columna_como_placa`` o más a lo largo de la viga—; por defecto según ``anclaje_placas`` y, si el usuario
+        decidió para este apoyo que su acero pase o se ancle (``continuidad_apoyos``), lo suyo."""
+        cfg = self.config
+        ancho = a.tipo == "placa" or (a.tipo == "columna" and 0.0 < cfg.ancho_columna_como_placa <= a.dimension_paralela + 1.0e-9)
+        if a.es_extremo or not ancho:
+            return False, False
+        defecto = cfg.anclaje_placas == "anclado_ld"
+        propio = cfg.continuidad_apoyos.get(str(k), {})
+        return (not propio["corrida"] if "corrida" in propio else defecto,
+                not propio["bastones"] if "bastones" in propio else defecto)
 
     def _calcular_coordenadas_globales(self) -> None:
         """Ubica apoyos y tramos de forma encadenada a lo largo del eje global X."""
@@ -129,6 +176,20 @@ class VigaContinua:
         usuario fijó y zonas donde quitó un bastón o balancín (lápiz mágico); el resto se diseña alrededor.
         """
         from .detallador_continuo import DetalladorContinuo
+        res = DetalladorContinuo(self, armado_fijo).ejecutar()
+        if self.config.considerar_as_compresion or not _requiere_compresion(res):
+            return res
+        # La sección no alcanza simplemente reforzada (ρ > ρmáx): se diseña con el acero en compresión (E.060 10.3.4),
+        # solo esta viga. Se queda si falla menos; el resultado lleva su configuración (la memoria y la app la siguen)
+        cfg0 = self.config
+        self.config = replace(cfg0, considerar_as_compresion=True)
+        doble = DetalladorContinuo(self, armado_fijo).ejecutar()
+        if _n_fallas(doble) < _n_fallas(res):
+            doble["advertencias"].insert(0, "Se consideró el acero en compresión: simplemente reforzada, la sección no "
+                                            "alcanza o pasa ρmáx (E.060 10.3.4).")
+            doble["compresion_automatica"] = True
+            return doble
+        self.config = cfg0
         return DetalladorContinuo(self, armado_fijo).ejecutar()
 
     def to_dict(self) -> Dict[str, Any]:

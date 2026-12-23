@@ -11,17 +11,12 @@
     "preview": "vite preview",
     "snapshot": "cd .. && python -m motor.ipc_server --snapshot desktop_app/public/demo",
     "electron:dev": "concurrently -k \"vite --strictPort --port 5173\" \"wait-on tcp:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
-    "electron": "electron ."
+    "electron": "electron .",
+    "empaquetar": "python scripts/empaquetar.py",
+    "publicar": "python scripts/empaquetar.py --publicar"
   },
   "dependencies": {
-    "d3": "^7.9.0",
-    "dockview": "4.13.1",
-    "katex": "^0.16.11",
-    "lucide-react": "^0.460.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "three": "^0.169.0",
-    "zustand": "^5.0.1"
+    "electron-updater": "^6.8.11"
   },
   "devDependencies": {
     "@types/d3": "^7.4.3",
@@ -33,15 +28,71 @@
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.0",
     "cross-env": "^7.0.3",
+    "d3": "^7.9.0",
+    "dockview": "4.13.1",
     "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "katex": "^0.16.11",
+    "lucide-react": "^0.460.0",
     "postcss": "^8.4.49",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "tailwindcss": "^3.4.15",
+    "three": "^0.169.0",
     "typescript": "~5.6.3",
     "vite": "^5.4.11",
-    "wait-on": "^8.0.1"
+    "wait-on": "^8.0.1",
+    "zustand": "^5.0.1"
   },
   "allowScripts": {
     "electron@33.4.11": true,
     "esbuild@0.21.5": true
+  },
+  "build": {
+    "appId": "pe.structural.design",
+    "productName": "STRUCTURAL DESIGN",
+    "executableName": "STRUCTURAL DESIGN",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build_backend/backend",
+        "to": "backend"
+      }
+    ],
+    "electronLanguages": [
+      "es",
+      "es-419",
+      "en-US"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "scripts/icono.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "shortcutName": "STRUCTURAL DESIGN",
+      "artifactName": "STRUCTURAL-DESIGN-${version}-instalador.${ext}",
+      "installerIcon": "scripts/icono.ico",
+      "uninstallerIcon": "scripts/icono.ico",
+      "deleteAppDataOnUninstall": false,
+      "include": "scripts/instalador.nsh"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "LuisMaldonado-py",
+        "repo": "structural-design",
+        "releaseType": "release"
+      }
+    ]
   }
 }

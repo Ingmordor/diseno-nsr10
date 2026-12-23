@@ -19,6 +19,10 @@ class DisenoTorsion:
         self.descontar_excedente_flexion = descontar_excedente_flexion
         self.phi_t = PHI_TORSION
 
+    def s_minimo_estribos(self, nom_est: str) -> float:
+        """s (cm) del área mínima de estribos cerrados (E.060 11.6.5.2): 2·Ab·fy/(máx(0.2√f'c, 3.5)·bw)."""
+        return 2.0 * TABLA_ACEROS[nom_est]['area'] * self.mat.fy / (max(0.2 * math.sqrt(self.mat.fc), 3.5) * self.sec.b)
+
     def evaluar_torsion(self, Tu_izq: float, Tu_der: float,
                         x_local_T, Tmax, Tmin, L_n: float,
                         Vu_corte_dis: float, Vs_req: float, Vc: float, d_corte: float,
@@ -27,8 +31,12 @@ class DisenoTorsion:
                         As_col_sup_izq: float = 0.0, As_req_izq_sup: float = 0.0,
                         As_col_sup_der: float = 0.0, As_req_der_sup: float = 0.0,
                         As_col_inf_cen: float = 0.0, As_req_cen_inf: float = 0.0,
-                        piel_barras: list = None) -> dict:
-        """Evalúa completamente los requerimientos de torsión."""
+                        piel_barras: list = None, Vu_no_conf: float = None) -> dict:
+        """
+        Evalúa completamente los requerimientos de torsión. Cada zona con el máximo de su subtramo (E.060 11.6.2.4 y
+        11.1.3: el valor constante solo vale hasta d de la cara): el confinamiento con el Tu de las caras y el corte de
+        diseño; fuera de él, con el mayor Tu entre Lo y Ln − Lo y el Vu donde termina el confinamiento (``Vu_no_conf``).
+        """
         Acp = self.sec.b * self.sec.h
         Pcp = 2.0 * (self.sec.b + self.sec.h)
         dest_cm = TABLA_ACEROS.get(nom_est, {}).get('diam', 0.95)
@@ -44,7 +52,8 @@ class DisenoTorsion:
 
         Tu_confinada = max(abs(Tu_izq), abs(Tu_der))
         if x_local_T is not None and len(x_local_T) > 0 and Tmax is not None:
-            mask_centro = (x_local_T >= 0.25 * L_n) & (x_local_T <= 0.75 * L_n)
+            lo_m = min(max(Lo_cm, 0.0) / 100.0, 0.5 * L_n)
+            mask_centro = (x_local_T >= lo_m - 1.0e-9) & (x_local_T <= L_n - lo_m + 1.0e-9)
             if np.any(mask_centro):
                 Tu_no_conf = float(max(np.abs(Tmax[mask_centro]).max(), np.abs(Tmin[mask_centro]).max()))
             else:
@@ -86,7 +95,8 @@ class DisenoTorsion:
             At_s_no_conf = (Tu_dis_no_conf * 1.0e5) / (2.0 * self.phi_t * Ao * self.mat.fy)
 
             Av_s_conf = (Vs_req * 1000.0) / (self.mat.fy * d_corte)
-            Av_s_no_conf = max(0.0, (Vu_corte_dis * 0.65 / self.phi_t - Vc) * 1000.0) / (self.mat.fy * d_corte)
+            Vu_nc = Vu_corte_dis if Vu_no_conf is None else Vu_no_conf
+            Av_s_no_conf = max(0.0, (Vu_nc / self.phi_t - Vc) * 1000.0) / (self.mat.fy * d_corte)
 
             Atot_s_conf = (2.0 / n_ramas) * Av_s_conf + 2.0 * At_s_conf
             Atot_s_no_conf = (2.0 / n_ramas) * Av_s_no_conf + 2.0 * At_s_no_conf
@@ -95,7 +105,8 @@ class DisenoTorsion:
             s_tc_calc = A_estribo_cerrado / Atot_s_conf if Atot_s_conf > 0 else 30.0
             s_tnc_calc = A_estribo_cerrado / Atot_s_no_conf if Atot_s_no_conf > 0 else 30.0
 
-            lim_st_torsion = min(Ph / 8.0, 30.0)
+            # 11.6.5.2: Av + 2At ≥ máx(0.2√f'c, 3.5)·bw·s/fyt con el estribo cerrado, aunque Vu ≤ ϕVc/2
+            lim_st_torsion = min(Ph / 8.0, 30.0, self.s_minimo_estribos(nom_est))
             So_t = max(2.5, math.floor(min(So_adop, s_tc_calc, lim_st_torsion) / 2.5) * 2.5)
             Snc_t = max(2.5, math.floor(min(Snc_adop, s_tnc_calc, lim_st_torsion) / 2.5) * 2.5)
 
@@ -118,14 +129,14 @@ class DisenoTorsion:
             else:
                 Al_neto = Al_dis
 
-            if self.sec.h > 45.0:
-                As_piel_cara_req = (Al_neto / 2.0)
-                if piel_barras:
-                    As_piel_col = sum(c * TABLA_ACEROS[d]['area'] for c, d in piel_barras)
-                    txt_piel = " + ".join([f"{c}Ø{d}" for c, d in piel_barras])
-                else:
-                    As_piel_col = 0.0
-                    txt_piel = f"Requerido: {As_piel_cara_req:.2f} cm²/cara"
+            # E.060 11.6.6.2: el Al neto va en las caras laterales en toda viga, cualquiera sea su peralte
+            As_piel_cara_req = (Al_neto / 2.0)
+            if piel_barras:
+                As_piel_col = sum(c * TABLA_ACEROS[d]['area'] for c, d in piel_barras)
+                txt_piel = " + ".join([f"{c}Ø{d}" for c, d in piel_barras])
+            else:
+                As_piel_col = 0.0
+                txt_piel = f"Requerido: {As_piel_cara_req:.2f} cm²/cara"
 
         return {
             'Acp': Acp, 'Pcp': Pcp, 'Aoh': Aoh, 'Ph': Ph, 'Ao': Ao,

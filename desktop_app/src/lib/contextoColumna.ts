@@ -20,12 +20,20 @@ export interface ContextoColumna {
   /** Vigas del nudo superior (nivel de la columna) y del inferior (nivel de abajo); null en la cimentación. */
   sup: VigaAlzado;
   inf: VigaAlzado | null;
+  /** Caras de la columna de arriba respecto a las de esta, en el plano del alzado (cm, + hacia adentro): cambio de sección. */
+  cambioSup?: { izq: number; der: number } | null;
 }
 
 /** Sin modelo del edificio: columna intermedia con vigas a ambos lados. */
 export function contextoPorDefecto(hViga: number): ContextoColumna {
   const v = { izq: true, der: true, h: hViga, perpendicular: false };
   return { cimentacion: false, espesorCimiento: ESPESOR_ZAPATA * 100, conZapata: false, ultimo: false, sup: v, inf: { ...v } };
+}
+
+/** Centro físico (m) y semiancho (cm) de la huella de una columna a lo largo de u (rectángulo bx × by en sus ejes 2 y 3). */
+function huellaEn(q: { x: number; y: number; bx: number; by: number; angulo?: number; dx_fisico?: number; dy_fisico?: number }, u: [number, number]) {
+  const a = ((q.angulo ?? 0) * Math.PI) / 180, c2 = Math.abs(Math.cos(a) * u[0] + Math.sin(a) * u[1]), c3 = Math.abs(-Math.sin(a) * u[0] + Math.cos(a) * u[1]);
+  return { centro: ((q.x + (q.dx_fisico ?? 0)) * u[0] + (q.y + (q.dy_fisico ?? 0)) * u[1]) * 100, semi: (c2 * q.bx + c3 * q.by) * 50 };
 }
 
 const cerca = (ax: number, ay: number, bx: number, by: number, tol: number) => Math.hypot(ax - bx, ay - by) <= tol;
@@ -87,8 +95,16 @@ export function contextoColumna(ed: Edificio | null, c: { label: string; nivel: 
   // Zapata bajo la columna: en su eje analítico o en su posición física (punto de inserción de ETABS)
   const col = ed.columnas.find((q) => q.label === c.label && (q.nivel == null || q.nivel === c.nivel) && cerca(q.x, q.y, c.x, c.y, radio));
   const zap = !abajo ? zapataEn(zapatas, c.x, c.y) ?? (col ? zapataEn(zapatas, col.x + (col.dx_fisico ?? 0), col.y + (col.dy_fisico ?? 0)) : null) : null;
+  // Cambio de sección: la columna de arriba, en el mismo lugar, con otras caras en el plano del alzado
+  const encima = arriba ? ed.columnas.find((q) => q.nivel === arriba.nombre && cerca(q.x, q.y, c.x, c.y, radio)) : undefined;
+  let cambioSup: ContextoColumna["cambioSup"] = null;
+  if (col && encima) {
+    const h0 = huellaEn(col, u), h1 = huellaEn(encima, u);
+    const izq = (h1.centro - h1.semi) - (h0.centro - h0.semi), der = (h0.centro + h0.semi) - (h1.centro + h1.semi);
+    if (Math.abs(izq) >= 0.5 || Math.abs(der) >= 0.5) cambioSup = { izq, der };
+  }
   return {
     cimentacion: !abajo, espesorCimiento: (zap?.espesor ?? ESPESOR_ZAPATA) * 100, conZapata: !!zap,
-    ultimo: !arriba || !hayColumna(arriba.nombre), sup, inf,
+    ultimo: !arriba || !hayColumna(arriba.nombre), sup, inf, cambioSup,
   };
 }

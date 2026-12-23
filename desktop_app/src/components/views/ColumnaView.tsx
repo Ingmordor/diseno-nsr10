@@ -1,13 +1,16 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { fmt2 } from "../../lib/geometria";
+import { rotuloEstribosColumna } from "../../lib/planoColumna";
+import { fmt2, formatoCota } from "../../lib/geometria";
 import { useBeamStore } from "../../store/useBeamStore";
 import { estadoColumna, useColumnStore, type PestanaColumna } from "../../store/useColumnStore";
 import { ChevronDown, ChevronRight, Eye, EyeOff } from "lucide-react";
 import { createPortal } from "react-dom";
-import type { PisoColumna, ResultadoColumna, ResumenColumna } from "../../types/columnaDTO";
+import type { PisoColumna, ResultadoColumna, ResumenColumna, SistemaColumna } from "../../types/columnaDTO";
+import { nombreSistemaColumna } from "../../lib/sistemaProyecto";
 import { AlzadoEstribos, PALETA_PANTALLA, useContextoColumna } from "./AlzadoEstribos";
 import { ANCHO_DER_PISOS, ANCHO_IZQ_PISOS, AlzadoPisos, geometriaPisos } from "./AlzadoPisos";
 import { SeccionEditor } from "./SeccionEditor";
+import { Divisor, PestanaPlegada, useDivision } from "../ui/DivisionPaneles";
 import { Cargando } from "../ui/Cargando";
 import { DiagramaPMDiseno, InteraccionBiaxial, useTamano } from "./graficosComunes";
 
@@ -37,14 +40,35 @@ function DiagramaPM({ r, eje }: { r: ResultadoColumna; eje: "x" | "y" }) {
     // Columna patrón: cada par de cada combinación, extremo, piso y columna del grupo, con su signo
     ? r.patron.demandas[eje].map((d) => ({
       clave: `${d.id}|${d.extremo}|${d.etiqueta}`, M: d.M, P: d.P, dc: d.dc,
-      texto: `${d.nivel} · ${d.label} · ${d.extremo === "inf" ? "inferior" : "superior"} · ${d.etiqueta}: Pu = ${fmt2(d.P)} tonf · ${Mk} = ${fmt2(d.M)} tonf·m · D/C = ${fmt2(d.dc)}`,
+      texto: `${d.nivel} · ${d.label} · ${d.extremo === "inf" ? "Bottom" : "Top"} · ${d.etiqueta}: Pu = ${fmt2(d.P)} tonf · ${Mk} = ${fmt2(d.M)} tonf·m · D/C = ${fmt2(d.dc)}`,
     }))
     : r.demandas[eje].map((d) => ({
       clave: d.etiqueta, M: d[Mk], P: d.P, dc: d.dc,
       texto: `${d.etiqueta}: Pu = ${fmt2(d.P)} tonf · ${Mk} = ${fmt2(d[Mk])} tonf·m · D/C = ${fmt2(d.dc)}`,
     })), [r, eje, Mk]);
   return <DiagramaPMDiseno M={red.M} P={red.P} puntos={puntos} alerta={alerta} etM={`${Mk} = ${eje === "x" ? "M2" : "M3"} (tonf·m)`}
-                           titulo={`P - ${Mk.toUpperCase()}`} subtitulo={`SISMO ${eje === "x" ? "X-X" : "Y-Y"}`} />;
+                           titulo={`P-${Mk.toUpperCase()}`} subtitulo={`SISMO ${eje === "x" ? "Y-Y" : "X-X"}`} />;
+}
+
+/** Alto / ancho de cada P-M: el de la memoria (330 × 300). */
+const PROPORCION_PM = 300 / 330;
+
+/** P-Mx y P-My lado a lado siempre, como en placas (apilados quedaban achatados); en un panel angosto no se estiran a lo
+ *  alto: su alto se limita a su proporción y la tabla toma lo que sobra. */
+function PMColumna({ r }: { r: ResultadoColumna }) {
+  const [ref, { w, h }] = useTamano<HTMLDivElement>();
+  const reparto = (3 / 5) * h, propio = (PROPORCION_PM * w) / 2;
+  // Con el panel casi plegado (h < 110) el alto no puede quedar negativo: el navegador lo ignoraría
+  const alto = w > 0 && h > 0 ? Math.max(0, Math.min(160, h - 110), Math.min(reparto, propio, h - 110)) : undefined;
+  return (
+    <div ref={ref} className="flex h-full flex-col">
+      <div className={`flex min-h-0 ${alto === undefined ? "flex-[3]" : "shrink-0"}`} style={alto === undefined ? undefined : { height: alto }}>
+        <div className="min-h-0 min-w-0 flex-1"><DiagramaPM r={r} eje="x" /></div>
+        <div className="min-h-0 min-w-0 flex-1 border-l border-[var(--sb-border)]"><DiagramaPM r={r} eje="y" /></div>
+      </div>
+      <div className="min-h-[110px] flex-[2] border-t border-[var(--sb-border)]"><TablaPares r={r} /></div>
+    </div>
+  );
 }
 
 /** «4 pisos · 2 columnas del grupo»: de dónde salen las fuerzas de la columna patrón. */
@@ -141,7 +165,7 @@ function TablaPares({ r }: { r: ResultadoColumna }) {
                 <FiltroCasillas titulo="Filtrar por combinación" todas="Todas" opciones={combos.map((c) => ({ valor: c, texto: c }))} fuera={sinCombos} onCambio={setSinCombos} />
               </th>
               <th className="px-1 py-[2px] font-normal">
-                <FiltroCasillas titulo="Filtrar por extremo" todas="Todos" opciones={[{ valor: "inf", texto: "Inferior" }, { valor: "sup", texto: "Superior" }]} fuera={sinExtremos} onCambio={setSinExtremos} />
+                <FiltroCasillas titulo="Filtrar por extremo" todas="Todos" opciones={[{ valor: "inf", texto: "Bottom" }, { valor: "sup", texto: "Top" }]} fuera={sinExtremos} onCambio={setSinExtremos} />
               </th>
               <th colSpan={8} className="px-1.5 text-right font-normal text-[var(--sb-text-dim)]">{pares.length} de {todos.length}</th>
             </tr>
@@ -150,7 +174,7 @@ function TablaPares({ r }: { r: ResultadoColumna }) {
             {pares.map((p) => (
               <tr key={`${p.id}-${p.extremo}-${p.combinacion}`} className={esGob(p) ? "bg-[var(--sb-hover-ui)]" : ""}>
                 {patron && <><Td izq fuerte={p.id === r.id}>{p.nivel}</Td><Td izq>{p.label}</Td></>}
-                <Td izq>{p.combinacion}</Td><Td izq>{p.extremo === "inf" ? "Inferior" : "Superior"}</Td>
+                <Td izq>{p.combinacion}</Td><Td izq>{p.extremo === "inf" ? "Bottom" : "Top"}</Td>
                 <Td>{fmt2(p.Pu)}</Td><Td>{fmt2(p.Mux)}</Td><Td>{fmt2(p.Muy)}</Td><Td>{fmt2(p.phiPn)}</Td><Td>{fmt2(p.phiMnx)}</Td><Td>{fmt2(p.phiMny)}</Td>
                 <Td mal={!p.cumple} fuerte>{p.dc.toFixed(3)}</Td><Td izq mal={!p.cumple}>{p.cumple ? "Cumple" : "No cumple"}</Td>
               </tr>
@@ -241,10 +265,10 @@ function EditorEstribos({ r, onCerrar }: { r: ResultadoColumna; onCerrar: () => 
   const setMensaje = useBeamStore((s) => s.setMensaje);
   const c = r.confinamiento;
   const [f, setF] = useState({ p1: c.tramos[0]?.[1] ?? 5, n: c.tramos[1]?.[0] ?? 0, So: c.So, resto: c.resto });
-  const m = (cm: number) => { const t = (cm / 100).toFixed(3); return t.endsWith("0") ? t.slice(0, -1) : t; };
-  const texto = `1@${m(f.p1)}, ${f.n}@${m(f.So)}, Rto@${m(f.resto)}`;
+  const m = (cm: number) => formatoCota(cm / 100);
+  const texto = `1@${m(f.p1)},${f.n}@${m(f.So)},rto@${m(f.resto)} c/ext.`;
   const campo = (k: "p1" | "So" | "resto") => (
-    <input type="number" min={2} max={60} step={0.5} className="sb-input w-[44px] px-1 text-center font-mono" value={f[k]}
+    <input type="number" min={2} max={60} step={0.5} className="sb-input w-[44px] px-1 text-center tabular-nums" value={f[k]}
            onChange={(e) => { const v = parseFloat(e.target.value); if (v > 0) setF({ ...f, [k]: v }); }} />
   );
   const aplicar = (e?: typeof f) => {
@@ -255,12 +279,12 @@ function EditorEstribos({ r, onCerrar }: { r: ResultadoColumna; onCerrar: () => 
       <div className="mb-1.5 font-semibold">Estribos · {r.label} ({r.nivel})</div>
       <div className="mb-1.5 flex items-center gap-1">
         <span className="text-[var(--sb-text-dim)]">1º a</span>{campo("p1")}<span className="mr-1 text-[var(--sb-text-dim)]">cm</span>
-        <input type="number" min={0} max={60} step={1} className="sb-input w-[36px] px-1 text-center font-mono" value={f.n}
+        <input type="number" min={0} max={60} step={1} className="sb-input w-[36px] px-1 text-center tabular-nums" value={f.n}
                onChange={(e) => setF({ ...f, n: Math.max(0, parseInt(e.target.value, 10) || 0) })} />
         <span className="text-[var(--sb-text-dim)]">@</span>{campo("So")}<span className="mr-1 text-[var(--sb-text-dim)]">cm</span>
         <span className="text-[var(--sb-text-dim)]">Rto. @</span>{campo("resto")}<span className="text-[var(--sb-text-dim)]">cm</span>
       </div>
-      <div className="mb-1.5 font-mono">{texto}</div>
+      <div className="mb-1.5 tabular-nums text-[var(--sb-estribo-txt)]">{texto}</div>
       <div className="flex items-center gap-1.5">
         {c.editado && <button type="button" className="sb-btn" disabled={cs.ocupado} onClick={() => aplicar()}>Volver a la propuesta</button>}
         <div className="flex-1" />
@@ -275,7 +299,7 @@ function EditorEstribos({ r, onCerrar }: { r: ResultadoColumna; onCerrar: () => 
 // Columna patrón: pisos típicos, origen de las fuerzas y cortante de la envolvente
 // ---------------------------------------------------------------------------
 type FilaOrigen = { nivel: string; label: string; extremo: "inf" | "sup"; combinacion: string };
-const textoOrigen = (e: FilaOrigen) => `${e.nivel} · ${e.label} · ${e.extremo === "inf" ? "inferior" : "superior"} · ${e.combinacion}`;
+const textoOrigen = (e: FilaOrigen) => `${e.nivel} · ${e.label} · ${e.extremo === "inf" ? "Bottom" : "Top"} · ${e.combinacion}`;
 
 /** Cortante V2 y V3 de la columna patrón: la envolvente (Vud máximo) de todo el grupo, con su piso y columna. */
 function CortanteEnvolvente({ r, detalle = false }: { r: ResultadoColumna; detalle?: boolean }) {
@@ -310,7 +334,7 @@ function CortanteEnvolvente({ r, detalle = false }: { r: ResultadoColumna; detal
             const es = env && f.id === env.id && f.extremo === env.extremo;
             return (
               <tr key={`${f.id}-${f.extremo}`} className={es ? "bg-[var(--sb-hover-ui)]" : ""}>
-                <Td izq fuerte={f.id === r.id}>{f.nivel}</Td><Td izq>{f.label}</Td><Td izq>{f.extremo === "inf" ? "Inferior" : "Superior"}</Td><Td izq>{f.combinacion}</Td>
+                <Td izq fuerte={f.id === r.id}>{f.nivel}</Td><Td izq>{f.label}</Td><Td izq>{f.extremo === "inf" ? "Bottom" : "Top"}</Td><Td izq>{f.combinacion}</Td>
                 <Td>{f.hn.toFixed(2)}</Td><Td>{fmt2(f.Pu)}</Td><Td fuerte={!!es}>{fmt2(f.Vud)}</Td><Td>{fmt2(f.phiVn)}</Td><Td mal={f.dc > 1}>{fmt2(f.dc)}</Td>
               </tr>
             );
@@ -338,7 +362,7 @@ function OrigenFuerzas({ r }: { r: ResultadoColumna }) {
             <Td izq fuerte={m.activa}>{m.nivel}{m.activa ? " (patrón)" : ""}</Td>
             <Td izq>{m.label}{m.ejes_cruzados ? " ↻" : ""}{m.exacto ? "" : " ≈"}</Td>
             <Td mal={m.dc_flexion > 1} fuerte={gob.flexion?.id === m.id}>{fmt2(m.dc_flexion)}</Td>
-            <Td izq>{m.gobernante ? `${m.gobernante.combinacion} · ${m.gobernante.extremo === "inf" ? "inf." : "sup."}` : "—"}</Td>
+            <Td izq>{m.gobernante ? `${m.gobernante.combinacion} · ${m.gobernante.extremo === "inf" ? "Bottom" : "Top"}` : "—"}</Td>
             <Td mal={m.dc_corte > 1} fuerte={gob.corte?.id === m.id}>{fmt2(m.dc_corte)}</Td>
           </tr>
         ))}</tbody>
@@ -366,13 +390,11 @@ function PisosTipicos({ r }: { r: ResultadoColumna }) {
   const abrir = useBeamStore((s) => s.abrirColumna);
   const setMensaje = useBeamStore((s) => s.setMensaje);
   const actuales = useMemo(() => pisos.filter((q) => q.mismo_grupo && q.elegible).map((q) => q.nivel), [pisos]);
+  // Igual armado sin estar en el grupo: solo una pista (texto de la fila y botón «Igual armado»), nunca marcado
   const iguales = useMemo(() => new Set(pisos.filter((q) => q.elegible && !q.activo && !q.mismo_grupo && q.id && igualArmado(resumen[q.id], r)).map((q) => q.nivel)), [pisos, resumen, r]);
-  // Por defecto: los que ya comparten el armado y los de igual armado
-  const inicial = useMemo(() => new Set([...actuales, ...iguales]), [actuales, iguales]);
-  const [marcados, setMarcados] = useState<Set<string>>(inicial);
-  useEffect(() => setMarcados(inicial), [inicial]);
-  const cambiado = marcados.size !== actuales.length || actuales.some((n) => !marcados.has(n));
-  const noElegibles = pisos.filter((q) => q.id && !q.elegible);
+  // Sin «Aplicar», lo marcado es lo que ya comparte el armado: cada clic lo cambia en el diseño
+  const [marcados, setMarcados] = useState<Set<string>>(() => new Set(actuales));
+  useEffect(() => setMarcados(new Set(actuales)), [actuales]);
   const conf = useMemo(() => {
     const m = new Map<string, { Lo: number; So: number; resto: number; zuncho: boolean }>();
     (r.patron?.miembros ?? []).filter((q) => q.label === r.label).forEach((q) => m.set(q.nivel, q));
@@ -385,15 +407,20 @@ function PisosTipicos({ r }: { r: ResultadoColumna }) {
   const [bx0, , bx1] = r.seccion.caja;
   const barras = [...new Set(r.seccion.barras.map((b) => Math.round(b.x * 10) / 10))].map((x) => (x - bx0) / Math.max(1, bx1 - bx0));
   const arriba = [...pisos].reverse();
-  const alternar = (q: PisoColumna) => setMarcados((prev) => {
-    const n = new Set(prev);
-    if (n.has(q.nivel)) n.delete(q.nivel); else n.add(q.nivel);
-    return n;
-  });
-  const elegir = (f: (q: PisoColumna) => boolean) => setMarcados(new Set(pisos.filter((q) => q.activo || (q.elegible && f(q))).map((q) => q.nivel)));
-  const aplicar = () => {
-    marcar([...marcados]).then((t) => { if (t) setMensaje(t); }).catch((e: unknown) => setMensaje(e instanceof Error ? e.message : String(e)));
+  // Cada marca se aplica al hacer clic (sin «Aplicar»): el patrón se verifica con las fuerzas de los pisos marcados
+  const fijar = (n: Set<string>) => {
+    setMarcados(n);
+    marcar([...n]).then((t) => { if (t) setMensaje(t); }).catch((e: unknown) => {
+      setMarcados(new Set(actuales));   // no se aplicó: vuelve a lo que comparte el armado
+      setMensaje(e instanceof Error ? e.message : String(e));
+    });
   };
+  const alternar = (q: PisoColumna) => {
+    const n = new Set(marcados);
+    if (n.has(q.nivel)) n.delete(q.nivel); else n.add(q.nivel);
+    fijar(n);
+  };
+  const elegir = (f: (q: PisoColumna) => boolean) => fijar(new Set(pisos.filter((q) => q.activo || (q.elegible && f(q))).map((q) => q.nivel)));
   const dc = (q: PisoColumna): number | undefined => {
     const m = r.patron?.miembros.find((x) => x.id === q.id);
     if (m) return Math.max(m.dc_flexion, m.dc_corte);
@@ -404,20 +431,10 @@ function PisosTipicos({ r }: { r: ResultadoColumna }) {
       <div className="mb-1 flex flex-wrap items-center gap-1">
         <span className="mr-1 font-semibold">Pisos típicos · columna {r.label}</span>
         <div className="flex-1" />
-        <button type="button" className="sb-btn" title="Marcar los pisos con el mismo armado (según su último diseño)" onClick={() => elegir((q) => q.mismo_grupo || iguales.has(q.nivel))}>Igual armado</button>
-        <button type="button" className="sb-btn" title="Marcar todos los pisos con la misma sección y f'c" onClick={() => elegir(() => true)}>Todos</button>
-        <button type="button" className="sb-btn" title="Solo este piso: armado propio" onClick={() => elegir(() => false)}>Solo este</button>
-        <button type="button" className="sb-btn sb-btn-primary" disabled={!cambiado || ocupado} title="Agrupar los pisos marcados: esta columna pasa a ser su columna patrón" onClick={aplicar}>Aplicar</button>
+        <button type="button" className="sb-btn" disabled={ocupado} title="Marcar los pisos con el mismo armado (según su último diseño)" onClick={() => elegir((q) => q.mismo_grupo || iguales.has(q.nivel))}>Igual armado</button>
+        <button type="button" className="sb-btn" disabled={ocupado} title="Marcar todos los pisos con la misma sección y f'c" onClick={() => elegir(() => true)}>Todos</button>
+        <button type="button" className="sb-btn" disabled={ocupado} title="Solo este piso: armado propio" onClick={() => elegir(() => false)}>Solo este</button>
       </div>
-      <p className="mb-1 text-[10px] text-[var(--sb-text-dim)]">
-        Marque los pisos donde esta columna lleva el mismo armado: será su columna patrón y se verificará con las fuerzas de todos ellos.
-        {(r.agrupador_pisos ?? "").startsWith("Sección") && " Sección uniforme: los pisos marcados valen para todas las columnas de esta sección."}
-      </p>
-      {noElegibles.length > 0 && (
-        <p className="mb-1 text-[10px] text-[var(--sb-label-orange)]">
-          No se pueden agrupar {noElegibles.length === 1 ? "1 piso" : `${noElegibles.length} pisos`} ({noElegibles.map((q) => q.nivel).join(", ")}): solo comparten armado columnas con la misma sección y el mismo f'c.
-        </p>
-      )}
       <div className="relative" style={{ height: geo.alto }}>
         <svg width={ANCHO_SVG} height={geo.alto} className="absolute left-0 top-0">
           <AlzadoPisos pisos={pisos} geo={geo} p={PALETA_PANTALLA} fs={FS - 1} cx={ANCHO_IZQ_PISOS} marcados={marcados} iguales={iguales}
@@ -461,7 +478,7 @@ function ElevacionColumna({ r }: { r: ResultadoColumna }) {
         {w > 0 && (
           <svg width={w} height={h}>
             <AlzadoEstribos r={r} w={w} h={h - 22} p={PALETA_PANTALLA} fs={FS - 1} ctx={ctx} resalte={zonaAlerta(alerta)} onEstribos={() => setEditando(true)} />
-            <text x={w / 2} y={h - 7} textAnchor="middle" fontSize={FS + 2} fontWeight={500} fill="var(--sb-estribo-txt)">{c.texto}{c.editado ? " (editado)" : ""}</text>
+            <text x={w / 2} y={h - 7} textAnchor="middle" fontSize={FS + 2} fontWeight={500} fill="var(--sb-text)">{rotuloEstribosColumna(r)}{c.editado ? " (editado)" : ""}</text>
           </svg>
         )}
         {editando && <EditorEstribos key={r.id} r={r} onCerrar={() => setEditando(false)} />}
@@ -472,9 +489,12 @@ function ElevacionColumna({ r }: { r: ResultadoColumna }) {
           <tr><Td izq>Lo = máx({terminosNorma(c.terminos_Lo)})</Td><Td fuerte>{c.Lo.toFixed(0)} cm</Td></tr>
           <tr><Td izq>So = mín({terminosNorma(c.terminos_So)}) · {c.articulo_So}</Td><Td fuerte>{c.So.toFixed(1)} cm</Td></tr>
           <tr><Td izq>S = mín({terminosNorma(c.terminos_S)}) · {c.articulo_S}</Td><Td fuerte>{c.S.toFixed(1)} cm</Td></tr>
-          <tr><Td izq>Nudo</Td><Td>{c.s_nudo.toFixed(0)} cm</Td></tr>
+          <tr><Td izq>Nudo</Td><Td>{c.s_nudo.toFixed(1)} cm</Td></tr>
         </tbody></table>
-        {r.empalme && <div className="mb-2 text-[var(--sb-text-dim)]">Empalme {r.empalme.diametro}: {r.empalme.T != null ? `T = ${r.empalme.T.toFixed(0)} cm, Ls = 1.3·T` : `ld = ${r.empalme.ld.toFixed(0)} cm, Ls = 1.3·ld`} = {r.empalme.Ls.toFixed(0)} cm en la mitad central{r.empalme.confinado ? ", con estribos a So" : ""}.</div>}
+        {c.por_direccion?.X && c.por_direccion.Y && <SeparacionPorDireccion c={c} />}
+        {r.empalme && <div className="mb-2 text-[var(--sb-text-dim)]">{r.empalme.T != null
+          ? `Empalme ${r.empalme.diametro}: Ls = ${r.empalme.Ls.toFixed(0)} cm en la mitad central${r.empalme.confinado ? ", con estribos a So" : ""}.`
+          : `Empalme mecánico ${r.empalme.diametro} en la mitad central.`}</div>}
         </Plegable>
         <Plegable clave="despiece" titulo="Despiece del refuerzo transversal">
         <table className="w-full border-collapse">
@@ -490,20 +510,41 @@ function ElevacionColumna({ r }: { r: ResultadoColumna }) {
   );
 }
 
+/** Dos sistemas (X e Y distintos): la separación de cada dirección con las reglas de su sistema y la final, la menor. */
+function SeparacionPorDireccion({ c }: { c: ResultadoColumna["confinamiento"] }) {
+  const X = c.por_direccion!.X!, Y = c.por_direccion!.Y!;
+  const fila = (t: string, k: "So" | "S" | "s_nudo", final: number) => (
+    <tr><Td izq>{t}</Td><Td>{X[k].toFixed(1)}</Td><Td>{Y[k].toFixed(1)}</Td><Td fuerte>{final.toFixed(1)}</Td></tr>
+  );
+  return (
+    <div className="mb-2">
+      <div className="mb-1 text-[var(--sb-text-dim)]">
+        Dos sistemas: cada dirección con el suyo y rige la menor separación (So de {nombreSistemaColumna(c.sistema_So)}, S de {nombreSistemaColumna(c.sistema_S)}).
+      </div>
+      <table className="w-full border-collapse">
+        <thead><tr><Th izq>cm</Th><Th>X-X · {nombreSistemaColumna(X.sistema)}</Th><Th>Y-Y · {nombreSistemaColumna(Y.sistema)}</Th><Th>Final</Th></tr></thead>
+        <tbody>{fila("So", "So", c.So)}{fila("S", "S", c.S)}{fila("Nudo", "s_nudo", c.s_nudo)}</tbody>
+      </table>
+    </div>
+  );
+}
+
 /** Solución práctica y artículo de cada verificación de columnas. */
 const SOLUCIONES: [RegExp, string, string][] = [
   [/^Flexocompresión/, "Agrega barras, usa un diámetro mayor o aumenta la sección.", "10.2 - 10.3"],
   [/^Cortante/, "Reduce la separación, agrega grapas o usa un estribo de mayor diámetro.", "21.4.3 / 21.6.5"],
-  [/^Nudo/, "Agrega estribos en el nudo o reduce su separación.", "21.4.5.5"],
+  [/^Nudo/, "Agrega estribos o grapas en el nudo o reduce su separación.", "21.4.5.5 / 21.7.3"],
   [/^Ash/, "Agrega grapas o estribos, reduce So o usa un diámetro mayor.", "21.6.4.1"],
   [/^Pandeo/, "Aumenta la sección.", "10.12"],
+  [/^Esbeltez/, "Aumenta la sección o reduce la altura libre.", "10.11.5"],
   [/^Cuantía/, "Ajusta el acero para quedar entre 1 % y 6 %.", "10.9.1"],
   [/^Separación libre/, "Usa menos barras o un diámetro menor.", "7.6"],
   [/^Soporte lateral/, "Agrega una grapa o un estribo.", "7.10.5"],
-  [/^Estribo (mínimo|circular)/, "Usa un estribo de mayor diámetro.", "21.4.5.2 / 21.6.4.1"],
+  [/^hx/, "Agrega una grapa o un estribo entre las ramas más alejadas.", "21.6.4.3"],
+  [/^Estribo (mínimo|circular)/, "Usa un estribo de mayor diámetro.", "7.10.5.1 / 21.4.5.3"],
   [/^Zuncho/, "Reduce el paso o usa un diámetro mayor.", "10.9.3"],
   [/^Empalme/, "Usa un diámetro menor o apaga el empalme.", "21.6.3.2"],
-  [/^So colocado/, "Reduce la separación a So.", "21.4.5.3 / 21.6.4.4"],
+  [/^So colocado/, "Reduce la separación a So.", "21.4.5.3 / 21.6.4.2"],
   [/^S colocado/, "Reduce la separación del resto.", "21.4.5.4 / 21.6.4.5"],
   [/^Longitud confinada/, "Coloca más estribos a So.", "21.4.5 / 21.6.4"],
 ];
@@ -516,9 +557,9 @@ function TablaVerificaciones({ r }: { r: ResultadoColumna }) {
   return (
     <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
       <div className="mb-1 text-[var(--sb-text-dim)]">
-        Extremo que controla: <b className="text-[var(--sb-text)]">{r.extremo === "inf" ? "inferior" : "superior"}</b> ·
-        D/C inferior {fmt2(Math.max(r.extremos.inf.dc_flexion, r.extremos.inf.dc_corte))} · superior {fmt2(Math.max(r.extremos.sup.dc_flexion, r.extremos.sup.dc_corte))} ·
-        sistema {r.sistema.texto} · f'c = {r.fc} · fy = {r.fy} kgf/cm²
+        Extremo que controla: <b className="text-[var(--sb-text)]">{r.extremo === "inf" ? "Bottom" : "Top"}</b> ·
+        D/C Bottom {fmt2(Math.max(r.extremos.inf.dc_flexion, r.extremos.inf.dc_corte))} · Top {fmt2(Math.max(r.extremos.sup.dc_flexion, r.extremos.sup.dc_corte))} ·
+        sistema {r.sistema.X === r.sistema.Y ? nombreSistemaColumna(r.sistema.X as SistemaColumna) : `X-X ${nombreSistemaColumna(r.sistema.X as SistemaColumna)}, Y-Y ${nombreSistemaColumna(r.sistema.Y as SistemaColumna)}`} · f'c = {r.fc} · fy = {r.fy} kgf/cm²
       </div>
       <table className="w-full border-collapse">
         <thead><tr><Th izq>Verificación (E.060)</Th><Th>Ratio</Th><Th izq>Estado</Th><Th /></tr></thead>
@@ -565,8 +606,8 @@ function TablaVerificaciones({ r }: { r: ResultadoColumna }) {
 // Panel
 // ---------------------------------------------------------------------------
 const PESTANAS: { id: PestanaColumna; titulo: string }[] = [
-  { id: "pm", titulo: "P - M" }, { id: "mxmy", titulo: "P-MX-MY" },
-  { id: "cortante", titulo: "Cortante" }, { id: "elevacion", titulo: "Elevación y estribos" }, { id: "verificaciones", titulo: "Verificaciones" },
+  { id: "pm", titulo: "P-M" }, { id: "mxmy", titulo: "P-M-M" },
+  { id: "cortante", titulo: "Cortante" }, { id: "elevacion", titulo: "Elevación" }, { id: "verificaciones", titulo: "Verificaciones" },
 ];
 
 export function ColumnaView() {
@@ -579,16 +620,9 @@ export function ColumnaView() {
   useEffect(() => { if (pideSuperficie) void cs.completar(); }, [pideSuperficie, r?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // Ventana angosta: sección arriba y pestañas abajo; ancha: sección a la izquierda
   const vertical = w > 0 && w < 760;
-  const pmApilado = vertical ? w < 520 : w * 0.62 < 560;
-  const pm = useMemo(() => r && (
-    <div className="flex h-full flex-col">
-      <div className={`flex min-h-0 flex-[3] ${pmApilado ? "flex-col" : ""}`}>
-        <div className="min-h-0 min-w-0 flex-1"><DiagramaPM r={r} eje="x" /></div>
-        <div className={`min-h-0 min-w-0 flex-1 border-[var(--sb-border)] ${pmApilado ? "border-t" : "border-l"}`}><DiagramaPM r={r} eje="y" /></div>
-      </div>
-      <div className="min-h-[110px] flex-[2] border-t border-[var(--sb-border)]"><TablaPares r={r} /></div>
-    </div>
-  ), [r, pmApilado]);
+  // Divisor entre la sección y los resultados (común con placas): se arrastra, se pliega y se vuelve a abrir
+  const div = useDivision("sb-columna-division", 0.38, raiz);
+  const pm = useMemo(() => r && <PMColumna r={r} />, [r]);
   if (!r) {
     if (!err && (cs.ocupado || cs.columnaActiva)) return <div ref={raiz} className="h-full w-full"><Cargando texto="Diseñando la columna…" /></div>;
     return (
@@ -599,10 +633,18 @@ export function ColumnaView() {
   }
   return (
     <div ref={raiz} className={`flex h-full w-full ${vertical ? "flex-col" : ""}`}>
-      <div className={`flex shrink-0 border-[var(--sb-border)] ${vertical ? "w-full flex-row border-b" : "h-full w-[38%] min-w-[260px] flex-col border-r"}`}
-           style={vertical ? { height: Math.max(260, Math.min(440, h * 0.5)) } : undefined}>
-        <div className="min-h-0 min-w-0 flex-1"><SeccionEditor r={r} /></div>
-      </div>
+      {!vertical && div.plegado === "izq" ? (
+        <PestanaPlegada texto="Sección" lado="izq" onAbrir={div.abrir} />
+      ) : (
+        <div className={`flex shrink-0 border-[var(--sb-border)] ${vertical ? "w-full flex-row border-b" : "h-full flex-col"} ${!vertical && div.plegado === "der" ? "min-w-0 flex-1" : ""}`}
+             style={vertical ? { height: Math.max(260, Math.min(440, h * 0.5)) } : div.plegado === "der" ? undefined : { width: `${div.division * 100}%` }}>
+          <div className="min-h-0 min-w-0 flex-1"><SeccionEditor r={r} /></div>
+        </div>
+      )}
+      {!vertical && <Divisor d={div} />}
+      {!vertical && div.plegado === "der" ? (
+        <PestanaPlegada texto="Resultados" lado="der" onAbrir={div.abrir} />
+      ) : (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="sb-sin-barra flex h-[22px] shrink-0 items-end gap-[2px] overflow-x-auto whitespace-nowrap border-b border-[var(--sb-border)] bg-[var(--sb-panel)] pl-2 text-[10px]">
           {PESTANAS.map((p) => (
@@ -628,12 +670,12 @@ export function ColumnaView() {
         </div>
         {cs.pendiente[r.id] && (
           <div className="shrink-0 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[2px] text-[10px] text-[var(--sb-label-orange)]">
-            Armado modificado: estos resultados son del armado anterior. Pulse «Calcular» cuando la distribución esté lista.
+            Armado modificado: pulse «Calcular».
           </div>
         )}
         {r.completo === false && !cs.pendiente[r.id] && (
           <div className="shrink-0 border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-2 py-[2px] text-[10px] text-[var(--sb-text-dim)]">
-            Armado propuesto con los diagramas P-M. El D/C biaxial es estimado: pulse «Calcular» para verificarlo con la superficie.
+            D/C biaxial estimado: pulse «Calcular».
           </div>
         )}
         <div className="relative min-h-0 flex-1">
@@ -645,6 +687,7 @@ export function ColumnaView() {
           {cs.pestana === "verificaciones" && <TablaVerificaciones r={r} />}
         </div>
       </div>
+      )}
     </div>
   );
 }

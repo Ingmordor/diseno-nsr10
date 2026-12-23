@@ -1,17 +1,20 @@
 // Traslapes del acero longitudinal de vigas (una sola regla para el despiece del detallado y el plano de AutoCAD).
 //
-// Longitud T: la tabla de longitudes de traslape por diámetro y f'c (175, 210, 280 kgf/cm²). Es la clase A de
-// E.060 12.15 (1.0·ld redondeado a 5 cm); si más del 50 % de las barras se empalma en el mismo punto (caso A, una sola
-// barra en la cara) es clase B: ×1.3. Con dos o más barras se escalonan (caso B) y basta T. Ø1" y mayores: la tabla no
-// admite traslape → empalme mecánico.
+// Longitud T: la tabla de longitudes de traslape por diámetro y f'c (175, 210, 280 kgf/cm²), 1.3·ld de una barra con
+// ψt = 1 redondeado a 5 cm. Clase A (T) solo si se escalona en mitades separadas una longitud de empalme y el As colocado
+// es al menos el doble del requerido (E.060 Tabla 12.3); si no, clase B: T en barras inferiores y 1.3·T en superiores.
+// Ø1" y mayores: empalme mecánico (también en columnas).
 //
 // Zonas donde no se traslapa (detalles «Traslapes en vigas…»):
-// - viga sísmica y viga de cimentación: los nudos y 2H desde cada cara (E.060 21.5.2.3);
+// - viga sísmica y viga de cimentación: los nudos y 2H desde cada cara (E.060 21.5.2.3); en la viga sísmica el acero
+//   superior solo en el tercio central;
 // - viga no sísmica o losa: el acero superior a L/4 de cada apoyo, el inferior en el tercio central del vano.
 // Solo las barras de más de 9 m (longitud comercial) llevan traslape; cada empalme va lo más lejos posible del inicio
 // de la pieza sin pasar los 9 m y fuera de esas zonas, que no se dibujan: solo se dibuja dónde se empalma. Con dos o más
 // barras se escalonan en dos grupos (gruposTraslape).
 
+import { asRequerido } from "./norma";
+import { peralteEfectivo, seccionesDePayload } from "../engine/capacidad";
 import type { BarraDespiece, EstriboRender, PayloadDiseno } from "../types/beamDTO";
 
 export const LONGITUD_COMERCIAL = 9.0;          // m
@@ -41,7 +44,12 @@ export interface ResultadoTraslapes { traslapes: Traslape[]; aviso: string | nul
 export function zonasProhibidas(apoyos: Apoyo[], H: number, cara: "sup" | "inf", tipo: TipoViga): [number, number][] {
   const out: [number, number][] = [];
   if (tipo !== "no_sismica") {
-    apoyos.forEach((a) => out.push([a.x_inicio - 2 * H, a.x_fin + 2 * H]));
+    // Nudos y 2H desde cada cara (E.060 21.5.2.3); en vigas sísmicas el acero superior, además, en el tercio central
+    apoyos.forEach((a, i) => {
+      const Li = i > 0 ? a.x_inicio - apoyos[i - 1].x_fin : 0, Ld = i < apoyos.length - 1 ? apoyos[i + 1].x_inicio - a.x_fin : 0;
+      const sup = tipo === "sismica" && cara === "sup";
+      out.push([a.x_inicio - Math.max(2 * H, sup ? Li / 3 : 0), a.x_fin + Math.max(2 * H, sup ? Ld / 3 : 0)]);
+    });
     return out;
   }
   apoyos.forEach((a, i) => {
@@ -54,11 +62,11 @@ export function zonasProhibidas(apoyos: Apoyo[], H: number, cara: "sup" | "inf",
 
 /**
  * Separación de estribos en la longitud de un traslape (m), como los detalles «Estribos @ .15 en traslape»: en vigas
- * sísmicas, estribos cerrados a no más de d/4 ni 10 cm (E.060 21.5.2.3), redondeado hacia abajo a 2.5 cm; en vigas no
+ * sísmicas, estribos cerrados a no más de d/4 ni 15 cm (E.060 21.5.2.3), redondeado hacia abajo a 2.5 cm; en vigas no
  * sísmicas y de cimentación, .15. `d`: peralte efectivo (m).
  */
 export function sEstribosTraslape(tipo: TipoViga, d: number): number {
-  return tipo === "sismica" ? Math.floor(Math.min(d / 4, 0.10) / 0.025 + 1e-9) * 0.025 : 0.15;
+  return tipo === "sismica" ? Math.floor(Math.min(d / 4, 0.15) / 0.025 + 1e-9) * 0.025 : 0.15;
 }
 
 const choca = (a: number, b: number, zonas: [number, number][]) => zonas.some(([z0, z1]) => a < z1 - 1e-6 && b > z0 + 1e-6);
@@ -93,8 +101,8 @@ export interface PiezaTraslape { x0: number; x1: number; L: number }
 /** Grupo de barras de una misma barra del despiece que se empalman en los mismos puntos. */
 export interface GrupoTraslape { cantidad: number; traslapes: Traslape[]; piezas: PiezaTraslape[] }
 
-function grupo(b: BarraTraslape, cantidad: number, puntos: [number, number][], T: number, claseB: boolean): GrupoTraslape {
-  const traslapes = puntos.map(([x0, x1]) => ({ x0, x1, T, claseB, escalonado: !claseB }));
+function grupo(b: BarraTraslape, cantidad: number, puntos: [number, number][], T: number, claseB: boolean, escalonado = !claseB): GrupoTraslape {
+  const traslapes = puntos.map(([x0, x1]) => ({ x0, x1, T, claseB, escalonado }));
   const bordes = [b.x_inicio, ...puntos.flatMap(([a, c]) => [c, a]), b.x_fin];          // fin de cada pieza, inicio de la siguiente
   const piezas: PiezaTraslape[] = [];
   for (let k = 0; k + 1 < bordes.length; k += 2) {
@@ -106,23 +114,36 @@ function grupo(b: BarraTraslape, cantidad: number, puntos: [number, number][], T
 }
 
 /**
- * Empalmes de una barra de más de 9 m. Con dos o más barras se escalonan: la mitad se empalma avanzando desde el
- * inicio y la otra mitad desde el final, sin que sus empalmes se superpongan (no más del 50 % en una longitud T:
- * clase A). Una sola barra, o si no hay cómo escalonar, se empalma toda en el mismo punto: clase B (1.3·T).
- * `aviso`: Ø1" y mayores (empalme mecánico) o sin dónde traslapar; no se dibuja.
+ * Empalmes de una barra de más de 9 m (E.060 12.15, Tabla 12.3). Con dos o más barras se escalonan: un grupo se empalma
+ * avanzando desde el inicio y el otro desde el final, separados al menos una longitud de empalme (así no más del 50 %
+ * queda en la longitud de un empalme). Es clase A (T) si además el As colocado es al menos el doble del requerido en la
+ * zona (`relacion`) y cada grupo es la mitad de las barras; si no, clase B. Una sola barra, o si no hay cómo escalonar,
+ * se empalma toda en el mismo punto: clase B. La T de la tabla ya es 1.3·ld de una barra inferior (ψt = 1, clase B); en
+ * las superiores es 1.0·ld (ψt = 1.3) y la clase B es 1.3·T. `aviso`: Ø1" y mayores (empalme mecánico) o sin dónde
+ * traslapar; no se dibuja.
  */
-export function gruposTraslape(b: BarraTraslape, zonas: [number, number][], fc: number): { grupos: GrupoTraslape[]; aviso: string | null } {
+export function gruposTraslape(b: BarraTraslape, zonas: [number, number][], fc: number,
+                               relacion?: (x0: number, x1: number) => number, superior = true): { grupos: GrupoTraslape[]; aviso: string | null } {
   if (b.longitud_total <= LONGITUD_COMERCIAL + 1e-6) return { grupos: [], aviso: null };
   const T0 = longitudTraslape(b.diametro, fc);
   if (T0 === null) return { grupos: [], aviso: `Ø${b.diametro.replace(/^Ø/, "")} de ${b.longitud_total.toFixed(2)} m: empalme mecánico` };
-  const TB = Math.ceil((1.3 * T0) / 0.05 - 1e-9) * 0.05;
+  const TB = superior ? Math.ceil((1.3 * T0) / 0.05 - 1e-9) * 0.05 : T0;
+  // Los empalmes del otro grupo no entran a menos de una longitud de empalme de los del primero
+  const separados = (ps: [number, number][], T: number) => ps.map(([a, c]) => [a - T, c + T] as [number, number]);
+  const escalonar = (T: number) => {
+    const p1 = colocar(b.x_inicio, b.x_fin, b.gancho_inicio, b.gancho_fin, T, zonas);
+    const p2 = p1 && colocarDesdeFin(b.x_inicio, b.x_fin, b.gancho_inicio, b.gancho_fin, T, [...zonas, ...separados(p1, T)]);
+    return p1 && p2 ? [p1, p2] as const : null;
+  };
   if (b.cantidad >= 2) {
-    const p1 = colocar(b.x_inicio, b.x_fin, b.gancho_inicio, b.gancho_fin, T0, zonas);
-    const p2 = p1 && colocarDesdeFin(b.x_inicio, b.x_fin, b.gancho_inicio, b.gancho_fin, T0, [...zonas, ...p1]);
-    if (p1 && p2) {
-      const n1 = Math.ceil(b.cantidad / 2);
-      return { grupos: [grupo(b, n1, p1, T0, false), grupo(b, b.cantidad - n1, p2, T0, false)], aviso: null };
+    const n1 = Math.ceil(b.cantidad / 2);
+    const a = escalonar(T0);
+    const mitades = b.cantidad % 2 === 0;
+    if (a && mitades && (!relacion || [...a[0], ...a[1]].every(([x0, x1]) => relacion(x0, x1) >= 2 - 1e-6))) {
+      return { grupos: [grupo(b, n1, a[0], T0, false), grupo(b, b.cantidad - n1, a[1], T0, false)], aviso: null };
     }
+    const q = TB === T0 ? a : escalonar(TB);
+    if (q) return { grupos: [grupo(b, n1, q[0], TB, true, true), grupo(b, b.cantidad - n1, q[1], TB, true, true)], aviso: null };
   }
   const p = colocar(b.x_inicio, b.x_fin, b.gancho_inicio, b.gancho_fin, TB, zonas);
   if (!p) return { grupos: [], aviso: `Barra de ${b.longitud_total.toFixed(2)} m: no hay dónde traslapar` };
@@ -130,8 +151,9 @@ export function gruposTraslape(b: BarraTraslape, zonas: [number, number][], fc: 
 }
 
 /** Todos los empalmes de la barra (de todos sus grupos). */
-export function traslapesBarra(b: BarraTraslape, zonas: [number, number][], fc: number): ResultadoTraslapes {
-  const r = gruposTraslape(b, zonas, fc);
+export function traslapesBarra(b: BarraTraslape, zonas: [number, number][], fc: number,
+                               relacion?: (x0: number, x1: number) => number): ResultadoTraslapes {
+  const r = gruposTraslape(b, zonas, fc, relacion);
   return { traslapes: r.grupos.flatMap((g) => g.traslapes), aviso: r.aviso };
 }
 
@@ -161,11 +183,12 @@ export function piezasConTraslapes(geo: number[][], traslapes: Traslape[], cara:
 }
 
 /** Despiece con sus traslapes: cada barra lleva sus grupos (escalonado), todos sus empalmes y sus piezas a dibujar. */
-export function aplicarTraslapes(barras: BarraDespiece[], apoyos: Apoyo[], H: number, fc: number, tipo: TipoViga): BarraDespiece[] {
+export function aplicarTraslapes(barras: BarraDespiece[], apoyos: Apoyo[], H: number, fc: number, tipo: TipoViga,
+                                 relacion?: (cara: "sup" | "inf", x0: number, x1: number) => number): BarraDespiece[] {
   const zonas = { sup: zonasProhibidas(apoyos, H, "sup", tipo), inf: zonasProhibidas(apoyos, H, "inf", tipo) };
   return barras.map((b) => {
     const cara = b.cara === "sup" ? "sup" : "inf";
-    const r = gruposTraslape(b, zonas[cara], fc);
+    const r = gruposTraslape(b, zonas[cara], fc, relacion && ((x0, x1) => relacion(cara, x0, x1)), cara === "sup");
     if (!r.grupos.length && !r.aviso) return b;
     return { ...b, grupos_traslape: r.grupos, traslapes: r.grupos.flatMap((g) => g.traslapes),
       piezas_svg: r.grupos.flatMap((g) => piezasConTraslapes(b.geometria_svg, g.traslapes, cara)), aviso_traslape: r.aviso };
@@ -185,7 +208,32 @@ export function datosTraslape(p: PayloadDiseno, fc = 210): { apoyos: Apoyo[]; H:
 /** Despiece de un pórtico con sus traslapes (para el detallado y el plano). */
 export function despieceConTraslapes(barras: BarraDespiece[], p: PayloadDiseno, fc = 210): BarraDespiece[] {
   const d = datosTraslape(p, fc);
-  return aplicarTraslapes(barras, d.apoyos, d.H, d.fc, d.tipo);
+  return aplicarTraslapes(barras, d.apoyos, d.H, d.fc, d.tipo, relacionAsEmpalme(p, barras));
+}
+
+/** As colocado / As requerido por la envolvente de diseño en la zona de un empalme [x0, x1] (lo menor, cada 5 cm),
+ *  para la Tabla 12.3 de la E.060. Sin curvas de diseño, 0 (clase B). */
+export function relacionAsEmpalme(p: PayloadDiseno, barras: BarraDespiece[]): (cara: "sup" | "inf", x0: number, x1: number) => number {
+  const secs = seccionesDePayload(p), cfg = p.viga.config;
+  return (cara, x0, x1) => {
+    let peor = Infinity;
+    for (let x = x0; x <= x1 + 1e-9; x += 0.05) {
+      const c = p.curvas_analiticas?.find((q) => q.x_global[0] - 1e-6 <= x && x <= q.x_global[q.x_global.length - 1] + 1e-6);
+      if (!c) continue;
+      const xs = c.x_global, Mu = cara === "sup" ? c.Mu_neg : c.Mu_pos;
+      let i = xs.findIndex((v) => v >= x);
+      i = i <= 0 ? 0 : i;
+      const j = Math.max(0, i - 1), f = xs[i] - xs[j] > 1e-9 ? (x - xs[j]) / (xs[i] - xs[j]) : 0;
+      const M = Math.abs(Mu[j] + (Mu[i] - Mu[j]) * f);
+      const s = secs[c.tramo_idx];
+      const en = barras.filter((b) => (b.cara === "sup" ? "sup" : "inf") === cara && b.x_inicio - 1e-6 <= x && x <= b.x_fin + 1e-6);
+      const As = en.reduce((a, b) => a + b.area, 0);
+      const req = s ? asRequerido(M, s.b, peralteEfectivo(cfg, s, 1.91, 1), s.fc, s.fy) : NaN;
+      if (!Number.isFinite(req)) return 0;
+      if (req > 1e-6) peor = Math.min(peor, As / req);
+    }
+    return peor;
+  };
 }
 
 /** Estribos de cada tramo con la separación en sus traslapes (`s_traslape`), cuando un empalme cae en el tramo y esa

@@ -70,12 +70,12 @@ def pandeo(sec: Seccion, mat: Materiales, combos: list[Combinacion], hn: float,
            m1_m2: float = 1.0, despreciar: bool = True) -> dict[str, ResultadoPandeo]:
     """Verificación con la combinación de Pu máximo.
 
-    por_direccion=True: el eje X toma el Pu máximo de las combinaciones X-X y el eje Y
-    el de las Y-Y; si no, el Pu máximo de todas.
+    por_direccion=True: Mx (eje X) lo genera el sismo en Y, así que el eje X toma el Pu máximo de las combinaciones Y-Y
+    y el eje Y el de las X-X (el mismo emparejamiento de flexocompresion.DIRECCION_DE_EJE); si no, el de todas.
     """
     out = {}
     for eje in ("X", "Y"):
-        lista = [c for c in combos if c.direccion == eje] if por_direccion else combos
+        lista = [c for c in combos if c.direccion == {"X": "Y", "Y": "X"}[eje]] if por_direccion else combos
         cmax = max(lista, key=lambda c: c.Pu)
         Mu = cmax.Mux if eje == "X" else cmax.Muy
         r = magnificacion(cmax.Pu, Mu, sec, mat, hn, eje, k, beta_d, m1_m2, despreciar)

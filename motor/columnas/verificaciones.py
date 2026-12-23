@@ -5,13 +5,14 @@
   esquina de un estribo (≤ 135°) o en una grapa; ninguna barra sin apoyo a más de 15 cm
   libres de una barra apoyada. En sección circular el zuncho/estribo circular apoya a todas.
   Criterio del proyecto: también vale el cruce de dos estribos en la esquina entrante de T y L.
+- hx (E.060 21.6.4.3, pórticos y dual II): ramas de estribos o grapas a ≤ 35 cm entre ejes, cara por cara.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
 
-from .config import TipoElemento
+from .config import TipoElemento, acero
 from .estribos import ElementoTransversal
 from .secciones import Barra, Seccion
 
@@ -34,15 +35,16 @@ class VerificacionSoporte:
     lejanas: list[tuple[int, float]] = field(default_factory=list)   # (barra, distancia libre a una apoyada)
     limite: float = 15.0
     max_libre: float = 0.0      # cm, mayor distancia libre de una barra sin apoyo a una apoyada
+    consecutivas: list[int] = field(default_factory=list)   # barras sin apoyo junto a otra sin apoyo (7.10.5.3)
 
     @property
     def cumple(self) -> bool:
-        return not self.esquinas_sin_apoyo and not self.lejanas
+        return not self.esquinas_sin_apoyo and not self.lejanas and not self.consecutivas
 
     @property
     def sin_apoyo(self) -> list[int]:
-        """Barras que incumplen: esquinas sin apoyo y barras demasiado lejos de una apoyada."""
-        return sorted({*self.esquinas_sin_apoyo, *(n for n, _ in self.lejanas)})
+        """Barras que incumplen: esquinas sin apoyo, barras demasiado lejos de una apoyada y dos seguidas sin apoyo."""
+        return sorted({*self.esquinas_sin_apoyo, *(n for n, _ in self.lejanas), *self.consecutivas})
 
     @property
     def ratio(self) -> float | None:
@@ -120,4 +122,43 @@ def soporte_lateral(sec: Seccion, elementos: list[ElementoTransversal], limite: 
         max_libre = max(max_libre, d)
         if d > limite + 1e-6:
             lejanas.append((b.numero, d))
-    return VerificacionSoporte(sorted(ap), esquinas, lejanas, limite, max_libre)
+    # 7.10.5.3: cada barra alterna con apoyo lateral: dos barras vecinas (las más cercanas a cada una, a lo largo de la
+    # cara) no pueden quedar ambas sin apoyo. No rige con barras en círculo y estribo circular (mismo numeral)
+    consecutivas: set[int] = set()
+    if type(sec).__name__ != "SeccionCircular":
+        for b in sec.barras:
+            if b.numero in ap:
+                continue
+            otras = [(_libre(b, o), o) for o in sec.barras if o is not b]
+            if not otras:
+                continue
+            dmin = min(d for d, _ in otras)
+            if any(o.numero not in ap for d, o in otras if d <= dmin * 1.05 + 0.5):
+                consecutivas.add(b.numero)
+    return VerificacionSoporte(sorted(ap), esquinas, lejanas, limite, max_libre, sorted(consecutivas))
+
+
+HX_MAX = 35.0       # cm, E.060 21.6.4.3
+
+
+def hx_maximo(sec: Seccion, elementos: list[ElementoTransversal]) -> float:
+    """Mayor distancia entre ejes de barras apoyadas consecutivas de una misma cara (ahí van las ramas que confinan)."""
+    if sec.es_circular:
+        return 0.0
+    ap = barras_apoyadas(sec, elementos)
+    de = acero(sec.estribo).db
+    cont = [(float(x), float(y)) for x, y in sec.contorno]
+    hx = 0.0
+    for p, q in zip(cont, cont[1:] + cont[:1]):
+        L = math.hypot(q[0] - p[0], q[1] - p[1])
+        if L < 1e-6:
+            continue
+        ux, uy = (q[0] - p[0]) / L, (q[1] - p[1]) / L
+        en_cara = []
+        for b in sec.barras:
+            t = (b.x - p[0]) * ux + (b.y - p[1]) * uy
+            if -1.0 <= t <= L + 1.0 and abs((b.y - p[1]) * ux - (b.x - p[0]) * uy) <= sec.rc + de + b.db / 2 + 1.5:
+                en_cara.append((t, b.numero))
+        apoyadas = sorted(t for t, n in en_cara if n in ap)
+        hx = max(hx, max((b - a for a, b in zip(apoyadas, apoyadas[1:])), default=0.0))
+    return hx

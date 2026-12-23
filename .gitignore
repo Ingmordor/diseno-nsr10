@@ -4,6 +4,8 @@
 !/.gitignore
 !/README.md
 !/requirements.txt
+!/Abrir-STRUCTURAL-DESIGN.vbs
+!/Preparar-entorno.bat
 !/motor/
 !/desktop_app/
 
@@ -27,6 +29,8 @@ __pycache__/
 !/desktop_app/tailwind.config.js
 !/desktop_app/tsconfig.json
 !/desktop_app/vite.config.ts
+!/desktop_app/scripts/
+/desktop_app/scripts/verificar_*.ts
 # Datos del modo navegador (se generan con «npm run snapshot»): fuera; solo el ícono
 /desktop_app/public/*
 !/desktop_app/public/icono.svg

@@ -1,7 +1,7 @@
 // Aislar un piso y filtrar por material o sección en la vista 3D. Todo opera sobre una copia del edificio (el modelo
 // original no cambia), así el dibujo, los diagramas y la selección usan lo mismo que se ve.
 import type { Columna, Edificio, Placa, VigaEdificio } from "../types/beamDTO";
-import { deNivel } from "./geometria";
+import { deNivel, seccionTxt } from "./geometria";
 
 /** «piso»: solo la losa y las vigas del piso. «piso_columnas»: además, las columnas y muros que llegan al piso desde abajo y los que parten de él hacia arriba. */
 /** «piso_columnas»: el piso del nivel activo y sus columnas (las que llegan desde abajo). */
@@ -27,9 +27,11 @@ export function catalogoFiltro(ed: Edificio): { materiales: { id: string; texto:
   ed.placas.forEach((p) => hay.add(materialPlaca(p)));
   const secciones: { grupo: string; id: string; texto: string }[] = [];
   const vistos = new Set<string>();
-  const poner = (grupo: string, id: string) => { if (!vistos.has(id)) { vistos.add(id); secciones.push({ grupo, id, texto: id.slice(4) }); } };
-  [...ed.columnas].sort((a, b) => seccionColumna(a).localeCompare(seccionColumna(b))).forEach((c) => poner("Columnas", seccionColumna(c)));
-  [...ed.vigas].sort((a, b) => a.b * 1000 + a.h - (b.b * 1000 + b.h)).forEach((v) => poner("Vigas", seccionViga(v)));
+  // El id (guardado en lo que el usuario apagó) no cambia; el texto va en notación de plano: «.25x.50»
+  const poner = (grupo: string, id: string, texto = id.slice(4)) => { if (!vistos.has(id)) { vistos.add(id); secciones.push({ grupo, id, texto }); } };
+  [...ed.columnas].sort((a, b) => seccionColumna(a).localeCompare(seccionColumna(b)))
+    .forEach((c) => poner("Columnas", seccionColumna(c), c.seccion || seccionTxt(c.bx, c.by)));
+  [...ed.vigas].sort((a, b) => a.b * 1000 + a.h - (b.b * 1000 + b.h)).forEach((v) => poner("Vigas", seccionViga(v), seccionTxt(v.b / 100, v.h / 100)));
   [...ed.placas].sort((a, b) => seccionMuro(a).localeCompare(seccionMuro(b))).forEach((p) => poner("Muros", seccionMuro(p)));
   return { materiales: MATERIALES.filter((m) => hay.has(m.id)), secciones };
 }

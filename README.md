@@ -1,46 +1,55 @@
 # STRUCTURAL DESIGN
 
-Programa para diseñar elementos de **concreto armado** según la norma peruana **E.060**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero y dibuja los planos en **AutoCAD**.
+Programa para diseñar **vigas y escaleras** de concreto armado según la norma peruana **E.060**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero, genera la memoria de cálculo y dibuja los planos en **AutoCAD**.
 
-El diseño sigue los mismos procesos de nuestras plantillas Excel: [structural-tech.pe/plantillas](https://structural-tech.pe/plantillas).
+Funciona en **Windows 10 u 11**.
 
-## Estado
+---
 
-| Elemento | Estado |
-|---|---|
-| Vigas | ✅ Listo |
-| Columnas | ✅ Listo |
-| Muros de concreto armado | 🚧 En desarrollo (desactivado) |
-| Muros de albañilería y cimentación | 🚧 En desarrollo (desactivado) |
+## Instalar
 
-## Lo que necesitas
+1. Descarga el código: botón verde **Code → Download ZIP** (y descomprímelo), o mejor un **Fork** si usas GitHub, para recibir después las mejoras con **Sync fork**.
+2. Doble clic en **`Preparar-entorno.bat`**. Revisa lo que ya tienes y solo instala lo que falta:
+   - **Python 3.12**: si ya lo tienes, lo usa; si no, lo instala solo para tu usuario. Tus otros Python no se tocan.
+   - **Librerías del motor**: van dentro de la carpeta del proyecto (`.venv`), con las versiones probadas, así no chocan con las de otros programas.
+   - **Node.js** (si falta), las librerías de la interfaz, la compilación y una prueba de que el programa calcula.
+3. Abre el programa con doble clic en **`Abrir-STRUCTURAL-DESIGN.vbs`**.
 
-1. **Windows 10 u 11**.
-2. **Python 3.12**: descárgalo de [python.org](https://www.python.org/downloads/). Al instalarlo, marca la casilla **"Add Python to PATH"**.
-3. **Node.js** (versión LTS): descárgalo de [nodejs.org](https://nodejs.org/).
-4. Opcional: **ETABS**, **SAP2000** y **AutoCAD**, si quieres conectar el programa con ellos.
+Después de cambiar el código de la interfaz (`desktop_app/src`), vuelve a ejecutar `Preparar-entorno.bat` para compilarla; los cambios del motor (`motor/`) se ven al volver a abrir el programa.
 
-## Instalación (solo la primera vez)
+## Módulos
 
-1. En esta página, pulsa el botón verde **Code → Download ZIP** y descomprime la carpeta.
-2. Abre la carpeta descomprimida, escribe `cmd` en la barra de direcciones y pulsa Enter. Se abre una ventana negra.
-3. Copia y pega estas líneas en esa ventana, una a la vez, y espera a que termine cada una:
+El código incluye también columnas, placas, albañilería, cimentación y losas, pero esos módulos vienen **apagados**: no aparecen en la app. Para encender uno:
 
-```
-pip install -r requirements.txt
-cd desktop_app
-npm install
-npm run build
-```
+1. Abre `desktop_app/src/lib/funciones.ts` y cambia su `false` por `true`:
 
-## Abrir el programa
+   ```ts
+   export const FUNCIONES = {
+     columnas: false,   // true para encenderlo
+     ...
+   ```
 
-Abre la ventana negra dentro de la carpeta `desktop_app`, como en el paso 2, y escribe:
+2. Vuelve a ejecutar `Preparar-entorno.bat` para compilar y abre el programa.
 
-```
-npm run electron
-```
+## Otras opciones
+
+**Tu propio instalador:** en la carpeta `desktop_app`, `npm run empaquetar` lo deja en la carpeta `instalador`.
+
+**Una forma sencilla de hacer cambios:** abre la carpeta del proyecto con [Claude Code](https://claude.com/claude-code) y pide el cambio en español («que la memoria de vigas muestre…»).
+
+## Conectar con ETABS
+
+1. Abre tu modelo en ETABS, con el análisis corrido. Ten **un solo** ETABS abierto.
+2. **Archivo → Importar de ETABS…**: asigna a cada caso de carga su uso y dale **Importar**.
+3. **Diseño → Parámetros de diseño…**: elige el sistema estructural en X y en Y.
+4. En **Diseño:** (barra superior) eliges vigas o escaleras. Las escaleras no necesitan un modelo de ETABS.
+
+Guarda tu avance con **Archivo → Guardar proyecto** (Ctrl+S).
 
 ## Unidades
 
 Luces en **m** · secciones en **cm** · f'c y fy en **kgf/cm²** · fuerzas en **tonf** · momentos en **tonf·m**.
+
+---
+
+Desarrollado por Luis Maldonado de la Torre · [structural-tech.pe](https://structural-tech.pe/) · Software libre y de código abierto.

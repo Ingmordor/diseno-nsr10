@@ -3,7 +3,7 @@
 Cortante de diseño (por combinación y dirección):
 - Muros / dual I (Art. 21.4.3): Vud = menor entre Vn = (Mni + Mns)/ln con Mn nominal
   y V2.5·S (sismo amplificado por 2.5); nunca menor que el Vu del análisis.
-- Pórticos / dual II (Art. 21.6.5.1): Vud = Vpr = 2·Mpr/ln (1.25·fy, Ø = 1) y nunca
+- Pórticos / dual II (Art. 21.6.5.1): Vud = Vpr = 2·Mpr/ln (Mpr = 1.25·Mn; criterio ACI: 1.25·fy, Ø = 1) y nunca
   menor que el Vu del análisis (o V2.5·S como mínimo, con vud_minimo_porticos).
 El cortante en X (Vx) va con el momento My, por lo que se usa el diagrama P-My.
 
@@ -95,13 +95,21 @@ def cortante_diseno(combos: list[Combinacion], direccion: str, hn: float, op: Op
                     m_capacidad) -> tuple[list[FilaCapacidad], float, float]:
     """m_capacidad(P) -> momento máximo (nominal o probable) del diagrama asociado a la dirección.
 
+    Mpr (21.6.5.1) o Mn (21.4.3): el mayor del diagrama en todo el rango de Pu de las combinaciones de la dirección
+    (incluido el punto balanceado si cae dentro), el mismo en todas las filas; Vc sigue con el Pu de cada una.
     Devuelve las filas y el Vud máximo con su Pu; la combinación que gobierna la elige `gobernante` por D/C.
     """
     filas = []
+    # Rango de Pu de las combinaciones con sismo de la dirección (la de gravedad no amplifica); sin ellas, todas
+    pus = [c.Pu for c in combos if c.direccion == direccion and c.sismica] or [c.Pu for c in combos if c.direccion == direccion]
+    Mn_rango = 0.0
+    if pus:
+        p0, p1 = min(pus), max(pus)
+        Mn_rango = max(m_capacidad(p0 + (p1 - p0) * k / 60.0) for k in range(61))
     for c in combos:
         if c.direccion != direccion:
             continue
-        Mn = m_capacidad(c.Pu)
+        Mn = Mn_rango
         Vn = 2 * Mn / hn
         Vu, V25 = abs(c.V), abs(c.V25)
         if op.sistema_en(direccion).es_porticos:

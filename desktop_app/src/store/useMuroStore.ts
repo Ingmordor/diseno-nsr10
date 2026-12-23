@@ -1,6 +1,7 @@
 import { create } from "zustand";
+import { textoNoCumple } from "./useColumnStore";
 import { backend, modoBackend } from "../api/backend";
-import { rectangulosSubseccion, seccionDeSubseccion, type SubseccionDiseno } from "../lib/subseccionMuro";
+import { rectangulosSubseccion, seccionDeSubseccion, subseccionesDe, type SubseccionDiseno } from "../lib/subseccionMuro";
 import type {
   ArmadoHorizontalMuro, BarraMuro, CargaMuro, CurvaMC, ExtraZonaMuro, MaterialesMuro, OpcionesArmadoMuro, OpcionesMuro, PanelMuro, ResultadoMuro, SeccionMuro,
   ZonaBordeMuro,
@@ -14,6 +15,8 @@ export type HerramientaMuro = "seleccion" | "barra" | "zona" | "malla" | "estrib
 export type ModoLienzoMuro = "conf" | "armado" | "corte" | "franja" | "subsec" | "despiece" | "barras" | "cad";
 /** Subsección de diseño a cortante resaltada en el modo CORTE. */
 export type SubseccionMuro = "todas" | "2" | "3";
+/** Clave del resultado de una subsección en `resultadosSub`. */
+export const claveSub = (patron: string, idSub: string) => `${patron}#${idSub}`;
 /** Filtro de direcciones en el modo FRANJA. */
 export type FiltroFranjaMuro = "todos" | "M3" | "M2" | "0" | "180" | "90" | "270" | "biaxial";
 
@@ -27,7 +30,7 @@ export const DIAM_CM: Record<string, number> = {
 
 const OPCIONES_INICIALES: OpcionesMuro = {
   hm: 15, delta_u: null, R: 6, amplificacion_min: 1.5, d_horizontal: null, s_horizontal: null,
-  d_estribo: '3/8"', norma_diagrama: "E.060", factor_desplazamiento: 1,
+  d_estribo: '3/8"', norma_diagrama: "E.060", factor_desplazamiento: 1, esfuerzo_manual: false, sigma_manual: null,
 };
 const ARMADO_INICIAL: OpcionesArmadoMuro = { d_borde: '3/4"', d_malla: '3/8"', s_malla: 20, s_borde: 15, largo_borde: null, rec_libre: 2.5, armado_h: "exterior" };
 
@@ -158,10 +161,32 @@ export function partirUbicacion(u: string): [string | null, string] {
   const i = u.indexOf(SEP_PISO);
   return i < 0 ? [null, u] : [u.slice(0, i), u.slice(i + SEP_PISO.length)];
 }
-/** «T2 · Inferior» / «Superior»: el extremo con su piso, si lo trae. `corto`: «Inf.» / «Sup.». */
-export function textoUbicacion(u: string, corto = false): string {
+/** D/C de la placa como el de columnas: el mayor de flexocompresión y cortante. */
+export const dcPlaca = (r: ResultadoMuro) => Math.max(r.resumen.dc_flexion, r.resumen.dc_corte);
+
+/** Qué falla en la placa, en el orden de la pestaña Verificaciones. */
+export function fallasPlaca(r: ResultadoMuro): string[] {
+  const f: string[] = [];
+  if (r.resumen.dc_flexion > 1 || !r.flexocompresion.cumple) f.push("flexocompresión");
+  if (r.resumen.dc_corte > 1) f.push("cortante");
+  // Como el motor (diseno.disenar): el largo de la zona y el gancho de la malla solo cuentan con bordes requeridos
+  const req = r.resumen.requiere_bordes;
+  if (req && r.bordes.planos.some((p) => p.lb_cumple === false)) f.push("elementos de borde");
+  if (r.cuantias && !r.cuantias.cumple) f.push("cuantías");
+  if (r.transversal_bordes?.some((z) => !z.cumple)) f.push("estribos de borde");
+  if (r.resumen.cumple_friccion === false) f.push("fricción");
+  if (req && r.anclaje_horizontal?.some((a) => !a.cumple)) f.push("anclaje horizontal");
+  if (r.zona_vigas?.some((z) => !z.cumple)) f.push("zona bajo vigas");
+  return f;
+}
+
+/** «Cumple» o «No cumple: cortante…», como el estado de columnas. */
+export const estadoPlaca = (r: ResultadoMuro): string => (r.resumen.cumple ? "Cumple" : textoNoCumple(fallasPlaca(r)));
+
+/** «T2 · Bottom» / «Top»: el extremo como en ETABS y columnas, con su piso si lo trae. */
+export function textoUbicacion(u: string): string {
   const [piso, ext] = partirUbicacion(u);
-  const t = /top|sup/i.test(ext) ? (corto ? "Sup." : "Superior") : /bot|inf/i.test(ext) ? (corto ? "Inf." : "Inferior") : ext;
+  const t = /top|sup/i.test(ext) ? "Top" : /bot|inf/i.test(ext) ? "Bottom" : ext;   // como columnas y ETABS
   return piso ? `${piso}${SEP_PISO}${t}` : t;
 }
 const nivelDeId = (id: string) => id.slice(0, id.indexOf("|"));
@@ -265,6 +290,44 @@ export function recortarZonas(rangos: { z: ZonaBordeMuro; p: PanelMuro; a: numbe
 }
 
 /** Regenera geométricamente los polígonos de zonas y las barras de borde y malla a partir de los parámetros de cada ZonaBorde y Panel. */
+/** Ajusta un paño dibujado a los que ya existen para que la sección sea una sola pieza sin paños repetidos:
+ *  - colineal, del mismo espesor y montado (o a tope) sobre otro → se funde con él;
+ *  - entero dentro de otro → no aporta nada;
+ *  - con un extremo dentro de otro paño no paralelo (dibujado desde su cara) → ese extremo llega al eje del otro, que
+ *    es como se unen los muros (el contorno, que es la unión, no cambia). */
+export function normalizarPano(q: PanoNuevo, paneles: PanelMuro[]):
+  { tipo: "nuevo"; pano: PanoNuevo } | { tipo: "fundir"; id: string; eje: Pick<PanelMuro, "x1" | "y1" | "x2" | "y2"> } | { tipo: "dentro"; id: string } {
+  const Lq = Math.hypot(q.x2 - q.x1, q.y2 - q.y1), ux = (q.x2 - q.x1) / Lq, uy = (q.y2 - q.y1) / Lq;
+  const pano = { ...q };
+  for (const p of paneles) {
+    const L = Math.hypot(p.x2 - p.x1, p.y2 - p.y1) || 1, vx = (p.x2 - p.x1) / L, vy = (p.y2 - p.y1) / L;
+    const s = (x: number, y: number) => (x - p.x1) * vx + (y - p.y1) * vy;        // abscisa sobre el eje de p
+    const d = (x: number, y: number) => Math.abs(-(x - p.x1) * vy + (y - p.y1) * vx);   // distancia al eje de p
+    const paralelo = Math.abs(ux * vy - uy * vx) < 1e-3;
+    if (paralelo) {
+      const a = s(q.x1, q.y1), b = s(q.x2, q.y2), [lo, hi] = [Math.min(a, b), Math.max(a, b)];
+      // Dentro: el rectángulo nuevo cabe en el de p
+      if (d(q.x1, q.y1) + q.t / 2 <= p.t / 2 + 0.5 && lo >= -0.5 && hi <= L + 0.5) return { tipo: "dentro", id: p.id };
+      // Mismo eje y espesor, montado o a tope: un solo paño
+      if (d(q.x1, q.y1) < 1 && Math.abs(p.t - q.t) < 0.5 && lo <= L + 1 && hi >= -1) {
+        const i = Math.min(0, lo), f = Math.max(L, hi);
+        return { tipo: "fundir", id: p.id, eje: { x1: p.x1 + vx * i, y1: p.y1 + vy * i, x2: p.x1 + vx * f, y2: p.y1 + vy * f } };
+      }
+      continue;
+    }
+    // Extremo dentro del concreto de p: se prolonga (o recorta) hasta el eje de p sobre su propia línea
+    for (const k of [1, 2] as const) {
+      const ex = k === 1 ? pano.x1 : pano.x2, ey = k === 1 ? pano.y1 : pano.y2;
+      const se = s(ex, ey);
+      if (d(ex, ey) > p.t / 2 + 0.5 || se < -0.5 || se > L + 0.5 || d(ex, ey) < 0.5) continue;
+      // Intersección de la línea del paño nuevo con el eje de p
+      const den = ux * vy - uy * vx, t = ((p.x1 - ex) * vy - (p.y1 - ey) * vx) / den;
+      if (k === 1) { pano.x1 = ex + ux * t; pano.y1 = ey + uy * t; } else { pano.x2 = ex + ux * t; pano.y2 = ey + uy * t; }
+    }
+  }
+  return { tipo: "nuevo", pano };
+}
+
 export function regenerarArmadoSeccion(sec: SeccionMuro): void {
   desduplicarZonas(sec);
   const libres = sec.barras.filter((b) => b.zona === "libre");
@@ -361,7 +424,7 @@ export function regenerarArmadoSeccion(sec: SeccionMuro): void {
       const nL = columnas.length - 1;
       // Filas intermedias solo en las columnas extremas, salvo que las caras queden a más de hx máx = mín(35, 2t/3):
       // entonces en todas, para que cada estribo lleve su grapa a lo largo (motor: SeccionMuro.armar)
-      const mediasTodas = 2 * oMax > 35 + 1e-6;   // caras a más de 35 cm (E.060 21.6.4.2)
+      const mediasTodas = 2 * oMax > 35 + 1e-6;   // caras a más de 35 cm (E.060 21.6.4.3)
       for (let k = 0; k <= nL; k++) {
         const s = columnas[k];
         for (let j = 0; j < filas.length; j++) {
@@ -455,21 +518,27 @@ interface EstadoMuro {
   muroActivo: string | null;
   secciones: Record<string, SeccionMuro>;
   cargas: Record<string, CargaMuro[]>;
-  fuenteCargas: Record<string, "demo" | "etabs" | "manual">;
+  fuenteCargas: Record<string, "demo" | "modelo" | "etabs" | "manual">;
   opciones: Record<string, OpcionesMuro>;
   resultados: Record<string, ResultadoMuro>;
   pendiente: Record<string, boolean>;
   errores: Record<string, string>;
   historial: Record<string, SeccionMuro[]>;
+  /** Rehacer: secciones deshechas y la sección que dejó el último deshacer (si se editó después, ya no se rehace). */
+  futuro: Record<string, { pila: SeccionMuro[]; tras: SeccionMuro }>;
   materiales: MaterialesMuro;
   armado: OpcionesArmadoMuro;
-  mc: { P: number; theta: number } | null;
+  mc: { P: number; theta: number; n?: number } | null;
   /** Pisos de una placa que comparten armado: id de cada piso → id del piso patrón (el patrón se incluye). Como los pisos
    *  típicos de columnas: el patrón se verifica con las fuerzas de todos y su sección es la de todos. */
   grupoDe: Record<string, string>;
-  /** Subsección de diseño de cada placa compuesta (alma y alas efectivas, ACI 318-19 18.10.5.2); la del patrón vale
-   *  para su grupo. Sin entrada o inactiva: se diseña la sección completa. */
-  subsecciones: Record<string, SubseccionDiseno>;
+  /** Subsecciones de cada placa compuesta (un alma y sus alas efectivas cada una), con sus cargas; las del patrón valen
+   *  para su grupo. Son análisis aparte: la sección completa se diseña siempre entera. Leer con `subseccionesDe`. */
+  subsecciones: Record<string, SubseccionDiseno[]>;
+  /** Subsección cuyo análisis se muestra en las pestañas de resultados y cargas (null: la sección completa). */
+  subActiva: string | null;
+  /** Resultado de cada subsección calculada: clave `claveSub(patrón, id)`. Se borra al cambiarla. */
+  resultadosSub: Record<string, ResultadoMuro>;
   pestana: PestanaMuro;
   herramienta: HerramientaMuro;
   modoLienzo: ModoLienzoMuro;
@@ -486,6 +555,8 @@ interface EstadoMuro {
   mensaje: string | null;
 
   seleccionar: (id: string) => Promise<void>;
+  /** Vacía todo lo del modelo (secciones, cargas, opciones, resultados, grupos, subsecciones, deshacer). */
+  reiniciar: () => void;
   /** Espesor (cm) de los paños que se dibujan. */
   espesorNuevo: number;
   setEspesorNuevo: (t: number) => void;
@@ -511,8 +582,9 @@ interface EstadoMuro {
   agruparPisos: (ids: string[]) => Promise<string>;
   /** Pisos que comparten el armado de `id` (él incluido); [id] si tiene armado propio. */
   pisosDelGrupo: (id: string) => string[];
-  /** Subsección de la placa activa (y de su grupo); deja el diseño pendiente. */
-  setSubseccionDiseno: (sub: SubseccionDiseno) => void;
+  /** Subsecciones de la placa activa (y de su grupo); borra los resultados de las que cambian. */
+  setSubsecciones: (lista: SubseccionDiseno[]) => void;
+  setSubActiva: (id: string | null) => void;
   setPestana: (p: PestanaMuro) => void;
   setHerramienta: (h: HerramientaMuro) => void;
   setModoLienzo: (m: ModoLienzoMuro) => void;
@@ -543,12 +615,15 @@ interface EstadoMuro {
   agregarBarra: (x: number, y: number) => void;
   moverBarra: (id: number, x: number, y: number) => void;
   deshacer: () => void;
+  rehacer: () => void;
+  /** Vuelve a la sección con que se abrió el muro (deshace todas las ediciones; se puede deshacer). */
+  restablecer: () => void;
   armadoAutomatico: (op?: Partial<OpcionesArmadoMuro>) => Promise<void>;
   setMateriales: (m: Partial<MaterialesMuro>) => void;
   setOpciones: (o: Partial<OpcionesMuro>) => void;
   setCargas: (c: CargaMuro[]) => void;
   leerEtabs: () => Promise<void>;
-  curvaMC: (P: number, theta: number) => Promise<CurvaMC | null>;
+  curvaMC: (P: number, theta: number, n?: number) => Promise<CurvaMC | null>;
   enviarSap: () => Promise<string>;
 }
 
@@ -567,31 +642,55 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
   const marcar = (ids: string[], v: boolean) => Object.fromEntries(ids.map((x) => [x, v]));
 
   /** Sección con armado automático y cargas de un piso que aún no está en la sesión (ETABS si su patrón las usa). */
+  /** Opciones con que se diseña: las del muro más el sismo del proyecto (R de cada dirección e irregularidad, de
+   *  Parámetros de diseño). La malla horizontal es la de cada paño: no se manda la anulación global. */
+  /** Materiales de la placa: su f'c (del material de ETABS o escrito) y el fy del proyecto. */
+  const materialesDe = (id: string | null | undefined): MaterialesMuro => {
+    const s = get(), op = id ? s.opciones[patronDe(id)] ?? s.opciones[id] : undefined;
+    const fc = op?.fc ?? (id ? s.opciones[id]?.fc : null), Ec = op?.Ec ?? (id ? s.opciones[id]?.Ec : null);
+    return { ...s.materiales, ...(fc ? { fc } : {}), ...(Ec ? { Ec } : {}) };
+  };
+
+  const opcionesDiseno = async (id: string): Promise<OpcionesMuro> => {
+    const { useBeamStore } = await import("./useBeamStore");
+    const { rDireccion } = await import("../lib/sistemaProyecto");
+    const c = useBeamStore.getState().config;
+    return { ...(get().opciones[id] ?? OPCIONES_INICIALES), d_horizontal: null, s_horizontal: null,
+             R_x: rDireccion(c, "X"), R_y: rDireccion(c, "Y"), irregular: c.irregular === true };
+  };
+
   /** Diseño inicial con las cargas (motor: proponer_muro): bordes por flexocompresión, malla por corte, estribos y grapas.
    *  Sin cargas o si el motor no puede, queda la sección como vino. */
   const propuesta = async (id: string, sec: SeccionMuro, cargas: CargaMuro[]): Promise<SeccionMuro> => {
     if (!cargas.length) return sec;
     try {
-      const op = { ...(get().opciones[id] ?? OPCIONES_INICIALES), d_horizontal: null, s_horizontal: null };
-      return (await backend.muroProponer(sec, get().materiales, cargas, op, get().armado)).seccion;
+      return (await backend.muroProponer(sec, materialesDe(id), cargas, await opcionesDiseno(id), get().armado)).seccion;
     } catch {
       return sec;
     }
   };
 
   const cargarPiso = async (id: string, etabs: boolean): Promise<void> => {
-    const r = await backend.muroSeccion(id, get().armado, null, get().materiales);
-    let sec = r.seccion, cargas = r.cargas_demo, fuente: "demo" | "etabs" = "demo";
+    const r = await backend.muroSeccion(id, get().armado, null, materialesDe(id));
+    // Las del modelo importado (fuerzas por caso del pier, combinadas con la E.060); sin ellas, las de ejemplo
+    const delModelo = r.cargas_modelo ?? [];
+    let sec = r.seccion, cargas = delModelo.length ? delModelo : r.cargas_demo, fuente: "demo" | "modelo" | "etabs" = delModelo.length ? "modelo" : "demo";
     if (etabs) {
       const c = await backend.muroCargasEtabs(id);
       if (c.cargas.length) {
         cargas = c.cargas; fuente = "etabs";
-        if (c.angulo != null && Math.abs(c.angulo - sec.angulo) > 0.5) sec = (await backend.muroSeccion(id, get().armado, c.angulo, get().materiales)).seccion;
+        if (c.angulo != null && Math.abs(c.angulo - sec.angulo) > 0.5) sec = (await backend.muroSeccion(id, get().armado, c.angulo, materialesDe(id))).seccion;
       }
     }
     set((s) => ({
       cargas: { ...s.cargas, [id]: cargas }, fuenteCargas: { ...s.fuenteCargas, [id]: fuente },
-      opciones: { ...s.opciones, [id]: s.opciones[id] ?? { ...OPCIONES_INICIALES, hm: r.hm } },
+      // El desplazamiento del tope (δu) sale del modelo: se actualiza aunque el muro ya tenga opciones guardadas
+      opciones: { ...s.opciones, [id]: { ...(s.opciones[id] ?? { ...OPCIONES_INICIALES, hm: r.hm, hu: r.hu ?? null }),
+                                         desp_x: r.desplazamiento?.x ?? null, desp_y: r.desplazamiento?.y ?? null,
+                                         z_base: r.z_base ?? 0, h_dos_pisos: r.h_dos_pisos ?? null, nivel_base: r.nivel_base ?? null,
+                                         continuo_desde_base: r.continuo_desde_base ?? true,
+                                         vigas_perpendiculares: r.vigas_perpendiculares ?? [],
+                                         fc: r.fc ?? s.opciones[id]?.fc ?? null, Ec: r.Ec ?? s.opciones[id]?.Ec ?? null } },   // el material es el del modelo de ETABS
     }));
     // Sección nueva: el armado sale de las cargas (el cortante del sismo fija la malla y los estribos)
     if (!get().secciones[id]) {
@@ -608,26 +707,70 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
   /** Cargas con que se diseña `id`: las suyas o, si comparte armado, las de todos los pisos del grupo («T2 · Bottom»). */
   const cargasDiseno = (id: string): CargaMuro[] => {
     const ids = grupo(id), s = get();
+    // Cada carga con la altura de su piso sobre la base del muro (altura crítica de la amplificación, 21.9.5.3)
+    const z = (x: string) => s.opciones[x]?.z_base ?? 0;
     return ids.length > 1
-      ? ids.flatMap((x) => (s.cargas[x] ?? []).map((c) => ({ ...c, ubicacion: `${nivelDeId(x)}${SEP_PISO}${c.ubicacion ?? "Bottom"}` })))
-      : (s.cargas[id] ?? []);
+      ? ids.flatMap((x) => (s.cargas[x] ?? []).map((c) => ({ ...c, z_base: z(x), ubicacion: `${nivelDeId(x)}${SEP_PISO}${c.ubicacion ?? "Bottom"}` })))
+      : (s.cargas[id] ?? []).map((c) => ({ ...c, z_base: z(id) }));
   };
 
-  const disenarId = async (id: string, mc?: { P: number; theta: number }): Promise<ResultadoMuro> => {
+  /** Subsección que se está mirando en `id` (la de las pestañas de resultados), si hay. */
+  const subDe = (id: string): SubseccionDiseno | undefined => {
+    const s = get();
+    return s.subActiva ? subseccionesDe(s.subsecciones[patronDe(id)]).find((q) => q.id === s.subActiva) : undefined;
+  };
+  /** Sección de una subsección de `id`, en sus ejes locales (el 2 a lo largo de su alma). */
+  const seccionSub = (id: string, sub: SubseccionDiseno): SeccionMuro | undefined => {
+    const s = get(), patron = patronDe(id), sec = s.secciones[patron] ?? s.secciones[id];
+    return sec && seccionDeSubseccion(sec, sub, (s.opciones[patron]?.hm ?? OPCIONES_INICIALES.hm) * 100, true);
+  };
+  /** Sección que se analiza en `id`: la completa o la subsección que se está mirando. Es la del M-φ y la que se envía a
+   *  SAP2000, para que coincidan. */
+  const seccionAnalisis = (id: string): SeccionMuro | undefined => {
+    const sub = subDe(id);
+    return sub ? seccionSub(id, sub) : get().secciones[patronDe(id)] ?? get().secciones[id];
+  };
+  /** Diseña las subsecciones de `id` que tienen cargas (análisis aparte: no toca la sección completa). */
+  const disenarSubs = async (id: string, mc?: { P: number; theta: number; n?: number }): Promise<void> => {
+    const s = get(), patron = patronDe(id);
+    for (const sub of subseccionesDe(s.subsecciones[patron])) {
+      const sec = seccionSub(id, sub);
+      if (!sec || !sub.cargas.length) continue;
+      const r = await backend.disenarMuro(sec, materialesDe(patron), sub.cargas, await opcionesDiseno(patron),
+        sub.id === s.subActiva ? mc : undefined);
+      set((st) => ({ resultadosSub: { ...st.resultadosSub, [claveSub(patron, sub.id)]: r } }));
+    }
+  };
+
+  const disenarId = async (id: string, mc?: { P: number; theta: number; n?: number }): Promise<ResultadoMuro> => {
     const ids = grupo(id), patron = patronDe(id);
     const etabs = get().fuenteCargas[patron] === "etabs";
-    for (const x of ids) if (!get().secciones[x] || !get().cargas[x]) await cargarPiso(x, etabs);
+    // Las cargas de ejemplo de proyectos anteriores se reemplazan por las del modelo, si el pier las trae
+    for (const x of ids) if (!get().secciones[x] || !get().cargas[x] || get().fuenteCargas[x] === "demo") await cargarPiso(x, etabs);
+    // Proyectos guardados antes de 21.9.3.5: solo las vigas perpendiculares del modelo, sin tocar cargas ni armado
+    for (const x of ids) {
+      if (esDibujada(x) || !get().opciones[x] || get().opciones[x].vigas_perpendiculares !== undefined) continue;
+      const vp = await backend.muroSeccion(x, get().armado, null, materialesDe(x)).then((r) => r.vigas_perpendiculares ?? []).catch(() => []);
+      set((st) => ({ opciones: { ...st.opciones, [x]: { ...st.opciones[x], vigas_perpendiculares: vp } } }));
+    }
     const s = get();
     const sec = s.secciones[patron];
-    // Con subsección activa, el motor diseña solo el alma y sus alas efectivas
-    const sub = s.subsecciones[patron];
-    const hw = (s.opciones[patron]?.hm ?? OPCIONES_INICIALES.hm) * 100;
-    const secDiseno = sub?.activa ? seccionDeSubseccion(sec, sub, hw) : sec;
+    const secDiseno = sec;      // siempre la sección completa: las subsecciones son análisis aparte
     // Los pisos del grupo llevan la sección del patrón
     if (ids.length > 1) set((st) => ({ secciones: { ...st.secciones, ...Object.fromEntries(ids.filter((x) => x !== patron).map((x) => [x, clonar(sec)])) } }));
     const cargas = cargasDiseno(id);
-    // La malla horizontal es la de cada paño: no se manda la anulación global (proyectos anteriores la traían)
-    const r = await backend.disenarMuro(secDiseno, s.materiales, cargas, { ...(s.opciones[patron] ?? OPCIONES_INICIALES), d_horizontal: null, s_horizontal: null }, mc);
+    // Piso alto: el χ de cada combinación y la altura crítica son los de la base del muro (diseñada primero si falta)
+    const op = await opcionesDiseno(patron);
+    const base = op.nivel_base ? `${op.nivel_base}|${id.split("|").slice(1).join("|")}` : null;
+    const alto = ids.some((x) => (get().opciones[x]?.z_base ?? 0) > 0);
+    if (base && alto && !ids.includes(base)) {
+      const rb = get().resultados[base] && !get().pendiente[base] ? get().resultados[base] : await disenarId(base).catch(() => undefined);
+      if (rb) {
+        op.chi_base = Object.fromEntries(Object.entries(rb.corte).map(([e, c]) => [e, c.chi ?? {}]));
+        op.h_critica = Object.fromEntries(Object.entries(rb.corte).map(([e, c]) => [e, c.h_critica ?? 0]));
+      }
+    }
+    const r = await backend.disenarMuro(secDiseno, materialesDe(patron), cargas, op, mc);
     set((st) => ({
       resultados: { ...st.resultados, ...Object.fromEntries(ids.map((x) => [x, r])) }, pendiente: { ...st.pendiente, ...marcar(ids, false) },
       errores: { ...st.errores, ...Object.fromEntries(ids.map((x) => [x, ""])) },
@@ -695,9 +838,16 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     }));
   };
 
-  return {
+  // Lo propio de un modelo: al importar otro o abrir un proyecto se vacía (los ids «nivel|pier» se repiten entre modelos)
+  const DEL_MODELO = {
     muroActivo: null, secciones: {}, cargas: {}, fuenteCargas: {}, opciones: {}, resultados: {}, pendiente: {}, errores: {},
-    historial: {}, materiales: { fc: 210, fy: 4200 }, armado: ARMADO_INICIAL, mc: null, grupoDe: {}, subsecciones: {}, pestana: "pm",
+    historial: {}, futuro: {}, materiales: { fc: 210, fy: 4200 }, armado: ARMADO_INICIAL, mc: null, grupoDe: {}, subsecciones: {},
+    subActiva: null, resultadosSub: {}, barraSel: [], zonaSel: null, panelSel: null, verificarZona: false, mensaje: null,
+  } satisfies Partial<EstadoMuro>;
+
+  return {
+    ...DEL_MODELO, pestana: "pm",
+    reiniciar: () => set({ ...DEL_MODELO }),
     herramienta: "seleccion", modoLienzo: "conf",
     filtroFranja: "todos", subseccion: "todas", tipoFranja: "c", dBarraNueva: '5/8"', barraSel: [], zonaSel: null, panelSel: null,
     verificarZona: false, ocupado: false, mensaje: null,
@@ -709,27 +859,14 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       const usados = new Set(Object.keys(get().secciones));
       let n = 1;
       while (usados.has(`${NIVEL_DIBUJO}|S${n}`)) n++;
-      const id = `${NIVEL_DIBUJO}|S${n}`, t = get().espesorNuevo;
-      let sec: SeccionMuro = {
-        nombre: `S${n}`, angulo: 0, origen: [0, 0], poligonos: [], zonas: [], barras: [],
-        paneles: [{ id: "P1", x1: -100, y1: 0, x2: 100, y2: 0, t, d_malla_v: '3/8"', s_malla_v: 20, d_malla_h: '3/8"', s_malla_h: 20, cortinas: 2, eje_corte: "auto", armado_h: get().armado.armado_h ?? "exterior" }],
-      };
-      set({ ocupado: true });
-      try {
-        if (modoBackend() === "electron") {
-          sec = (await backend.muroSeccionLibre(sec.paneles.map((p) => ({ id: p.id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, t: p.t })), get().armado, get().materiales, sec.nombre)).seccion;
-        } else {
-          sec = await rehacerGeometria(sec);
-        }
-      } catch (e) {
-        set({ ocupado: false, mensaje: e instanceof Error ? e.message : String(e) });
-        return "";
-      }
+      const id = `${NIVEL_DIBUJO}|S${n}`;
+      // Una sección nueva empieza vacía: el usuario dibuja sus paños desde cero
+      const sec: SeccionMuro = { nombre: `S${n}`, angulo: 0, origen: [0, 0], poligonos: [], zonas: [], barras: [], paneles: [] };
       set((s) => ({
         muroActivo: id, secciones: { ...s.secciones, [id]: sec }, cargas: { ...s.cargas, [id]: [] }, fuenteCargas: { ...s.fuenteCargas, [id]: "manual" },
         opciones: { ...s.opciones, [id]: { ...OPCIONES_INICIALES } }, pendiente: { ...s.pendiente, [id]: true }, errores: { ...s.errores, [id]: "" },
         ocupado: false, herramienta: "linea", modoLienzo: "conf", barraSel: [], zonaSel: null, panelSel: null, mc: null,
-        mensaje: `Sección ${sec.nombre}: dibuje sus paños con líneas o rectángulos; luego defina bordes, alma y armado. Las cargas se ingresan en la pestaña Cargas.`,
+        mensaje: `Sección ${sec.nombre}: dibuje sus paños con líneas o rectángulos.`,
       }));
       return id;
     },
@@ -750,8 +887,20 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       return id;
     },
 
-    agregarPanel: async (q) => {
-      if (Math.hypot(q.x2 - q.x1, q.y2 - q.y1) < 5) return [0, 0];
+    agregarPanel: async (q0) => {
+      if (Math.hypot(q0.x2 - q0.x1, q0.y2 - q0.y1) < 5) return [0, 0];
+      const id = get().muroActivo;
+      const sec = id ? get().secciones[id] : undefined;
+      const norm = normalizarPano(q0, sec?.paneles ?? []);
+      if (norm.tipo === "dentro") { set({ mensaje: `El paño cae dentro de ${norm.id}: no cambia la sección.` }); return [0, 0]; }
+      if (norm.tipo === "fundir") {
+        // Colineal con otro del mismo espesor que lo toca o se monta: un solo paño más largo
+        return editarGeometria((s) => {
+          const p = s.paneles.find((x) => x.id === norm.id);
+          if (p) Object.assign(p, norm.eje);
+        });
+      }
+      const q = norm.pano;
       return editarGeometria((s) => {
         const usados = new Set(s.paneles.map((p) => p.id));
         let n = s.paneles.length + 1;
@@ -782,9 +931,9 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     },
 
     seleccionar: async (id) => {
-      set({ muroActivo: id, barraSel: [], zonaSel: null, panelSel: null, verificarZona: false, mc: null });
+      set({ muroActivo: id, barraSel: [], zonaSel: null, panelSel: null, verificarZona: false, mc: null, subActiva: null });
       if (modoBackend() !== "electron") {
-        set((s) => ({ errores: { ...s.errores, [id]: "El diseño de muros requiere la app de escritorio (motor Python)." } }));
+        set((s) => ({ errores: { ...s.errores, [id]: "El diseño de placas requiere la app de escritorio (motor Python)." } }));
         return;
       }
       if (get().secciones[id]) {
@@ -793,15 +942,10 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       }
       set({ ocupado: true });
       try {
-        const r = await backend.muroSeccion(id, get().armado, null, get().materiales);
-        set((s) => ({
-          cargas: { ...s.cargas, [id]: r.cargas_demo },
-          fuenteCargas: { ...s.fuenteCargas, [id]: "demo" }, opciones: { ...s.opciones, [id]: { ...OPCIONES_INICIALES, hm: r.hm } },
-          errores: { ...s.errores, [id]: "" },
-        }));
-        // Armado inicial con las cargas: bordes, malla por corte, estribos y grapas (no solo los mínimos)
-        const sec = await propuesta(id, r.seccion, r.cargas_demo);
-        set((s) => ({ secciones: { ...s.secciones, [id]: sec } }));
+        // Como «Diseñar todas»: las cargas del modelo (las del pier que el usuario definió en ETABS) y, solo si no las
+        // trae, las de ejemplo; el armado inicial se propone con esas cargas
+        await cargarPiso(id, false);
+        set((s) => ({ errores: { ...s.errores, [id]: "" } }));
       } catch (e) {
         set((s) => ({ ocupado: false, errores: { ...s.errores, [id]: e instanceof Error ? e.message : String(e) } }));
         return;
@@ -811,7 +955,7 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     },
 
     disenarPisos: async (ids) => {
-      if (modoBackend() !== "electron") return "El diseño de muros requiere la app de escritorio (motor Python).";
+      if (modoBackend() !== "electron") return "El diseño de placas requiere la app de escritorio (motor Python).";
       let hechos = 0;
       const fallas: string[] = [];
       set({ ocupado: true });
@@ -831,7 +975,7 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     },
 
     disenarTodas: async () => {
-      if (modoBackend() !== "electron") return "El diseño de muros requiere la app de escritorio (motor Python).";
+      if (modoBackend() !== "electron") return "El diseño de placas requiere la app de escritorio (motor Python).";
       const lista = await backend.murosLista();
       set({ ocupado: true });
       try {
@@ -844,15 +988,19 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
 
     pisosDelGrupo: (id) => grupo(id),
 
-    setSubseccionDiseno: (sub) => set((s) => {
+    setSubsecciones: (lista) => set((s) => {
       const id = s.muroActivo;
       if (!id) return {};
-      const ids = grupo(id);
+      const patron = patronDe(id), antes = subseccionesDe(s.subsecciones[patron]);
+      // Solo pierden su resultado las que cambiaron (o ya no están)
+      const resultadosSub = { ...s.resultadosSub };
+      antes.forEach((a) => { if (JSON.stringify(lista.find((q) => q.id === a.id)) !== JSON.stringify(a)) delete resultadosSub[claveSub(patron, a.id)]; });
       return {
-        subsecciones: { ...s.subsecciones, ...Object.fromEntries(ids.map((x) => [x, sub])) },
-        pendiente: { ...s.pendiente, ...marcar(ids, true) },
+        subsecciones: { ...s.subsecciones, ...Object.fromEntries(grupo(id).map((x) => [x, lista])) }, resultadosSub,
+        subActiva: lista.some((q) => q.id === s.subActiva) ? s.subActiva : null,
       };
     }),
+    setSubActiva: (subActiva) => set({ subActiva, mc: null }),
 
     agruparPisos: async (marcados) => {
       const A = get().muroActivo;
@@ -874,7 +1022,7 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       set({ ocupado: true });
       try {
         const r = await disenarId(A, get().mc ?? undefined);
-        set({ ocupado: false, mc: { P: r.momento_curvatura.P, theta: r.momento_curvatura.theta } });
+        set((s) => ({ ocupado: false, mc: { P: r.momento_curvatura.P, theta: r.momento_curvatura.theta, n: s.mc?.n } }));
         const nv = (ids: string[]) => ids.map(nivelDeId).join(", ");
         return lista.length > 1
           ? `${nv(lista)}: mismo armado que ${nivelDeId(A)} (patrón), verificado con las fuerzas de los ${lista.length} pisos · D/C ${r.resumen.dc_flexion.toFixed(2)}.`
@@ -891,8 +1039,11 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       if (!id || !secciones[id]) return;
       set({ ocupado: true });
       try {
-        const r = await disenarId(id, mc ?? undefined);
-        set({ ocupado: false, mc: { P: r.momento_curvatura.P, theta: r.momento_curvatura.theta } });
+        const enSub = !!get().subActiva;                   // el M-φ pedido es del análisis que se está mirando
+        const r = await disenarId(id, enSub ? undefined : mc ?? undefined);
+        await disenarSubs(id, enSub ? mc ?? undefined : undefined);
+        const rv = enSub ? get().resultadosSub[claveSub(patronDe(id), get().subActiva ?? "")] ?? r : r;
+        set((s) => ({ ocupado: false, mc: { P: rv.momento_curvatura.P, theta: rv.momento_curvatura.theta, n: s.mc?.n } }));
       } catch (e) {
         set((s) => ({ ocupado: false, errores: { ...s.errores, [id]: e instanceof Error ? e.message : String(e) } }));
       }
@@ -1029,7 +1180,7 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       if (!id) return;
       set({ ocupado: true });
       try {
-        const r = await backend.muroSeccion(id, get().armado, angulo, get().materiales);
+        const r = await backend.muroSeccion(id, get().armado, angulo, materialesDe(id));
         const previa = get().secciones[id];
         set((s) => ({
           secciones: { ...s.secciones, ...enGrupo(id, r.seccion) }, ocupado: false, barraSel: [], zonaSel: null, panelSel: null,
@@ -1049,8 +1200,35 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       const id = get().muroActivo;
       const h = id ? get().historial[id] : undefined;
       if (!id || !h?.length) return;
+      set((s) => {
+        const actual = s.secciones[id], previa = h[h.length - 1], f = s.futuro[id];
+        const pila = f && f.tras === actual ? [...f.pila, actual] : [actual];
+        return {
+          secciones: { ...s.secciones, ...enGrupo(id, previa) }, historial: { ...s.historial, [id]: h.slice(0, -1) },
+          futuro: { ...s.futuro, [id]: { pila, tras: previa } },
+          pendiente: { ...s.pendiente, ...marcar(grupo(id), true) }, barraSel: [], zonaSel: null, panelSel: null,
+        };
+      });
+    },
+    rehacer: () => {
+      const id = get().muroActivo;
+      const f = id ? get().futuro[id] : undefined;
+      if (!id || !f?.pila.length || get().secciones[id] !== f.tras) return;
+      set((s) => {
+        const actual = s.secciones[id], sig = f.pila[f.pila.length - 1];
+        return {
+          secciones: { ...s.secciones, ...enGrupo(id, sig) }, historial: { ...s.historial, [id]: [...(s.historial[id] ?? []), actual].slice(-50) },
+          futuro: { ...s.futuro, [id]: { pila: f.pila.slice(0, -1), tras: sig } },
+          pendiente: { ...s.pendiente, ...marcar(grupo(id), true) }, barraSel: [], zonaSel: null, panelSel: null,
+        };
+      });
+    },
+    restablecer: () => {
+      const id = get().muroActivo;
+      const h = id ? get().historial[id] : undefined;
+      if (!id || !h?.length) return;
       set((s) => ({
-        secciones: { ...s.secciones, ...enGrupo(id, h[h.length - 1]) }, historial: { ...s.historial, [id]: h.slice(0, -1) },
+        secciones: { ...s.secciones, ...enGrupo(id, h[0]) }, historial: { ...s.historial, [id]: [...h, s.secciones[id]].slice(-50) },
         pendiente: { ...s.pendiente, ...marcar(grupo(id), true) }, barraSel: [], zonaSel: null, panelSel: null,
       }));
     },
@@ -1066,10 +1244,10 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
         const previa = get().secciones[id];
         const cargas = cargasDiseno(id), patron = patronDe(id);
         const r = previa && cargas.length
-          ? await backend.muroProponer(previa, get().materiales, cargas, { ...(get().opciones[patron] ?? OPCIONES_INICIALES), d_horizontal: null, s_horizontal: null }, armado)
+          ? await backend.muroProponer(previa, materialesDe(id), cargas, { ...(get().opciones[patron] ?? OPCIONES_INICIALES), d_horizontal: null, s_horizontal: null }, armado)
           : esDibujada(id) && previa
-          ? await backend.muroSeccionLibre(previa.paneles.map((p) => ({ id: p.id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, t: p.t })), armado, get().materiales, previa.nombre)
-          : await backend.muroSeccion(id, armado, null, get().materiales);
+          ? await backend.muroSeccionLibre(previa.paneles.map((p) => ({ id: p.id, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, t: p.t })), armado, materialesDe(id), previa.nombre)
+          : await backend.muroSeccion(id, armado, null, materialesDe(id));
         set((s) => ({
           secciones: { ...s.secciones, ...enGrupo(id, r.seccion) }, ocupado: false, barraSel: [], zonaSel: null, panelSel: null,
           historial: previa ? { ...s.historial, [id]: [...(s.historial[id] ?? []), previa] } : s.historial,
@@ -1080,7 +1258,14 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       }
     },
 
-    setMateriales: (m) => set((s) => ({ materiales: { ...s.materiales, ...m }, pendiente: s.muroActivo ? { ...s.pendiente, ...marcar(grupo(s.muroActivo), true) } : s.pendiente })),
+    // f'c es de cada placa (su grupo de pisos queda pendiente); fy es del proyecto: todas quedan pendientes
+    setMateriales: (m) => set((s) => {
+      const id = s.muroActivo, g = id ? grupo(id) : [];
+      const opciones = m.fc != null && id ? { ...s.opciones, ...Object.fromEntries(g.map((x) => [x, { ...(s.opciones[x] ?? OPCIONES_INICIALES), fc: m.fc }])) } : s.opciones;
+      const materiales = m.fy != null ? { ...s.materiales, fy: m.fy } : s.materiales;
+      const pend = m.fy != null ? Object.keys(s.resultados) : g;
+      return { opciones, materiales, pendiente: { ...s.pendiente, ...marcar(pend, true) } };
+    }),
     // Las opciones del diseño son las del patrón: se cambian en todos los pisos del grupo
     setOpciones: (o) => set((s) => {
       const id = s.muroActivo;
@@ -1095,6 +1280,12 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     setCargas: (c) => set((s) => {
       const id = s.muroActivo;
       if (!id) return {};
+      if (s.subActiva) {                                   // cargas propias de la subsección que se está mirando
+        const patron = patronDe(id), lista = subseccionesDe(s.subsecciones[patron]).map((q) => (q.id === s.subActiva ? { ...q, cargas: c } : q));
+        const resultadosSub = { ...s.resultadosSub };
+        delete resultadosSub[claveSub(patron, s.subActiva)];
+        return { subsecciones: { ...s.subsecciones, ...Object.fromEntries(grupo(id).map((x) => [x, lista])) }, resultadosSub };
+      }
       return { cargas: { ...s.cargas, [id]: c }, fuenteCargas: { ...s.fuenteCargas, [id]: "manual" }, pendiente: { ...s.pendiente, ...marcar(grupo(id), true) } };
     }),
 
@@ -1104,11 +1295,11 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       set({ ocupado: true });
       try {
         const r = await backend.muroCargasEtabs(id);
-        if (!r.cargas.length) throw new Error("ETABS no devolvió fuerzas para este pier (¿modelo analizado y pier asignado?).");
+        if (!r.cargas.length) throw new Error("ETABS no devolvió fuerzas por caso para este pier (¿modelo analizado y pier asignado?).");
         const sec = get().secciones[id];
         const giro = r.angulo != null && sec ? (((r.angulo - sec.angulo) % 360) + 360) % 360 : 0;
         if (sec && r.angulo != null && Math.min(giro, 360 - giro) > 0.5) {
-          const nueva = await backend.muroSeccion(id, get().armado, r.angulo, get().materiales);
+          const nueva = await backend.muroSeccion(id, get().armado, r.angulo, materialesDe(id));
           set((s) => ({ secciones: { ...s.secciones, ...enGrupo(id, nueva.seccion) }, historial: { ...s.historial, [id]: [...(s.historial[id] ?? []), sec] } }));
         }
         // Los demás pisos del grupo también se verifican con sus fuerzas de ETABS
@@ -1129,12 +1320,19 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
       }
     },
 
-    curvaMC: async (P, theta) => {
-      const { muroActivo: id, secciones, materiales } = get();
-      if (!id || !secciones[id]) return null;
-      set({ ocupado: true, mc: { P, theta } });
+    curvaMC: async (P, theta, n) => {
+      const id = get().muroActivo, materiales = materialesDe(id);
+      const sec = id ? seccionAnalisis(id) : undefined;
+      if (!id || !sec) return null;
+      set({ ocupado: true, mc: { P, theta, n } });
       try {
-        const c = await backend.muroCurvaMC(secciones[id], materiales, P, theta);
+        const c = await backend.muroCurvaMC(sec, materiales, P, theta, n);
+        const sub = subDe(id);
+        if (sub) {                                         // la curva de la subsección que se está mirando
+          const k = claveSub(patronDe(id), sub.id);
+          set((s) => ({ ocupado: false, resultadosSub: s.resultadosSub[k] ? { ...s.resultadosSub, [k]: { ...s.resultadosSub[k], momento_curvatura: c } } : s.resultadosSub }));
+          return c;
+        }
         set((s) => {
           const r = s.resultados[id];
           return { ocupado: false, resultados: r ? { ...s.resultados, ...Object.fromEntries(grupo(id).map((x) => [x, { ...r, momento_curvatura: c }])) } : s.resultados };
@@ -1147,12 +1345,13 @@ export const useMuroStore = create<EstadoMuro>((set, get) => {
     },
 
     enviarSap: async () => {
-      const { muroActivo: id, secciones, materiales } = get();
-      if (!id || !secciones[id]) return "Sin sección.";
+      const { muroActivo: id, secciones } = get(), materiales = materialesDe(id);
+      const sec = id ? seccionAnalisis(id) : undefined;    // la que se está mirando (la completa o una subsección)
+      if (!id || !secciones[id] || !sec) return "Sin sección.";
       set({ ocupado: true });
       try {
-        const nombre = esDibujada(id) ? secciones[id].nombre : id.replace("|", "_");
-        const r = await backend.muroEnviarSap(secciones[id], materiales, nombre);
+        const nombre = (esDibujada(id) ? secciones[id].nombre : id.replace("|", "_")) + (get().subActiva ? `_${get().subActiva}` : "");
+        const r = await backend.muroEnviarSap(sec, materiales, nombre);
         set({ ocupado: false });
         return `Sección «${r.seccion}» en SAP2000 (${r.modelo}): ${r.barras} barras${r.fallas ? `, ${r.fallas} no se pudieron crear` : ""}.`;
       } catch (e) {

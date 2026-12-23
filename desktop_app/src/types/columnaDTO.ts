@@ -13,7 +13,10 @@ export interface ConfiguracionColumnas {
   estribo: string;
   rho_inicial: number;
   criterio_dc: "RADIAL" | "P_CONSTANTE" | "BRESLER";
+  /** Ø del diagrama P-M: E.060 (9.3.2.2). ACI318 es un criterio ACI, aún no disponible. */
   norma_diagrama: "ACI318" | "E060";
+  /** Criterio ACI: Mpr con fs = 1.25·fy y Ø = 1 (E.060 21.6.5.1: Mpr = 1.25·Mn). */
+  mpr_por_fy?: boolean;
   empalme: boolean;
   confinar_toda: boolean;
   compartir_armado: "no" | "etiqueta" | "tramos";
@@ -28,6 +31,8 @@ export interface ConfiguracionColumnas {
    */
   pisos_tipicos_columna?: Record<string, string[][]>;
   h_viga_defecto: number;
+  /** Cuantía máxima recomendada (práctica, 4 %; la norma admite 6 %): solo un aviso ámbar en el ρ de la sección. */
+  rho_max_recomendada?: number;
   /** cm, redondeo hacia abajo de So y S. */
   paso_estribos?: number;
 }
@@ -101,9 +106,17 @@ export interface ResultadoColumna {
     tramos: [number, number][]; articulo: string; articulo_So: string; articulo_S: string;
     terminos_Lo: Record<string, number>; terminos_So: Record<string, number>; terminos_S: Record<string, number>;
     posiciones: number[]; posiciones_nudo: number[]; empalme: [number, number] | null; editado?: boolean;
+    /** Pórticos (21.7.3): el nudo lleva todo el juego; nudo_confinado: vigas en las cuatro caras (21.7.3.2). */
+    nudo_completo?: boolean; nudo_confinado?: boolean;
+    /** Dos sistemas distintos en X e Y: separaciones de cada dirección con las reglas de su sistema (y su cortante);
+     *  rige la menor. Vacío con un solo sistema. */
+    por_direccion?: Partial<Record<"X" | "Y", { sistema: SistemaColumna; Lo: number; So: number; S: number; s_nudo: number; articulo_So: string; articulo_S: string }>>;
+    /** Sistema del que sale el So y el S finales (solo con dos sistemas). */
+    sistema_So?: SistemaColumna | ""; sistema_S?: SistemaColumna | "";
   };
-  ash: { direccion: string; rol?: string; s: number; bc: number; Ash1: number; Ash2: number; Ash: number; exigido: boolean; estado: string }[];
-  nudo: { direccion: string; s: number; b: number; Av_min: number; Av: number; estado: string }[];
+  ash: { direccion: string; rol?: string; s: number; bc: number; Ash1: number; Ash2: number; Ash: number; exigido: boolean; exento_21_3?: boolean; estado: string }[];
+  /** Pórticos: Ash requerido y colocado (21.7.3); muros: Av mín y Av de los estribos perimetrales (11.11.2). */
+  nudo: { direccion: string; s: number; b: number; Av_min: number; Av: number; articulo?: string; estado: string }[];
   empalme: { diametro: string; ld: number; Ls: number; T?: number | null; zona: [number, number]; tramo: [number, number]; confinado: boolean; cabe: boolean } | null;
   separacion: { s_libre_min: number; requerido: number; cumple: boolean };
   despiece: { marca: string; tipo: string; db: number; diametro: string; por_seccion: number; juegos: number; largo: number }[];
@@ -176,6 +189,8 @@ export interface ResumenColumna {
   id: string; label: string; nivel: string; cumple: boolean; dc_max: number; dc_flexion: number; dc_corte: number;
   estado_global?: EstadoGlobalColumna; falta_transversal?: string[]; fallan?: string[]; completo?: boolean;
   texto_acero: string; designacion: string; estribos: string; rho: number; grupo_armado: string; extremo: string;
+  /** Estribos cerrados y grapas de un juego, para el rótulo «3□+1◁Ø3/8":…» (faltan en resúmenes antiguos). */
+  n_estribos?: number; n_grapas?: number;
 }
 
 /** Refuerzo de una columna para la vista 3D y el IFC (cm en ejes locales; cotas desde la losa inferior). */
@@ -183,7 +198,8 @@ export interface Armado3DColumna {
   id: string; label: string; nivel: string; x: number; y: number; angulo: number; hn: number; h_viga: number; cumple: boolean;
   barras: [number, number, number][];
   piezas: { db: number; cerrada: boolean; tipo: string; puntos: [number, number][] }[];
-  perimetrales: number[];
+  /** Piezas que van en el nudo: todas en pórticos, las perimetrales en muros. */
+  piezas_nudo: number[];
   posiciones: number[]; posiciones_nudo: number[]; zuncho: boolean; So: number;
 }
 

@@ -16,8 +16,9 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from .core.suspension import CargaSuspension, disenar_suspension
 from .core.viga_continua import VigaContinua
-from .etabs.schemas import ConfiguracionArmado, VigaContinuaInputDTO
+from .etabs.schemas import ConfiguracionArmado, EdificioDTO, VigaContinuaInputDTO, VigaEdificioDTO
 from .export.json_exporter import ExportadorJSONVigaContinua
 
 EntradaViga = Union[VigaContinuaInputDTO, Dict[str, Any]]
@@ -148,3 +149,146 @@ def disenar_viga_continua(input_dto: EntradaViga,
     payload["autocad"] = (generar_plano_autocad(payload, punto=punto_insercion) if generar_autocad
                           else {"generado": False, "mensaje": "Generación de plano desactivada (generar_autocad=False)."})
     return payload
+
+
+def _en_poligono(x: float, y: float, pol: List[List[float]]) -> bool:
+    """Punto dentro de un polígono en planta (rayo horizontal)."""
+    dentro = False
+    for (x1, y1), (x2, y2) in zip(pol, pol[1:] + pol[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            dentro = not dentro
+    return dentro
+
+
+def agregar_losas(payload: Dict[str, Any], edificio: EdificioDTO, viga: VigaEdificioDTO) -> None:
+    """
+    Espesor real de la losa a cada lado de cada tramo (m; 0 sin losa: viga de borde), para dibujar sus secciones en T o en
+    L como se construyen: «losa_izq» y «losa_der» en cada sección transversal, mirando del inicio de la viga a su fin
+    (izquierda = a la izquierda del sentido de avance en planta). Se mira a 15 cm de cada cara, al centro del tramo, en
+    las losas del nivel de la viga (no en descansos ni rampas, que tienen cota propia). Sin losas en el nivel no se
+    agrega nada: las secciones siguen con la losa representativa.
+    """
+    losas = [lo for lo in edificio.losas if lo.nivel == viga.nivel and not lo.z and len(lo.poligono) >= 3]
+    largo = ((viga.x2 - viga.x1) ** 2 + (viga.y2 - viga.y1) ** 2) ** 0.5
+    if not losas or largo < 1.0e-6:
+        return
+    ux, uy = (viga.x2 - viga.x1) / largo, (viga.y2 - viga.y1) / largo
+    espesor = lambda lo: lo.h if lo.tipo == "aligerada" and lo.h > 0.0 else lo.espesor  # noqa: E731
+    por_tramo: Dict[int, Tuple[float, float]] = {}
+    for t in payload.get("tramos_render", []):
+        s = 0.5 * (t["x_inicio"] + t["x_fin"])
+        d = t["b_cm"] / 200.0 + 0.15
+        lados = []
+        for signo in (1.0, -1.0):                   # izquierda (+90° del avance), derecha
+            px, py = viga.x1 + ux * s - signo * uy * d, viga.y1 + uy * s + signo * ux * d
+            lados.append(max((espesor(lo) for lo in losas if _en_poligono(px, py, lo.poligono)), default=0.0))
+        por_tramo[t["tramo_idx"]] = (round(lados[0], 3), round(lados[1], 3))
+    for sec in payload.get("secciones_transversales", []):
+        if sec["tramo_idx"] in por_tramo:
+            sec["losa_izq"], sec["losa_der"] = por_tramo[sec["tramo_idx"]]
+
+
+def cargas_suspension(edificio: EdificioDTO, viga: VigaEdificioDTO) -> List[CargaSuspension]:
+    """
+    Vigas del mismo nivel que se apoyan en esta (sus apoyos «viga» caen sobre su eje, dentro de un tramo): abscisa de sus
+    caras a lo largo de esta viga (m, desde la cara exterior de su primer apoyo), su peralte y el |Vu| de la envolvente en
+    la cara de encuentro, por la cara de esta viga a la que llega cada tramo. Las que llegan en la misma abscisa (una
+    secundaria continua o dos enfrentadas) se juntan.
+    """
+    largo = ((viga.x2 - viga.x1) ** 2 + (viga.y2 - viga.y1) ** 2) ** 0.5
+    if largo < 1.0e-6:
+        return []
+    ux, uy = (viga.x2 - viga.x1) / largo, (viga.y2 - viga.y1) / largo
+    s_de = lambda x, y: (x - viga.x1) * ux + (y - viga.y1) * uy      # noqa: E731
+    n_de = lambda x, y: -(x - viga.x1) * uy + (y - viga.y1) * ux     # noqa: E731
+    holgura = viga.b / 200.0 + 0.15
+    cargas: List[CargaSuspension] = []
+    for o in edificio.vigas:
+        if o.id_viga == viga.id_viga or o.nivel != viga.nivel:
+            continue
+        Lo = ((o.x2 - o.x1) ** 2 + (o.y2 - o.y1) ** 2) ** 0.5
+        if Lo < 1.0e-6:
+            continue
+        vx, vy = (o.x2 - o.x1) / Lo, (o.y2 - o.y1) / Lo
+        seno = abs(vx * uy - vy * ux)
+        if seno < 0.5:
+            continue
+        x = 0.0
+        dto = o.viga
+        for k, a in enumerate(dto.apoyos):
+            xc = x + a.dimension_paralela / 2.0
+            x += a.dimension_paralela
+            if a.tipo == "viga":
+                px, py = o.x1 + vx * xc, o.y1 + vy * xc
+                s = s_de(px, py)
+                if abs(n_de(px, py)) <= holgura and 0.0 <= s <= largo:
+                    for kt, cara_o in ((k - 1, "der"), (k, "izq")):        # tramo que llega por cada lado del apoyo
+                        if not 0 <= kt < len(dto.tramos):
+                            continue
+                        t = dto.tramos[kt]
+                        i = -1 if cara_o == "der" else 0
+                        Vu = max(abs(t.Vmax[i]), abs(t.Vmin[i])) if t.Vmax else 0.0
+                        paso = -0.5 if cara_o == "der" else 0.5            # un punto del tramo, junto al apoyo
+                        lado = "izq" if n_de(o.x1 + vx * (xc + paso), o.y1 + vy * (xc + paso)) > 0 else "der"
+                        ancho = t.b / 100.0 / seno
+                        c = next((q for q in cargas if abs(0.5 * (q.x_inicio + q.x_fin) - s) < 0.05), None)
+                        if c is None:
+                            c = CargaSuspension(s - ancho / 2.0, s + ancho / 2.0, t.h)
+                            cargas.append(c)
+                        c.x_inicio, c.x_fin = min(c.x_inicio, s - ancho / 2.0), max(c.x_fin, s + ancho / 2.0)
+                        c.hs = max(c.hs, t.h)
+                        c.Vu_caras[lado] = max(c.Vu_caras.get(lado, 0.0), Vu)
+                        if o.label not in c.nombres:
+                            c.nombres.append(o.label)
+            if k < len(dto.tramos):
+                x += dto.tramos[k].L_n
+    return sorted(cargas, key=lambda q: q.x_inicio)
+
+
+def agregar_suspension(payload: Dict[str, Any], edificio: EdificioDTO, vigas: List[VigaEdificioDTO]) -> None:
+    """
+    Refuerzo de suspensión (E.060 11.5.8, motor/core/suspension.py) donde se apoyan otras vigas en esta: «suspensiones»
+    del payload, con sus estribos adicionales a cada lado de la secundaria y su rótulo. En un grupo de pórticos típicos,
+    la mayor de cada abscisa.
+    """
+    cargas: List[CargaSuspension] = []
+    for v in vigas:
+        for c in cargas_suspension(edificio, v):
+            q = next((q for q in cargas if abs(q.x_inicio - c.x_inicio) < 0.05 and abs(q.x_fin - c.x_fin) < 0.05), None)
+            if q is None:
+                cargas.append(c)
+                continue
+            q.hs = max(q.hs, c.hs)
+            for lado, Vu in c.Vu_caras.items():
+                q.Vu_caras[lado] = max(q.Vu_caras.get(lado, 0.0), Vu)
+    tramos, estribos = payload.get("tramos_render") or [], payload.get("estribos_render") or []
+    salida: List[Dict[str, Any]] = []
+    for c in cargas:
+        k = next((t["tramo_idx"] for t in tramos if t["x_inicio"] + 1.0e-6 < c.x_inicio and c.x_fin < t["x_fin"] - 1.0e-6), None)
+        e = next((q for q in estribos if q["tramo_idx"] == k), None)
+        if k is None or e is None:
+            continue    # cae sobre un apoyo de esta viga (columna o placa): no hay suspensión
+        r = disenar_suspension(c, float(tramos[k]["h_cm"]), float(vigas[0].viga.tramos[k].fy), e["diametro"], k, e["y_inferior"], e["y_superior"])
+        if r["n_por_lado"]:
+            salida.append(r)
+    payload["suspensiones"] = salida
+
+
+def resumen_portico(dto: EntradaViga, config: ConfiguracionArmado) -> Dict[str, Any]:
+    """Fila de «Diseñar todo» de un pórtico: aprobado, verificaciones que fallan y corridas (sin el detallado).
+
+    Vive aquí, y no en el servidor IPC, para que los procesos de trabajo la importen sin cargar todo el servidor.
+    """
+    try:
+        pl = disenar_viga_continua(dto, config=config, incluir_detallado=False)
+        rv = pl["resumen_diseno"]["resumen_verificaciones"]
+        return {"aprobado": pl["resumen_diseno"]["aprobado"], "fallan": rv["fallan"], "total": rv["total"],
+                "advertencias": len(pl["resumen_diseno"]["advertencias"]),
+                "corridas": {c: pl["resumen_diseno"]["corridas"][c]["texto"] for c in ("sup", "inf")}}
+    except Exception as exc:   # noqa: BLE001 — un pórtico con datos malos no detiene el resto
+        return {"aprobado": False, "error": str(exc)}
+
+
+def resumen_porticos(tareas: List[Tuple[EntradaViga, ConfiguracionArmado]]) -> List[Dict[str, Any]]:
+    """Lote de un proceso de trabajo: los pórticos en serie."""
+    return [resumen_portico(dto, cfg) for dto, cfg in tareas]

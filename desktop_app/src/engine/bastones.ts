@@ -4,16 +4,41 @@
 import { asRequerido, rhoMax } from "../lib/norma";
 import type { BarraDespiece, Cara, Cota, CurvaTramo, EdicionBarra, PayloadDiseno } from "../types/beamDTO";
 import { areaBarra, diamBarra } from "./aceros";
-import { anclarEnApoyo, ldE060, llegaAlApoyo, maxBarrasCapa, peralteEfectivo, REC_ANCLAJE_APOYO, seccionesDePayload, type Recalculo, type SeccionTramo } from "./capacidad";
+import { anclajePlaca, anclarEnApoyo, ldE060, llegaAlApoyo, maxBarrasCapa, peralteEfectivo, REC_ANCLAJE_APOYO, seccionesDePayload, type Recalculo, type SeccionTramo } from "./capacidad";
 
-const SEP_NIVEL = 0.035;      // json_exporter.SEPARACION_NIVEL_DIBUJO
+const SEP_NIVEL = 0.045;      // json_exporter.SEPARACION_NIVEL_DIBUJO (el payload trae el paso de cada cara)
 const SEP_CAPAS = 2.5;
 const redondearArriba = (x: number) => Math.ceil(x / 0.05 - 1e-6) * 0.05;
 const redondearAbajo = (x: number) => Math.floor(x / 0.05 + 1e-6) * 0.05;
+const TOL_FONDO = 0.07;       // ganchos en la cara opuesta (hasta tres anidados): llegan al fondo, no se acotan
+const TOL_ANIDADOS = 0.03;    // ganchos anidados a dx_gancho dentro de un apoyo: una sola cota
+
+/** Profundidad (m) del extremo de una barra anclada dentro de un apoyo, medida desde la cara por donde entra, y ese apoyo;
+ *  null si no se ancla allí, si llega al fondo (gancho en la cara opuesta: es el ancho del apoyo, no se acota) o si el
+ *  anidado de ganchos lo corrió (se acota el gancho vecino). Como json_exporter._anclaje_dentro. */
+export function anclajeDentro(p: Pick<PayloadDiseno, "apoyos_render">, b: BarraDespiece, fin: boolean): { i: number; prof: number } | null {
+  const modo = fin ? b.anclaje_fin : b.anclaje_inicio, x = fin ? b.x_fin : b.x_inicio;
+  if ((modo !== "anclado_ld" && modo !== "anclado_gancho") || (fin ? b.anidado_fin : b.anidado_inicio)) return null;
+  const i = p.apoyos_render.findIndex((a) => a.x_inicio - 1e-6 <= x && x <= a.x_fin + 1e-6);
+  if (i < 0) return null;
+  const a = p.apoyos_render[i], prof = fin ? x - a.x_inicio : a.x_fin - x;
+  return prof > 0.005 && prof < a.ancho - REC_ANCLAJE_APOYO - TOL_FONDO ? { i, prof } : null;
+}
+
+/** Anclajes dentro de un apoyo (distancias negativas), del más corto al más profundo: los ganchos anidados a dx_gancho
+ *  son un solo anclaje, con la medida de diseño (la que es múltiplo de 5 cm: la barra que no se movió). Como
+ *  json_exporter._anclajes_distintos. */
+function anclajesDistintos<T extends { d: number }>(puntos: T[]): T[] {
+  const orden = [...puntos].sort((q, r) => r.d - q.d), grupos: T[][] = [];
+  orden.forEach((q, n) => (n && orden[n - 1].d - q.d <= TOL_ANIDADOS ? grupos[grupos.length - 1].push(q) : grupos.push([q])));
+  const desvio = (d: number) => Math.abs(d / 0.05 - Math.round(d / 0.05));
+  return grupos.map((g) => g.reduce((m, q) => (desvio(q.d) < desvio(m.d) - 1e-6 ? q : m)));
+}
 
 /**
  * Cotas de bastones: por cara y por cara de apoyo, una sola cadena que sale del apoyo y mide cada corte como incremento,
- * con su fila para que las cadenas no se pisen. Debe coincidir con `cadenas_bastones` de json_exporter.py.
+ * con su fila para que las cadenas no se pisen. Hacia dentro del apoyo, desde la cara, el anclaje de cada barra que se
+ * queda en él (bastón o corrida: Ld recto o con gancho). Debe coincidir con `cadenas_bastones` de json_exporter.py.
  */
 export function cadenasBastones(p: Pick<PayloadDiseno, "apoyos_render" | "tramos_render">, barras: BarraDespiece[]): Cota[] {
   const out: Cota[] = [];
@@ -25,10 +50,18 @@ export function cadenasBastones(p: Pick<PayloadDiseno, "apoyos_render" | "tramos
       if (!cortes.has(k)) cortes.set(k, { i, lado, puntos: [] });
       cortes.get(k)!.puntos.push({ d, b });
     };
-    barras.filter((b) => b.cara === cara && !b.tipo.startsWith("CORRIDA")).forEach((b) => {
-      if (b.apoyo_idx !== null) {
-        if (b.L_izq) anotar(b.apoyo_idx, -1, b.L_izq, b);
-        if (b.L_der) anotar(b.apoyo_idx, 1, b.L_der, b);
+    barras.filter((b) => b.cara === cara).forEach((b) => {
+      // Anclaje dentro del apoyo: distancia negativa (hacia dentro desde la cara por donde entra la barra)
+      ([false, true] as const).forEach((fin) => {
+        const q = anclajeDentro(p, b, fin);
+        if (q) anotar(q.i, fin ? -1 : 1, -q.prof, b);
+      });
+      if (b.tipo.startsWith("CORRIDA")) return;
+      if (b.apoyo_idx !== null || b.apoyo_izq_idx != null || b.apoyo_der_idx != null) {
+        // Cada extremo desde la cara del apoyo de su lado: el del bastón o, en una barra unida o editada que pasa otros
+        // apoyos, el último que cruza hacia ese lado
+        if (b.L_izq) anotar((b.apoyo_izq_idx ?? b.apoyo_idx)!, -1, b.L_izq, b);
+        if (b.L_der) anotar((b.apoyo_der_idx ?? b.apoyo_idx)!, 1, b.L_der, b);
         return;
       }
       const xm = (b.x_inicio + b.x_fin) / 2;
@@ -44,17 +77,34 @@ export function cadenasBastones(p: Pick<PayloadDiseno, "apoyos_render" | "tramos
         anotar(k + 1, -1, t.x_fin - b.x_inicio, b);
       }
     });
-    const filas: number[] = [];
-    [...cortes.values()].map((c) => {
+    // Cadena principal: los cortes hacia el tramo, como incrementos desde la cara, y el anclaje más corto dentro del apoyo;
+    // cada anclaje más profundo, medido desde la cara, en su propia fila por fuera (como los planos de detalle)
+    const cadenas: { cara0: number; lado: 1 | -1; ds: { d: number; b: BarraDespiece }[]; ini: number; fin: number; min: number; clave: string }[] = [];
+    cortes.forEach((c, clave) => {
       const a = p.apoyos_render[c.i], cara0 = c.lado > 0 ? a.x_fin : a.x_inicio;
-      const ds = [...c.puntos].sort((q, r) => q.d - r.d).filter((q, n, l) => n === 0 || q.d - l[n - 1].d > 0.005);
-      return { ...c, cara0, ds, ini: Math.min(cara0, cara0 + c.lado * ds[ds.length - 1].d), fin: Math.max(cara0, cara0 + c.lado * ds[ds.length - 1].d) };
-    }).sort((q, r) => q.ini - r.ini).forEach((c) => {
-      let fila = filas.findIndex((f) => f <= c.ini - 0.05);
-      if (fila < 0) { fila = filas.length; filas.push(c.fin); } else filas[fila] = c.fin;
-      c.ds.forEach(({ d, b }, n) => {
-        const prev = n ? c.ds[n - 1].d : 0, xa = c.cara0 + c.lado * prev, xb = c.cara0 + c.lado * d, valor = Math.round((d - prev) * 100) / 100;
+      const fuera = c.puntos.filter((q) => q.d > 0).sort((q, r) => q.d - r.d).filter((q, n, l) => n === 0 || q.d - l[n - 1].d > 0.005);
+      const dentro = anclajesDistintos(c.puntos.filter((q) => q.d < 0));
+      const cadena = (ds: { d: number; b: BarraDespiece }[], min: number) => {
+        const xs = [cara0, ...ds.map((q) => cara0 + c.lado * q.d)];
+        cadenas.push({ cara0, lado: c.lado, ds, ini: Math.min(...xs), fin: Math.max(...xs), min, clave });
+      };
+      cadena([...(dentro.length ? [dentro[0]] : []), ...fuera], 0);
+      dentro.slice(1).forEach((q, n) => cadena([q], n + 1));
+    });
+    const filas: [number, number][][] = [];
+    const filaDe = new Map<string, number>();
+    [...cadenas].sort((q, r) => q.min - r.min || q.ini - r.ini).forEach((c) => {
+      // Primera fila libre (5 cm entre cadenas); un anclaje profundo va por fuera de la cadena de su apoyo
+      let fila = c.min ? (filaDe.get(c.clave) ?? 0) + c.min : 0;
+      while ((filas[fila] ?? []).some(([x0, x1]) => c.ini < x1 + 0.05 - 1e-6 && x0 < c.fin + 0.05 - 1e-6)) fila++;
+      (filas[fila] ??= []).push([c.ini, c.fin]);
+      if (!c.min) filaDe.set(c.clave, fila);
+      let prev = 0;
+      c.ds.forEach(({ d, b }) => {
+        // Dentro del apoyo desde la cara; hacia el tramo, desde el corte anterior
+        const desde = d < 0 ? 0 : prev, xa = c.cara0 + c.lado * desde, xb = c.cara0 + c.lado * d, valor = Math.round(Math.abs(d - desde) * 100) / 100;
         out.push({ x1: Math.min(xa, xb), x2: Math.max(xa, xb), valor, texto: valor.toFixed(2), cara, id_barra: b.id_barra, fila, x_ref: xb, y_ref: b.geometria_svg[b.gancho_inicio > 0 ? 1 : 0][1] });
+        if (d > 0) prev = d;
       });
     });
   });
@@ -81,7 +131,10 @@ export function zonaEn(p: PayloadDiseno, x: number, arriba: boolean): ZonaBaston
   const t = p.tramos_render.find((q) => x >= q.x_inicio - 1e-6 && x <= q.x_fin + 1e-6);
   if (!t) return null;
   const u = (x - t.x_inicio) / Math.max(1e-6, t.x_fin - t.x_inicio);
-  return { tramoIdx: t.tramo_idx, cara: arriba ? "sup" : "inf", lado: u < 1 / 3 ? "izq" : u > 2 / 3 ? "der" : "centro" };
+  // Voladizo: todo el tramo es la zona de su apoyo (no tiene centro sin bastones), como en el motor
+  const libre = (k: number) => p.apoyos_render[k]?.tipo === "libre";
+  const lado = libre(t.tramo_idx) ? "der" : libre(t.tramo_idx + 1) ? "izq" : u < 1 / 3 ? "izq" : u > 2 / 3 ? "der" : "centro";
+  return { tramoIdx: t.tramo_idx, cara: arriba ? "sup" : "inf", lado };
 }
 
 /** En la zona central solo se colocan bastones inferiores. */
@@ -97,7 +150,7 @@ function aceroEn(barras: BarraDespiece[], x: number, cara: Cara, s: SeccionTramo
   let As = 0, capas = 1, db = 0;
   barras.forEach((b) => {
     if (b.cara !== cara || x < b.x_inicio - 1e-9 || x > b.x_fin + 1e-9) return;
-    const Ld = ldE060(diamBarra(b.diametro), cara === "sup" && s.h > 36, s.fc, s.fy) / 100;
+    const Ld = ldE060(diamBarra(b.diametro), cara === "sup" && s.superior, s.fc, s.fy, s.norma) / 100;
     let f = 1;
     if (b.anclaje_inicio === "recto" || b.anclaje_inicio === "pasante") f = Math.min(f, (x - b.x_inicio) / Ld);
     if (b.anclaje_fin === "recto" || b.anclaje_fin === "pasante") f = Math.min(f, (b.x_fin - x) / Ld);
@@ -151,7 +204,7 @@ function longitudDesdeCara(p: PayloadDiseno, rec: Recalculo, k: number, cara: Ca
   const Ln = p.tramos_render[k].x_fin - p.tramos_render[k].x_inicio;
   const d = peralteEfectivo(cfg, s, db, capa);
   const exacto = Math.max(corteDesdeCara(rec.curvas[k], cara, desdeIzq) + Math.max(d, 12 * db) / 100,
-    ldE060(db, cara === "sup" && s.h > 36, s.fc, s.fy) / 100);
+    ldE060(db, cara === "sup" && s.superior, s.fc, s.fy, s.norma) / 100);
   const coef = Ln / (cara === "sup" ? cfg.coef_baston_sup : cfg.coef_baston_inf_continuo);
   const L = cfg.criterio_corte === "envolvente_exacta" ? exacto : cfg.criterio_corte === "coeficientes" ? coef : Math.max(exacto, coef);
   return Math.min(Ln, redondearArriba(L));
@@ -202,7 +255,7 @@ export function proponerBaston(p: PayloadDiseno, rec: Recalculo, z: ZonaBaston, 
   let tipo: string, x0: number, x1: number;
   let apoyoIdx: number | null = null, Lizq: number | null = null, Lder: number | null = null;
   let gIni = 0, gFin = 0, aIni = "recto", aFin = "recto";
-  const ld = redondearArriba(ldE060(db, cara === "sup" && s.h > 36, s.fc, s.fy) / 100);
+  const ld = redondearArriba(ldE060(db, cara === "sup" && s.superior, s.fc, s.fy, s.norma) / 100);
 
   if (z.lado === "centro") {
     tipo = "BALANCIN_CENTRAL";
@@ -258,11 +311,12 @@ export function proponerBaston(p: PayloadDiseno, rec: Recalculo, z: ZonaBaston, 
       const q = anclarEnApoyo(p, apoyoIdx, apoyoIdx === 0 ? "izq" : "der", db, cara, s);
       if (apoyoIdx === 0) { x0 = q.x; aIni = q.anclaje; gIni = q.gancho; derecha(); }
       else { x1 = q.x; aFin = q.anclaje; gFin = q.gancho; izquierda(); }
-    } else if (a.tipo === "placa" && cfg.anclaje_placas === "anclado_ld" && ld <= a.ancho - REC_ANCLAJE_APOYO + 1e-9) {
-      // Placa interior: bastón de un solo lado, anclado con Ld dentro del muro
+    } else if (anclajePlaca(p, apoyoIdx, db, cara, s)) {
+      // Placa interior: bastón de un solo lado, anclado en su mitad del muro con Ld recto o con gancho
+      const q = anclajePlaca(p, apoyoIdx, db, cara, s)!;
       tipo = `BASTON_ANCLADO_${sufijo}`;
-      if (z.lado === "izq") { x0 = a.x_fin - ld; aIni = "anclado_ld"; derecha(); }
-      else { x1 = a.x_inicio + ld; aFin = "anclado_ld"; izquierda(); }
+      if (z.lado === "izq") { x0 = a.x_fin - q.largo; aIni = q.anclaje; gIni = q.gancho; derecha(); }
+      else { x1 = a.x_inicio + q.largo; aFin = q.anclaje; gFin = q.gancho; izquierda(); }
     } else {
       // Apoyo interior: pasa y se desarrolla al otro lado
       tipo = `BASTON_PASANTE_${sufijo}`;
@@ -276,7 +330,11 @@ export function proponerBaston(p: PayloadDiseno, rec: Recalculo, z: ZonaBaston, 
     ? t.y_tope - (capa <= 1 ? (s.rec_libre + s.db_estribo + db / 2) / 100 : (s.rec_libre + s.db_estribo + diamBarra(p.resumen_diseno.corridas.sup.diametro) + SEP_CAPAS + db / 2) / 100)
     : t.y_fondo + (capa <= 1 ? (s.rec_libre + s.db_estribo + db / 2) / 100 : (s.rec_libre + s.db_estribo + diamBarra(p.resumen_diseno.corridas.inf.diametro) + SEP_CAPAS + db / 2) / 100);
   const nivel = nivelLibre(barras, cara, x0!, x1!);
-  const y = yBase0 + signo * SEP_NIVEL * nivel;
+  // Como json_exporter.geometria_barra: a paso uniforme desde la corrida, por nivel (la capa real va en y_real)
+  const yCorr = cara === "sup"
+    ? t.y_tope - (s.rec_libre + s.db_estribo + diamBarra(p.resumen_diseno.corridas.sup.diametro) / 2) / 100
+    : t.y_fondo + (s.rec_libre + s.db_estribo + diamBarra(p.resumen_diseno.corridas.inf.diametro) / 2) / 100;
+  const y = yCorr + signo * (p.geometria_global.paso_nivel?.[cara] ?? SEP_NIVEL) * nivel;
   const geom: number[][] = [];
   if (gIni > 0) geom.push([x0!, y + signo * gIni]);
   geom.push([x0!, y], [x1!, y]);
@@ -296,7 +354,7 @@ export function proponerBaston(p: PayloadDiseno, rec: Recalculo, z: ZonaBaston, 
   };
   return {
     id,
-    texto: `${n}ø${diam}`,
+    texto: `${n}Ø${diam}`,
     edicion: { cantidad: n, diametro: diam, cantidad2: 0, diametro2: diam, L_izq: Lizq, L_der: Lder, gancho_exterior: true, capa, nueva },
   };
 }

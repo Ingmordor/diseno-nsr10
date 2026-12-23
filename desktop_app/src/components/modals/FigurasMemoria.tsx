@@ -1,110 +1,285 @@
-// Figuras técnicas de la memoria de cálculo (SVG en blanco y negro, estilo de plano).
-import { limitesConfinamiento } from "../../lib/norma";
-import type { ReactNode } from "react";
-import { distribucionEstribo } from "../../engine/capacidad";
-import { seccionesEditadas } from "../../engine/secciones";
-import { formatoCota, ubicarEtiqueta, type CajaTexto } from "../../lib/geometria";
+// Figuras técnicas de la memoria de cálculo (SVG a color como el visor, estilo de plano).
+import { esApoyoVertical } from "../../lib/dibujoFisico";
+import { Fragment, type SVGProps } from "react";
+import { diamBarra } from "../../engine/aceros";
+import { ALA_SECCION, contornoConLosa, losasSeccion, textoEstribosPlano } from "../../lib/planoVigaElevacion";
 import { acomodarBarras } from "../../lib/seccionDibujo";
-import type { PayloadDiseno, SeccionTransversal } from "../../types/beamDTO";
+import { textoRotuloEstribos } from "../../lib/rotuloArmado";
+import { seccionesEditadas } from "../../engine/secciones";
+import { anchoTexto, ejesDeApoyos, formatoCota, ubicarRotulo, ubicarRotulosBarras, type CajaTexto, type LineaBarra, type LugarTexto, type RotuloBarra, type Trazo } from "../../lib/geometria";
+import { estribosEnApoyos } from "../../lib/estribosApoyo";
+import { useBeamStore, vigaDe } from "../../store/useBeamStore";
+import { HALO } from "../views/graficosComunes";
+import type { ApoyoRender, BarraDespiece, EstriboRender, PayloadDiseno, SeccionTransversal } from "../../types/beamDTO";
+import { COLOR_SECCION } from "../../lib/coloresSeccion";
+import { Fig, Pie } from "./piezasMemoria";
 
-const NEGRO = "#111";
-const GRIS_VIGA = "#efefef", GRIS_APOYO = "#d6d6d6", GRIS_SECCION = "#e9e9e9";
+// Jerarquía de líneas: concreto 1.1, barras 1.6, estribos y cotas finos; guías y ordenadas en gris
+// Colores del visor (la hoja de la memoria lleva siempre las variables del tema claro): concreto, acero corrido y bastones,
+// estribos, cotas y diagramas iguales que en el detallado. Texto en negro de libro
+const NEGRO = "#111", GRIS_LINEA = "var(--sb-text-dim)";
+const GRIS_VIGA = COLOR_SECCION.concreto, GRIS_APOYO = COLOR_SECCION.concreto, GRIS_DIAGRAMA = "var(--sb-mneg-fill)";
+const LINEA_CONCRETO = "var(--sb-concrete-line)", COTA = "var(--sb-cota)", ESTRIBO = "var(--sb-estribo)", ESTRIBO_TXT = "var(--sb-estribo-txt)";
+const colorBarra = (q: Pick<BarraDespiece, "tipo">) => (q.tipo.startsWith("CORRIDA") ? "var(--sb-corrida)" : "var(--sb-baston)");
 const FS = 10;
+const TRAZO_EJE = "9 2.5 1.5 2.5";   // guía de sección (trazo y punto)
 
-function Pie({ n, children }: { n: number; children: ReactNode }) {
-  return <p className="mb-4 mt-1 text-center text-[12.5px]"><b>Figura {n}.</b> {children}</p>;
+/** Texto con subíndices: «I_e1 + 2 I_e3» baja «e1» y «e3» y pone la variable en cursiva. */
+function TextoSub({ t, ...resto }: { t: string } & SVGProps<SVGTextElement>) {
+  return (
+    <text fontSize={FS} fill={NEGRO} {...resto}>
+      {t.split(/([A-Za-z]_\w+)/).map((q, i) => {
+        const m = /^([A-Za-z])_(\w+)$/.exec(q);
+        return m
+          ? <Fragment key={i}><tspan fontStyle="italic">{m[1]}</tspan><tspan dy={2.5} fontSize="0.72em">{m[2]}</tspan></Fragment>
+          : <tspan key={i} dy={i ? -2.5 : 0}>{q}</tspan>;
+      })}
+    </text>
+  );
 }
 
-function CotaH({ x1, x2, y, t }: { x1: number; x2: number; y: number; t: string }) {
+/** Cota horizontal, la única de las figuras, como la del visor (DetalladoView, cotaH): `abajo`, el texto bajo la línea;
+ *  `fina`, la de las secciones (marcas más cortas y trazo más fino). */
+function CotaH({ x1, x2, y, t, abajo = false, fina = false }: { x1: number; x2: number; y: number; t: string; abajo?: boolean; fina?: boolean }) {
+  const m = fina ? 2 : 3;
   return (
-    <g stroke={NEGRO} strokeWidth={0.6}>
+    <g stroke={COTA} strokeWidth={fina ? 0.45 : 0.6}>
       <line x1={x1} y1={y} x2={x2} y2={y} />
-      {[x1, x2].map((x, i) => <g key={i}><line x1={x} y1={y - 4} x2={x} y2={y + 4} /><line x1={x - 3} y1={y + 3} x2={x + 3} y2={y - 3} strokeWidth={1} /></g>)}
-      <text x={(x1 + x2) / 2} y={y - 3} fontSize={FS - 1} textAnchor="middle" stroke="none" fill={NEGRO}>{t}</text>
+      {[x1, x2].map((x, i) => <g key={i}><line x1={x} y1={y - m - 1} x2={x} y2={y + m + 1} /><line x1={x - m} y1={y + m} x2={x + m} y2={y - m} strokeWidth={fina ? 0.6 : 1} /></g>)}
+      {/* Con halo, como el visor: la línea de eje y las de referencia no cruzan el texto */}
+      {t && <text x={(x1 + x2) / 2} y={abajo ? y + 10 : y - 3} fontSize={FS - 1} textAnchor="middle" fill={COTA} {...HALO}>{t}</text>}
     </g>
   );
 }
 
 function Rotura({ x1, x2, y }: { x1: number; x2: number; y: number }) {
   const xc = (x1 + x2) / 2, d = Math.min(5, (x2 - x1) / 6);
-  return <path d={`M${x1 - 5},${y} L${xc - d},${y} L${xc - d / 2},${y - 4} L${xc + d / 2},${y + 4} L${xc + d},${y} L${x2 + 5},${y}`} fill="none" stroke={NEGRO} strokeWidth={0.7} />;
+  return <path d={`M${x1 - 5},${y} L${xc - d},${y} L${xc - d / 2},${y - 4} L${xc + d / 2},${y + 4} L${xc + d},${y} L${x2 + 5},${y}`} fill="none" stroke={LINEA_CONCRETO} strokeWidth={0.7} />;
+}
+
+/** Rotura en el extremo de una viga que continúa (línea vertical con quiebre). */
+function RoturaV({ x, y1, y2 }: { x: number; y1: number; y2: number }) {
+  const yc = (y1 + y2) / 2, d = Math.min(5, (y2 - y1) / 6);
+  return <path d={`M${x},${y1 - 5} L${x},${yc - d} L${x - 4},${yc - d / 2} L${x + 4},${yc + d / 2} L${x},${yc + d} L${x},${y2 + 5}`} fill="none" stroke={LINEA_CONCRETO} strokeWidth={0.7} />;
 }
 
 const Achurado = ({ id }: { id: string }) => (
   <defs>
     <pattern id={id} patternUnits="userSpaceOnUse" width={5} height={5} patternTransform="rotate(45)">
-      <line x1={0} y1={0} x2={0} y2={5} stroke={NEGRO} strokeWidth={0.5} />
+      <line x1={0} y1={0} x2={0} y2={5} stroke={LINEA_CONCRETO} strokeWidth={0.5} />
     </pattern>
   </defs>
 );
 
-/** Elevación del tramo con apoyos, acero, estribos y cotas; con `x`, además la abscisa analizada (línea punteada). */
+/** Estribos de un tramo con el rótulo del plano: «1□Ø3/8":1@.05,10@.125,rto@.25 c/ext.». */
+export const textoEstribos = (e: EstriboRender): string =>
+  textoRotuloEstribos(1, 0, textoEstribosPlano(e)) + (e.n_ramas > 2 ? ` (${e.n_ramas} ramas)` : "");
+
+/** Barras del tramo: las que tienen largo dentro de su luz libre, de cara a cara. Las del tramo vecino (aunque entren
+ *  al apoyo común, como la corrida anclada en una placa) no son de este tramo. */
+export function barrasDelTramo(p: PayloadDiseno, k: number): BarraDespiece[] {
+  const a = p.apoyos_render[k], b = p.apoyos_render[k + 1];
+  return p.barras_despiece.filter((q) => Math.min(q.x_fin, b.x_inicio) - Math.max(q.x_inicio, a.x_fin) > 0.01);
+}
+
+/** Lo que se dibuja de un tramo: su luz libre; el apoyo extremo entero, con la viga cerrada en su cara exterior; del
+ *  apoyo interior, hasta donde llegan las barras del tramo (10 cm más, sin pasar de su mitad), cortado con una rotura. */
+function vistaTramo(p: PayloadDiseno, k: number): { x0: number; x1: number; cortaIzq: boolean; cortaDer: boolean; barras: BarraDespiece[] } {
+  const a = p.apoyos_render[k], b = p.apoyos_render[k + 1], ultimo = p.apoyos_render.length - 1;
+  const barras = barrasDelTramo(p, k);
+  const alcance = (ap: ApoyoRender, haciaIzq: boolean) => {
+    const mitad = (ap.x_fin - ap.x_inicio) / 2;
+    const dentro = Math.max(0, ...barras.map((q) => (haciaIzq ? ap.x_fin - q.x_inicio : q.x_fin - ap.x_inicio)));
+    return Math.min(mitad, Math.max(Math.min(0.3, mitad), dentro + 0.1));
+  };
+  const cortaIzq = k > 0 && !a.es_extremo, cortaDer = k + 1 < ultimo && !b.es_extremo;
+  return {
+    barras, cortaIzq, cortaDer,
+    x0: cortaIzq ? a.x_fin - alcance(a, true) : a.x_inicio,
+    x1: cortaDer ? b.x_inicio + alcance(b, false) : b.x_fin,
+  };
+}
+
+/** Elevación del tramo con apoyos, acero, estribos y cotas; con `x`, además la abscisa analizada (línea punteada).
+ *  Solo el tramo y su acero: el apoyo extremo cierra la viga; el interior se corta con una rotura (sigue la viga). */
 export function FiguraElevacion({ p, k, x = null, n }: { p: PayloadDiseno; k: number; x?: number | null; n: number }) {
   const a = p.apoyos_render[k], b = p.apoyos_render[k + 1];
   const t = p.tramos_render[k];
   const H = t.y_tope - t.y_fondo;
-  const x0 = a.x_inicio - 0.05, x1 = b.x_fin + 0.05;
+  const vista = vistaTramo(p, k);
+  const { barras } = vista;
   const W = 600, mx = 20;
+  // Ejes de la grilla de los apoyos del tramo, como el visor: burbuja arriba y línea de eje que baja por el apoyo. Siempre
+  // los dos: del apoyo interior la vista llega hasta pasar su eje (con aire para la burbuja), sin salir del apoyo
+  const edificio = useBeamStore((s) => s.edificio);
+  const vigaEd = vigaDe(edificio, p.id_viga);
+  const ejesAp = edificio && vigaEd ? ejesDeApoyos(edificio, vigaEd, p.apoyos_render) : [];
+  const ejeA = ejesAp[k] ?? null, ejeB = ejesAp[k + 1] ?? null;
+  const aire = 16 * (vista.x1 - vista.x0) / (W - 2 * mx);
+  const alcanzaA = !!ejeA && (!vista.cortaIzq || (ejeA.s >= a.x_inicio && ejeA.s - aire > a.x_inicio - 1e-6 && vista.x0 - (ejeA.s - aire) < 0.6));
+  const alcanzaB = !!ejeB && (!vista.cortaDer || (ejeB.s <= b.x_fin && ejeB.s + aire < b.x_fin + 1e-6 && ejeB.s + aire - vista.x1 < 0.6));
+  const conEjes = alcanzaA && alcanzaB;
+  const x0 = conEjes && vista.cortaIzq ? Math.min(vista.x0, ejeA!.s - aire) : vista.x0;
+  const x1 = conEjes && vista.cortaDer ? Math.max(vista.x1, ejeB!.s + aire) : vista.x1;
   const sx = (W - 2 * mx) / (x1 - x0), sy = Math.min(sx * 2.5, 92 / H);
   const X = (v: number) => mx + (v - x0) * sx;
-  const barras = p.barras_despiece.filter((q) => q.x_fin > x0 && q.x_inicio < x1);
   const est = p.estribos_render.find((e) => e.tramo_idx === k);
+  // Estribos de montaje de las placas del tramo (los mismos del detallado y del plano), en la parte que se dibuja
+  const apagados = useBeamStore((s) => s.montajeApagado[p.id_viga]);
+  const montaje = estribosEnApoyos(p.apoyos_render, p.barras_despiece, p.estribos_render, apagados ?? [])
+    .filter((ea) => ea.apoyo_idx === k || ea.apoyo_idx === k + 1);
   const cotasB = barras.filter((q) => q.apoyo_idx === k || q.apoyo_idx === k + 1);
+  const ejes = conEjes ? [ejeA!, ejeB!] : [];
+  const R_EJE = 8, yBurbuja = 10;
   // Cotas de bastones en filas para que no se monten sobre las de otras capas
   const filasSup = Math.max(1, ...cotasB.filter((q) => q.cara === "sup").map((q) => q.nivel_dibujo));
   const filasInf = Math.max(0, ...cotasB.filter((q) => q.cara === "inf").map((q) => q.nivel_dibujo));
-  const stub = 26, yCotaApoyos = 14, yT = yCotaApoyos + 14 * filasSup + 14 + stub;
+  const stub = 26, yCotaApoyos = ejes.length ? yBurbuja + R_EJE + 18 : 14, yT = yCotaApoyos + 14 * filasSup + 14 + stub;
   const Y = (v: number) => yT + (t.y_tope - v) * sy, yB = Y(t.y_fondo);
   const yCotasInf = yB + stub + 12, yLeyenda = Math.max(yCotasInf + 14 * filasInf + 8, yB + stub + 28);
+  const xm = X((a.x_fin + b.x_inicio) / 2);
+  // Rótulos como en el visor: los de las corridas ocupan su lugar y los de los bastones no tapan barras ni rótulos
+  const yBarra = (q: (typeof barras)[number]) => Y(q.geometria_svg[q.gancho_inicio > 0 ? 1 : 0][1]);
+  const anchoRotulo = (texto: string) => texto.length * (FS - 1) * 0.56 + 4;
+  const rotulo = (q: (typeof barras)[number]) => `${q.cantidad}Ø${q.diametro}`;
+  const corridas = (["sup", "inf"] as const).flatMap((c) => {
+    const q = barras.find((r) => r.tipo.startsWith("CORRIDA") && r.cara === c);
+    return q ? [{ c, texto: rotulo(q), y: c === "sup" ? yT - 3 : yB + 10 }] : [];
+  });
+  const ocupadas: CajaTexto[] = corridas.map(({ texto, y }) => [xm - anchoRotulo(texto) / 2, y - (FS - 1), xm + anchoRotulo(texto) / 2, y + 1]);
+  const lineas: LineaBarra[] = barras.map((q) => ({ id: q.id_barra, x0: X(q.x_inicio), x1: X(q.x_fin), y: yBarra(q) }));
+  const bastones = barras.filter((q) => !q.tipo.startsWith("CORRIDA") && Math.min(q.x_fin, b.x_inicio) > Math.max(q.x_inicio, a.x_fin));
+  const ubicados = ubicarRotulosBarras(bastones.map((q): RotuloBarra => ({
+    id: q.id_barra, rangos: [[X(Math.max(q.x_inicio, a.x_fin)), X(Math.min(q.x_fin, b.x_inicio))]],
+    yBarra: yBarra(q), abajo: q.cara === "sup", ancho: anchoRotulo(rotulo(q)), alto: FS - 1,
+  })), lineas, ocupadas);
+  // Textos que cruza una línea de eje (cotas y rótulo de los estribos del apoyo): la línea se corta en ellos, como en el plano
+  const textosEje: [xc: number, y: number, t: string, fs: number][] = [
+    ...(!vista.cortaIzq ? [[(X(a.x_inicio) + X(a.x_fin)) / 2, yCotaApoyos - 3, formatoCota(a.x_fin - a.x_inicio), FS - 1] as [number, number, string, number]] : []),
+    ...(!vista.cortaDer ? [[(X(b.x_inicio) + X(b.x_fin)) / 2, yCotaApoyos - 3, formatoCota(b.x_fin - b.x_inicio), FS - 1] as [number, number, string, number]] : []),
+    ...cotasB.flatMap((q): [number, number, string, number][] => {
+      const ap = p.apoyos_render[q.apoyo_idx!];
+      const yC = q.cara === "sup" ? yCotaApoyos + 14 * q.nivel_dibujo : yCotasInf + 14 * (q.nivel_dibujo - 1);
+      return ap === a && q.L_der ? [[(X(a.x_fin) + X(a.x_fin + q.L_der)) / 2, yC - 3, formatoCota(q.L_der), FS - 1]]
+        : ap === b && q.L_izq ? [[(X(b.x_inicio - q.L_izq) + X(b.x_inicio)) / 2, yC - 3, formatoCota(q.L_izq), FS - 1]] : [];
+    }),
+    ...montaje.flatMap((ea): [number, number, string, number][] => {
+      const ap = p.apoyos_render[ea.apoyo_idx], xc = X((Math.max(ap.x_inicio, x0) + Math.min(ap.x_fin, x1)) / 2);
+      return [[xc, yB + 10, textoRotuloEstribos(1, 0, ea.lineas[0]), FS - 1.5], [xc, yB + 19, ea.lineas[1] ?? "", FS - 1.5]];
+    }),
+  ];
+  /** Tramos de la línea de eje en `xe` entre y1 e y2, sin pasar por los textos. */
+  const tramosEje = (xe: number, y1: number, y2: number): [number, number][] => {
+    const cortes = textosEje.filter(([xc, , t, fs]) => t && Math.abs(xc - xe) < anchoTexto(t, fs) / 2 + 1.5)
+      .map(([, y, , fs]): [number, number] => [y - fs * 0.8 - 1.5, y + fs * 0.25 + 1.5]).sort((u, v) => u[0] - v[0]);
+    const res: [number, number][] = [];
+    let ya = y1;
+    cortes.forEach(([c0, c1]) => { if (c0 > ya) res.push([ya, c0]); ya = Math.max(ya, c1); });
+    if (ya < y2) res.push([ya, y2]);
+    return res;
+  };
   return (
     <figure className="my-3">
       <svg viewBox={`0 0 ${W} ${yLeyenda + 26}`} className="w-full" fontFamily="serif">
         <Achurado id={`mem-ach-${n}`} />
         <clipPath id={`mem-clip-${n}`}><rect x={X(x0)} y={0} width={X(x1) - X(x0)} height={yLeyenda} /></clipPath>
-        {[a, b].map((ap, i) => (
-          <g key={i}>
-            <rect x={X(ap.x_inicio)} y={yT - stub} width={(ap.x_fin - ap.x_inicio) * sx} height={yB - yT + 2 * stub} fill={GRIS_APOYO} stroke="none" />
-            {ap.tipo === "placa" && <rect x={X(ap.x_inicio)} y={yT - stub} width={(ap.x_fin - ap.x_inicio) * sx} height={yB - yT + 2 * stub} fill={`url(#mem-ach-${n})`} stroke="none" />}
-            {[ap.x_inicio, ap.x_fin].map((xx, j) => (
-              <g key={j}>
-                <line x1={X(xx)} y1={yT - stub} x2={X(xx)} y2={yT} stroke={NEGRO} strokeWidth={1} />
-                <line x1={X(xx)} y1={yB} x2={X(xx)} y2={yB + stub} stroke={NEGRO} strokeWidth={1} />
+        {([[a, true], [b, false]] as const).map(([ap, izq], i) => {
+          const corta = izq ? vista.cortaIzq : vista.cortaDer;
+          // Parte visible del apoyo: entero si es extremo, hasta la rotura si es interior
+          const xa = izq ? x0 : ap.x_inicio, xb = izq ? ap.x_fin : x1;
+          const yArriba = ap.continua_arriba === false ? yT : yT - stub, yAbajo = yB + stub;
+          const cara = izq ? ap.x_fin : ap.x_inicio, exterior = izq ? ap.x_inicio : ap.x_fin;
+          if (ap.tipo === "libre" && ap.x_fin - ap.x_inicio < 1e-6) return null;   // punta libre: la viga se cierra en su extremo
+          if (ap.tipo === "viga" || ap.tipo === "libre") {
+            // Viga de otra dirección donde se apoya: su corte b × h achurado, como en el detallado y el plano
+            const c = (p.vigas_cruzadas ?? []).find((q) => Math.abs(q.x_inicio - ap.x_inicio) < 1e-3 && Math.abs(q.x_fin - ap.x_fin) < 1e-3);
+            const hv = c ? Math.max(...c.contorno.map((q) => q[1])) : H;
+            return (
+              <g key={i}>
+                <rect x={X(xa)} y={yT} width={(xb - xa) * sx} height={hv * sy} fill={GRIS_APOYO} stroke="none" />
+                <rect x={X(xa)} y={yT} width={(xb - xa) * sx} height={hv * sy} fill={`url(#mem-ach-${n})`} stroke={LINEA_CONCRETO} strokeWidth={1} />
               </g>
+            );
+          }
+          return (
+            <g key={i}>
+              <rect x={X(xa)} y={yArriba} width={(xb - xa) * sx} height={yAbajo - yArriba} fill={GRIS_APOYO} stroke="none" />
+              {/* Cara del tramo: el apoyo arriba y abajo de la viga; la viga entra al nudo */}
+              {yArriba < yT && <line x1={X(cara)} y1={yArriba} x2={X(cara)} y2={yT} stroke={LINEA_CONCRETO} strokeWidth={1} />}
+              <line x1={X(cara)} y1={yB} x2={X(cara)} y2={yAbajo} stroke={LINEA_CONCRETO} strokeWidth={1} />
+              {/* Rotura del apoyo arriba y abajo; del lado del corte no sobresale de la rotura vertical */}
+              {yArriba < yT && <Rotura x1={X(xa) + (corta && izq ? 5 : 0)} x2={X(xb) - (corta && !izq ? 5 : 0)} y={yArriba} />}
+              <Rotura x1={X(xa) + (corta && izq ? 5 : 0)} x2={X(xb) - (corta && !izq ? 5 : 0)} y={yAbajo} />
+              {/* Apoyo extremo: su cara exterior cierra la viga en toda su altura */}
+              {!corta && <line x1={X(exterior)} y1={yArriba} x2={X(exterior)} y2={yAbajo} stroke={LINEA_CONCRETO} strokeWidth={1.1} />}
+            </g>
+          );
+        })}
+        <rect x={X(x0)} y={yT} width={X(x1) - X(x0)} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
+        {/* Cara superior: no cruza una columna o placa que sigue arriba (como el detallado) */}
+        {([[x0, a.x_fin, a], [a.x_fin, b.x_inicio, null], [b.x_inicio, x1, b]] as const)
+          .filter(([, , ap]) => !ap || !esApoyoVertical(ap) || ap.continua_arriba === false)
+          .map(([p, q], i) => <line key={`cs${i}`} x1={X(p)} y1={yT} x2={X(q)} y2={yT} stroke={LINEA_CONCRETO} strokeWidth={1.1} />)}
+        <line x1={X(x0)} y1={yB} x2={X(x1)} y2={yB} stroke={LINEA_CONCRETO} strokeWidth={1.1} />
+        {/* Apoyo extremo: la viga termina en su cara exterior (por encima del relleno de la viga) */}
+        {!vista.cortaIzq && <line x1={X(a.x_inicio)} y1={yT} x2={X(a.x_inicio)} y2={yB} stroke={LINEA_CONCRETO} strokeWidth={1.1} />}
+        {!vista.cortaDer && <line x1={X(b.x_fin)} y1={yT} x2={X(b.x_fin)} y2={yB} stroke={LINEA_CONCRETO} strokeWidth={1.1} />}
+        {/* Apoyo interior: la viga y el apoyo siguen, se cortan con una rotura */}
+        {vista.cortaIzq && <RoturaV x={X(x0)} y1={a.continua_arriba === false ? yT : yT - stub} y2={esApoyoVertical(a) ? yB + stub : yB} />}
+        {vista.cortaDer && <RoturaV x={X(x1)} y1={b.continua_arriba === false ? yT : yT - stub} y2={esApoyoVertical(b) ? yB + stub : yB} />}
+        {/* Línea de eje sobre el concreto y bajo el acero, hasta el final del muñón inferior; burbuja arriba como el visor */}
+        {ejes.map((q) => (
+          <g key={`e${q.nombre}`}>
+            {tramosEje(X(q.s), yBurbuja + R_EJE, yB + stub).map(([u, v]) => (
+              <line key={u} x1={X(q.s)} y1={u} x2={X(q.s)} y2={v} stroke={GRIS_LINEA} strokeWidth={0.6} strokeDasharray="10 3 2 3" />
             ))}
-            <Rotura x1={X(ap.x_inicio)} x2={X(ap.x_fin)} y={yT - stub} />
-            <Rotura x1={X(ap.x_inicio)} x2={X(ap.x_fin)} y={yB + stub} />
+            <circle cx={X(q.s)} cy={yBurbuja} r={R_EJE} fill="var(--sb-bg)" stroke={GRIS_LINEA} strokeWidth={0.8} />
+            <text x={X(q.s)} y={yBurbuja + 3.5} fontSize={FS - 1} textAnchor="middle" fill={COTA}>{q.nombre}</text>
           </g>
         ))}
-        <rect x={X(a.x_fin)} y={yT} width={X(b.x_inicio) - X(a.x_fin)} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
-        <rect x={X(a.x_inicio)} y={yT} width={X(a.x_fin) - X(a.x_inicio)} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
-        <rect x={X(b.x_inicio)} y={yT} width={X(b.x_fin) - X(b.x_inicio)} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
-        <line x1={X(x0)} y1={yT} x2={X(x1)} y2={yT} stroke={NEGRO} strokeWidth={1.1} />
-        <line x1={X(x0)} y1={yB} x2={X(x1)} y2={yB} stroke={NEGRO} strokeWidth={1.1} />
+        {/* Línea de referencia de cada cota de bastón hasta el extremo de su barra (como las cadenas del visor) */}
+        {cotasB.map((q, i) => {
+          const ap = p.apoyos_render[q.apoyo_idx!];
+          const yC = q.cara === "sup" ? yCotaApoyos + 14 * q.nivel_dibujo : yCotasInf + 14 * (q.nivel_dibujo - 1);
+          const xr = ap === a && q.L_der ? a.x_fin + q.L_der : ap === b && q.L_izq ? b.x_inicio - q.L_izq : null;
+          return xr === null ? null : <line key={`r${i}`} x1={X(xr)} y1={yC} x2={X(xr)} y2={yBarra(q)} stroke={COTA} strokeWidth={0.5} strokeDasharray="2 2" />;
+        })}
         {est?.x_estribos.filter((q) => q > a.x_fin && q < b.x_inicio).map((q, i) => (
-          <line key={i} x1={X(q)} y1={Y(est.y_superior)} x2={X(q)} y2={Y(est.y_inferior)} stroke="#6b6b6b" strokeWidth={0.55} />
+          <line key={i} x1={X(q)} y1={Y(est.y_superior)} x2={X(q)} y2={Y(est.y_inferior)} stroke={ESTRIBO} strokeWidth={0.6} />
         ))}
+        {montaje.map((ea) => {
+          const ap = p.apoyos_render[ea.apoyo_idx];
+          const xa = Math.max(ap.x_inicio, x0), xb = Math.min(ap.x_fin, x1), xc = X((xa + xb) / 2);
+          return (
+            <g key={`m${ea.apoyo_idx}`}>
+              {ea.x_estribos.filter((q) => q > x0 + 0.02 && q < x1 - 0.02).map((q, i) => (
+                <line key={i} x1={X(q)} y1={Y(ea.y_superior)} x2={X(q)} y2={Y(ea.y_inferior)} stroke={ESTRIBO} strokeWidth={0.6} />
+              ))}
+              <text x={xc} y={yB + 10} fontSize={FS - 1.5} textAnchor="middle" fill={ESTRIBO_TXT} {...HALO}>{textoRotuloEstribos(1, 0, ea.lineas[0])}</text>
+              <text x={xc} y={yB + 19} fontSize={FS - 1.5} textAnchor="middle" fill={ESTRIBO_TXT} {...HALO}>{ea.lineas[1]}</text>
+            </g>
+          );
+        })}
         <g clipPath={`url(#mem-clip-${n})`}>
           {barras.map((q) => (
             <path key={q.id_barra} d={q.geometria_svg.map(([px, py], i) => `${i ? "L" : "M"}${X(px)},${Y(py)}`).join(" ")}
-                  fill="none" stroke={NEGRO} strokeWidth={1.6} strokeLinejoin="round" />
+                  fill="none" stroke={colorBarra(q)} strokeWidth={1.6} strokeLinejoin="round" />
           ))}
-          {(() => {
-            const cajas: CajaTexto[] = [];
-            return barras.filter((q) => !q.tipo.startsWith("CORRIDA")).map((q) => {
-              const yy = Y(q.geometria_svg[q.gancho_inicio > 0 ? 1 : 0][1]);
-              const yt = q.cara === "sup" ? yy + 10 : yy - 3, texto = `${q.cantidad}ø${q.diametro}`;
-              const xt = ubicarEtiqueta([[X(Math.max(q.x_inicio, a.x_fin)), X(Math.min(q.x_fin, b.x_inicio))]], yt, texto.length * (FS - 1) * 0.56 + 4, FS, cajas);
-              return <text key={`t${q.id_barra}`} x={xt} y={yt} fontSize={FS - 1} textAnchor="middle" fill={NEGRO}>{texto}</text>;
-            });
-          })()}
+          {bastones.map((q) => {
+            const u = ubicados.get(q.id_barra);
+            return u ? (
+              <g key={`t${q.id_barra}`}>
+                {u.guia && <line x1={u.guia[0]} y1={u.guia[1]} x2={u.guia[2]} y2={u.guia[3]} stroke={colorBarra(q)} strokeWidth={0.4} />}
+                <text x={u.x} y={u.y} fontSize={FS - 1} textAnchor="middle" fill={colorBarra(q)} stroke={GRIS_VIGA} strokeWidth={2.5} paintOrder="stroke">{rotulo(q)}</text>
+              </g>
+            ) : null;
+          })}
         </g>
-        {(["sup", "inf"] as const).map((c) => {
-          const corr = barras.find((q) => q.tipo.startsWith("CORRIDA") && q.cara === c);
-          return corr ? <text key={c} x={X((a.x_fin + b.x_inicio) / 2)} y={c === "sup" ? yT - 3 : yB + 10} fontSize={FS - 1} textAnchor="middle" fill={NEGRO}>{`${corr.cantidad}ø${corr.diametro}`}</text> : null;
-        })}
-        <CotaH x1={X(a.x_inicio)} x2={X(a.x_fin)} y={yCotaApoyos} t={formatoCota(a.x_fin - a.x_inicio)} />
+        {corridas.map(({ c, texto, y }) => <text key={c} x={xm} y={y} fontSize={FS - 1} textAnchor="middle" fill="var(--sb-corrida)" {...HALO}>{texto}</text>)}
+        {/* Ancho de los apoyos solo si se dibujan enteros (los extremos); la luz libre siempre */}
+        {!vista.cortaIzq && <CotaH x1={X(a.x_inicio)} x2={X(a.x_fin)} y={yCotaApoyos} t={formatoCota(a.x_fin - a.x_inicio)} />}
         <CotaH x1={X(a.x_fin)} x2={X(b.x_inicio)} y={yCotaApoyos} t={formatoCota(t.x_fin - t.x_inicio)} />
-        <CotaH x1={X(b.x_inicio)} x2={X(b.x_fin)} y={yCotaApoyos} t={formatoCota(b.x_fin - b.x_inicio)} />
+        {!vista.cortaDer && <CotaH x1={X(b.x_inicio)} x2={X(b.x_fin)} y={yCotaApoyos} t={formatoCota(b.x_fin - b.x_inicio)} />}
         {cotasB.map((q, i) => {
           const ap = p.apoyos_render[q.apoyo_idx!];
           const yC = q.cara === "sup" ? yCotaApoyos + 14 * q.nivel_dibujo : yCotasInf + 14 * (q.nivel_dibujo - 1);
@@ -114,291 +289,567 @@ export function FiguraElevacion({ p, k, x = null, n }: { p: PayloadDiseno; k: nu
         {x != null && <>
           <line x1={X(x)} y1={yT - stub} x2={X(x)} y2={yB + stub + 16} stroke={NEGRO} strokeWidth={0.9} strokeDasharray="5 3" />
           <text x={X(x) + (X(x) > W - 90 ? -4 : 4)} y={yB + stub + 24} fontSize={FS} textAnchor={X(x) > W - 90 ? "end" : "start"} fill={NEGRO} fontStyle="italic"
-                stroke="#fff" strokeWidth={3} paintOrder="stroke">x = {x.toFixed(2)} m</text>
+                {...HALO}>x = {x.toFixed(2)} m</text>
         </>}
-        {est && <>
-          <text x={mx} y={yLeyenda + 6} fontSize={FS} fill={NEGRO}>{`Estribos 1ø${est.diametro}: ${distribucionEstribo(est)} c/ext.`}</text>
-          <text x={mx} y={yLeyenda + 18} fontSize={FS} fill={NEGRO}>{`${est.n_estribos} estribos · V(${formatoCota(t.b_cm / 100)}x${formatoCota(t.h_cm / 100)}) (${t.b_cm} × ${t.h_cm} cm)`}</text>
-        </>}
+        {est && <text x={xm} y={yLeyenda + 6} fontSize={FS} textAnchor="middle" fill={ESTRIBO_TXT}>{textoEstribos(est)}</text>}
+        <text x={xm} y={yLeyenda + 18} fontSize={FS} textAnchor="middle" fill={NEGRO}>{`V(${formatoCota(t.b_cm / 100)}x${formatoCota(t.h_cm / 100)})`}</text>
       </svg>
-      <Pie n={n}>{x != null ? `Elevación del Tramo ${k + 1} con el punto analizado` : `Elevación y armado del Tramo ${k + 1}`}</Pie>
+      <Pie n={n}>{x != null ? `Elevación del tramo ${k + 1} y punto analizado.` : `Elevación y armado del tramo ${k + 1}.`}</Pie>
     </figure>
   );
 }
 
-function DibujoSeccion({ s, traccion, ox, oy, k, leyenda }: { s: SeccionTransversal; traccion: "sup" | "inf" | null; ox: number; oy: number; k: number; leyenda: boolean }) {
-  const P = (x: number, y: number): [number, number] => [ox + x * k, oy + (s.h - y) * k];
-  const grupos = (cara: string) => {
+/** Rótulo de una cara como el del visor: bastones rellenos (●) y corridas en anillo (○), del mayor diámetro al menor.
+ *  Es la misma partesCara de DetalladoView: deben quedar iguales hasta llevarla a lib/seccionDibujo.ts. */
+function partesCara(s: SeccionTransversal, cara: "sup" | "inf"): { t: string; c: string; s: string }[] {
+  const grupos = (corrida: boolean) => {
     const m = new Map<string, number>();
-    s.varillas.filter((v) => v.cara === cara).forEach((v) => m.set(v.diametro, (m.get(v.diametro) ?? 0) + 1));
-    return [...m.entries()].map(([d, n]) => `${n}ø${d}`).join(" + ");
+    s.varillas.filter((v) => v.cara === cara && v.tipo.startsWith("CORRIDA") === corrida && v.tipo !== "PIEL")
+      .forEach((v) => m.set(v.diametro, (m.get(v.diametro) ?? 0) + 1));
+    return [...m.entries()].sort((a, b) => diamBarra(b[0]) - diamBarra(a[0])).map(([d, q]) => `${q}Ø${d}`).join(" + ");
   };
-  const lleno = (cara: string) => traccion === null || cara === traccion;
-  const W = s.b * k, H = s.h * k;
-  // Estribo de esquinas redondeadas (como en el taller) con su gancho a 135°
-  const xs = s.estribo.map((q) => P(q[0], q[1])[0]), ys = s.estribo.map((q) => P(q[0], q[1])[1]);
-  const ex0 = Math.min(...xs), ex1 = Math.max(...xs), ey0 = Math.min(...ys), ey1 = Math.max(...ys);
-  // Barras dentro del estribo, sin cruzar su línea, y esquinas del estribo concéntricas a ellas
-  const { circulos, radioEstribo: radio } = acomodarBarras(
-    s.varillas.map((v) => { const [cx, cy] = P(v.x, v.y); return { v, cx, cy, r: Math.max(2.6, v.r * k) }; }), ex0, ex1, ey0, ey1, 0.9);
-  const cotaX = ox - 14, cotaY = oy + H + 8;
+  return [{ t: grupos(false), c: "var(--sb-baston)", s: "● " }, { t: grupos(true), c: "var(--sb-corrida)", s: "○ " }].filter((q) => q.t);
+}
+const textoCara = (s: SeccionTransversal, cara: "sup" | "inf") =>
+  `${cara === "sup" ? "Sup.: " : "Inf.: "}${partesCara(s, cara).map((q) => q.s + q.t).join(" + ")}`;
+
+/** Cota vertical de la sección (peralte y espesor de losa), la pareja fina de CotaH como en el visor (cotaV de
+ *  dibujarSecciones): texto girado a un lado (`lado`), en notación de plano (.60). */
+function CotaV({ x, y1, y2, t, lado = 1 }: { x: number; y1: number; y2: number; t: string; lado?: 1 | -1 }) {
   return (
-    <g>
-      <rect x={ox} y={oy} width={W} height={H} fill={GRIS_SECCION} stroke={NEGRO} strokeWidth={1.1} />
-      <rect x={ex0} y={ey0} width={ex1 - ex0} height={ey1 - ey0} rx={radio} fill="none" stroke={NEGRO} strokeWidth={0.9} />
-      {s.gancho_estribo.map(([a, b], i) => <line key={i} x1={P(a[0], a[1])[0]} y1={P(a[0], a[1])[1]} x2={P(b[0], b[1])[0]} y2={P(b[0], b[1])[1]} stroke={NEGRO} strokeWidth={0.9} strokeLinecap="round" />)}
-      {circulos.map(({ v, cx, cy, r }, i) => (
-        <circle key={i} cx={cx} cy={cy} r={r} fill={lleno(v.cara) && v.cara !== "lateral" ? NEGRO : "#fff"} stroke={NEGRO} strokeWidth={0.6} />
-      ))}
-      {/* Cotas b y h con líneas de cota */}
-      <line x1={ox} y1={cotaY} x2={ox + W} y2={cotaY} stroke={NEGRO} strokeWidth={0.6} />
-      {[ox, ox + W].map((q) => <line key={q} x1={q - 3} y1={cotaY + 3} x2={q + 3} y2={cotaY - 3} stroke={NEGRO} strokeWidth={0.9} />)}
-      <text x={ox + W / 2} y={cotaY + 12} fontSize={FS} textAnchor="middle" fill={NEGRO} fontStyle="italic">b = {Math.round(s.b * 100)} cm</text>
-      <line x1={cotaX} y1={oy} x2={cotaX} y2={oy + H} stroke={NEGRO} strokeWidth={0.6} />
-      {[oy, oy + H].map((q) => <line key={q} x1={cotaX - 3} y1={q + 3} x2={cotaX + 3} y2={q - 3} stroke={NEGRO} strokeWidth={0.9} />)}
-      <text transform={`translate(${cotaX - 5},${oy + H / 2}) rotate(-90)`} fontSize={FS} textAnchor="middle" fill={NEGRO} fontStyle="italic">h = {Math.round(s.h * 100)} cm</text>
-      {leyenda && (["sup", "inf"] as const).map((c) => grupos(c) && (
-        <g key={c}>
-          <circle cx={ox + W + 18} cy={c === "sup" ? oy + 8 : oy + H - 8} r={3.2} fill={lleno(c) ? NEGRO : "#fff"} stroke={NEGRO} />
-          <text x={ox + W + 26} y={(c === "sup" ? oy + 8 : oy + H - 8) + 3.5} fontSize={FS} fill={NEGRO}>{grupos(c)}</text>
+    <g stroke={COTA}>
+      <line x1={x} y1={y1} x2={x} y2={y2} strokeWidth={0.45} />
+      {[y1, y2].map((y, i) => (
+        <g key={i}>
+          <line x1={x - 3} y1={y} x2={x + 3} y2={y} strokeWidth={0.35} />
+          <line x1={x - 2} y1={y + 2} x2={x + 2} y2={y - 2} strokeWidth={0.6} />
         </g>
       ))}
+      <text transform={`translate(${x + 9 * lado},${(y1 + y2) / 2}) rotate(-90)`} fontSize={FS - 1} textAnchor="middle" stroke="none" fill={COTA}>{t}</text>
     </g>
   );
 }
 
-/** Figura 2: sección en la abscisa analizada con el acero colocado (● tracción, ○ compresión / piel). */
-export function FiguraSeccion({ p, x, traccion, n, textoEstribo }: { p: PayloadDiseno; x: number; traccion: "sup" | "inf"; n: number; textoEstribo: string }) {
-  const base = p.secciones_transversales.reduce((m, s) => (Math.abs(s.x_global - x) < Math.abs(m.x_global - x) ? s : m));
-  const s = seccionesEditadas({ ...p, secciones_transversales: [{ ...base, x_global: x }] }, p.barras_despiece)[0];
-  const k = Math.min(170 / s.h, 120 / s.b);
-  const ox = 130, oy = 10;
+/**
+ * Sección de la viga como la del visor (DetalladoView, dibujarSecciones): el alma con la losa del modelo a cada lado (en
+ * T, en L o rectangular, lib/planoVigaElevacion), el estribo de esquinas redondeadas con su gancho a 135°, las corridas
+ * en anillo y los bastones rellenos a su diámetro, las cotas en notación de plano y debajo el acero de cada cara.
+ * `ss`: px por metro; (cx, yT): centro del alma y borde superior.
+ */
+function SeccionVisor({ s, cx, yT, ss, fs, estribo, titulo }: {
+  s: SeccionTransversal; cx: number; yT: number; ss: number; fs: number; estribo: string; titulo: string;
+}) {
+  const ala = ALA_SECCION, x0 = cx - (s.b * ss) / 2;
+  const P = (px: number, py: number): [number, number] => [x0 + px * ss, yT + (s.h - py) * ss];
+  const [ti, td] = losasSeccion(s);
+  const contorno = contornoConLosa(s.b, s.h, [ti, td], ala).map(([x, y]) => P(x, y));
+  // Barras dentro del estribo, a su diámetro, sin cruzar su línea ni pisarse (como el visor)
+  // Sin el contorno del estribo (dato viejo), uno a 4 cm de las caras para no dejar la figura en blanco
+  const est = s.estribo?.length ? s.estribo : [[0.04, 0.04], [s.b - 0.04, s.h - 0.04]];
+  const xsE = est.map((q) => q[0]), ysE = est.map((q) => q[1]);
+  const [ex0, ey0] = P(Math.min(...xsE), Math.max(...ysE)), [ex1, ey1] = P(Math.max(...xsE), Math.min(...ysE));
+  const { circulos, radioEstribo: radio } = acomodarBarras(
+    s.varillas.map((v) => { const [vx, vy] = P(v.x, v.y); return { v, cx: vx, cy: vy, r: Math.max(1.1, v.r * ss) }; }), ex0, ex1, ey0, ey1, 0.8);
+  const largoG = Math.max(7, 0.1 * ss), sepG = Math.max(1.2, 0.016 * ss), c45 = Math.SQRT1_2;
+  const [xa, ya] = P(0, 0), [xb] = P(s.b, 0), [, yh] = P(0, s.h);
+  const xr = P(s.b + (td ? ala : 0), 0)[0] + 12;
+  const piel = s.texto_piel && !/^no requerido/i.test(s.texto_piel);
+  const lineas: { t: string | { t: string; c: string; s: string }[]; tenue?: boolean }[] = [
+    { t: partesCara(s, "sup") }, { t: partesCara(s, "inf") }, ...(piel ? [{ t: `Lat.: ${s.texto_piel}`, tenue: true }] : []),
+    ...(estribo ? [{ t: `Est.: ${estribo}`, tenue: true }] : []),
+  ];
+  const y0 = ya + 33;
   return (
-    <figure className="my-3">
-      <svg viewBox={`0 0 440 ${s.h * k + 40}`} className="mx-auto w-[80%]" fontFamily="serif">
-        <DibujoSeccion s={s} traccion={traccion} ox={ox} oy={oy} k={k} leyenda />
-        <text x={ox + s.b * k + 14} y={oy + (s.h * k) / 2 + 3} fontSize={FS} fill={NEGRO}>{textoEstribo}</text>
-      </svg>
-      <Pie n={n}>Sección en x = {x.toFixed(2)} m (acero colocado)</Pie>
-    </figure>
+    <g>
+      <polygon points={contorno.map((q) => q.join(",")).join(" ")} fill={COLOR_SECCION.concreto} stroke={LINEA_CONCRETO} strokeWidth={0.8} strokeLinejoin="miter" />
+      {/* El alma continúa dentro de la losa */}
+      {([[0, ti], [s.b, td]] as const).map(([x, t]) => (t ? <line key={x} x1={P(x, s.h)[0]} y1={P(x, s.h)[1]} x2={P(x, s.h - t)[0]} y2={P(x, s.h - t)[1]}
+                                                                stroke={LINEA_CONCRETO} strokeWidth={0.5} strokeDasharray="2 1.5" /> : null))}
+      <rect x={ex0} y={ey0} width={ex1 - ex0} height={ey1 - ey0} rx={radio} fill="none" stroke="var(--sb-text)" strokeWidth={0.75} />
+      {[-1, 1].map((q) => {
+        const ax = ex0 + radio * 0.3 + q * sepG * c45 * 0.5, ay = ey0 + radio * 0.3 - q * sepG * c45 * 0.5;
+        return <line key={q} x1={ax} y1={ay} x2={ax + largoG * c45} y2={ay + largoG * c45} stroke="var(--sb-text)" strokeWidth={0.75} strokeLinecap="round" />;
+      })}
+      {circulos.map(({ v, cx: vx, cy: vy, r }, i) => {
+        const corrida = v.tipo.startsWith("CORRIDA"), color = corrida ? "var(--sb-corrida)" : v.tipo === "PIEL" ? "var(--sb-estribo)" : "var(--sb-baston)";
+        return <circle key={i} cx={vx} cy={vy} r={r} fill={corrida ? COLOR_SECCION.concreto : color} stroke={color} strokeWidth={0.6} />;
+      })}
+      <CotaH x1={xa} x2={xb} y={ya + 10} t={formatoCota(s.b)} abajo fina />
+      <CotaV x={xr} y1={yh} y2={ya} t={formatoCota(s.h)} />
+      {/* Espesor de la losa del modelo, por fuera de su ala (la izquierda; en una viga en L hacia la derecha, la derecha) */}
+      {ti > 0 && s.losa_izq !== undefined && <CotaV x={P(-ala, 0)[0] - 12} y1={yh} y2={P(0, s.h - ti)[1]} t={formatoCota(ti)} lado={-1} />}
+      {!(ti > 0 && s.losa_izq !== undefined) && td > 0 && s.losa_der !== undefined && <CotaV x={xr + 14} y1={yh} y2={P(0, s.h - td)[1]} t={formatoCota(td)} />}
+      {lineas.map((l, i) => (
+        <text key={i} x={cx} y={y0 + i * 11} fontSize={fs} textAnchor="middle" fill={l.tenue ? "var(--sb-text-dim)" : COTA}>
+          {typeof l.t === "string" ? l.t : <>
+            <tspan>{i === 0 ? "Sup.: " : "Inf.: "}</tspan>
+            {l.t.map((q, j) => <Fragment key={j}>{j > 0 && <tspan> + </tspan>}<tspan fill={q.c}>{q.s}</tspan><tspan>{q.t}</tspan></Fragment>)}
+          </>}
+        </text>
+      ))}
+      <text x={cx} y={y0 + lineas.length * 11 + 6} fontSize={FS} textAnchor="middle" fill={NEGRO}>{titulo}</text>
+    </g>
   );
 }
 
-/** Figura 3: cara izquierda, centro de la luz y cara derecha del tramo, cada una con su leyenda de acero y estribo. */
+/** Cara izquierda, centro de la luz y cara derecha del tramo, con el dibujo de sección del visor. */
 export function FiguraTresSecciones({ p, k, n, estribo }: {
   p: PayloadDiseno; k: number; n: number; estribo: (posicion: "izq" | "centro" | "der") => string;
 }) {
   const secs = seccionesEditadas(p, p.barras_despiece, p.estribos_render).filter((s) => s.tramo_idx === k);
   const orden = ["izq", "centro", "der"].map((pos) => secs.find((s) => s.posicion === pos)).filter(Boolean) as SeccionTransversal[];
   if (!orden.length) return null;
-  const hMax = Math.max(...orden.map((s) => s.h)), bMax = Math.max(...orden.map((s) => s.b));
-  const k_ = Math.min(96 / hMax, 62 / bMax);
+  const W = 600, SLOT = W / 3;
+  const hMax = Math.max(...orden.map((s) => s.h));
+  // Del mayor tamaño que deja el tercio (con las alas, la cota de la losa y el rótulo de acero más largo), sin deformarla
+  const anchoTxt = Math.max(...orden.flatMap((s) => [textoCara(s, "sup"), textoCara(s, "inf")]).map((t) => t.length * (FS - 1.5) * 0.52));
+  // Ancho útil del tercio: el contorno con sus alas más las dos cotas verticales (≈ 26 px por lado)
+  const ss = Math.min(150 / hMax, ...orden.map((s) => (SLOT - 62) / (s.b + 2 * ALA_SECCION)));
+  const fs = anchoTxt > SLOT - 8 ? ((SLOT - 8) / anchoTxt) * (FS - 1.5) : FS - 1.5;
   const titulos: Record<string, string> = { izq: "Cara izquierda", centro: "Centro de la luz", der: "Cara derecha" };
+  const piel = orden.some((s) => s.texto_piel && !/^no requerido/i.test(s.texto_piel));
+  const yT = 10, alto = yT + hMax * ss + 33 + (piel ? 4 : 3) * 11 + 12;
   return (
     <figure className="my-3">
-      <svg viewBox={`0 0 600 ${hMax * k_ + 60}`} className="w-full" fontFamily="serif">
-        {orden.map((s, i) => {
-          const ox = 26 + i * 200, oy = 10;
-          return (
-            <g key={s.id_corte}>
-              <DibujoSeccion s={s} traccion={null} ox={ox} oy={oy} k={k_} leyenda />
-              <text x={ox + s.b * k_ + 18} y={oy + (s.h * k_) / 2 + 3} fontSize={FS - 1.5} fill={NEGRO}>{estribo(s.posicion)}</text>
-              <text x={ox + (s.b * k_) / 2 + 40} y={oy + s.h * k_ + 34} fontSize={FS + 1} textAnchor="middle" fill={NEGRO}>{titulos[s.posicion]}</text>
-            </g>
-          );
-        })}
+      <svg viewBox={`0 0 ${W} ${alto}`} className="w-full" fontFamily="serif">
+        {orden.map((s, i) => (
+          <SeccionVisor key={s.id_corte} s={s} cx={SLOT * (i + 0.5)} yT={yT + (hMax - s.h) * ss} ss={ss} fs={fs} estribo={estribo(s.posicion)} titulo={titulos[s.posicion]} />
+        ))}
       </svg>
-      <Pie n={n}>Secciones de la viga: cara izquierda, centro de la luz y cara derecha (acero colocado)</Pie>
+      <Pie n={n}>Secciones en las caras y en el centro de la luz.</Pie>
     </figure>
   );
 }
 
-/** Momento del tramo: envolvente Mu con la que se diseña (relleno) y ϕMn del acero colocado (línea). */
-export function FiguraMomento({ p, k, n }: { p: PayloadDiseno; k: number; n: number }) {
+/** Apoyo (columna o placa) de hasta este ancho: entero, con sus dos caras, como en el visor. Uno más ancho (placa) se
+ *  corta con una rotura a ANCHO_APOYO_DIAG de su cara, para que no le quite escala al diagrama. */
+const ANCHO_APOYO_ENTERO = 1.0, ANCHO_APOYO_DIAG = 0.45;
+const anchoApoyoDiag = (ap: ApoyoRender) => {
+  const w = ap.x_fin - ap.x_inicio;
+  return !esApoyoVertical(ap) ? 0 : w <= ANCHO_APOYO_ENTERO + 1e-6 ? w : ANCHO_APOYO_DIAG;
+};
+
+/**
+ * Franja de un diagrama del tramo, como la del visor (marcoDiagrama): la viga es una sola línea base y las columnas o
+ * placas de apoyo se ven en corte, con sus caras y roturas arriba y abajo; `alto` px a cada lado de la base.
+ */
+function escalaDiagrama(p: PayloadDiseno, k: number, W: number, mx: number) {
   const c = p.curvas_analiticas[k];
-  const W = 600, x0 = 62, x1 = W - 16, alto = 74;
+  const xi = c.x_global[0], xf = c.x_global[c.x_global.length - 1];
+  const ancho = anchoApoyoDiag;
+  const a = p.apoyos_render[k], b = p.apoyos_render[k + 1];
+  const x0 = xi - ancho(a), x1 = xf + ancho(b);
+  const X = (v: number) => mx + ((v - x0) / Math.max(1e-6, x1 - x0)) * (W - 2 * mx);
+  // Cada apoyo vertical: de su cara hacia afuera; `entero` si se ve todo su ancho (su cara exterior cierra el corte)
+  const apoyos = ([[a, xi, -1], [b, xf, 1]] as const).filter(([ap]) => esApoyoVertical(ap)).map(([ap, cara, lado]) => {
+    const w = ancho(ap);
+    return { cara, fuera: cara + lado * w, entero: ap.x_fin - ap.x_inicio <= ANCHO_APOYO_ENTERO + 1e-6, lado };
+  });
+  return { c, xi, xf, X, apoyos };
+}
+
+function ApoyosDiagrama({ X, apoyos, yBase, alto }: { X: (v: number) => number; apoyos: ReturnType<typeof escalaDiagrama>["apoyos"]; yBase: number; alto: number }) {
+  const y0 = yBase - alto - 8, y1 = yBase + alto + 8;
+  return (
+    <g>
+      {apoyos.map(({ cara, fuera, entero }, i) => {
+        const xa = X(Math.min(cara, fuera)), xb = X(Math.max(cara, fuera));
+        return (
+          <g key={i}>
+            <rect x={xa} y={y0} width={xb - xa} height={y1 - y0} fill={GRIS_APOYO} stroke="none" />
+            <line x1={X(cara)} y1={y0} x2={X(cara)} y2={y1} stroke={LINEA_CONCRETO} strokeWidth={1} />
+            {entero ? <line x1={X(fuera)} y1={y0} x2={X(fuera)} y2={y1} stroke={LINEA_CONCRETO} strokeWidth={1} />
+              : <RoturaV x={X(fuera)} y1={y0} y2={y1} />}
+            <Rotura x1={xa} x2={xb} y={y0} />
+            <Rotura x1={xa} x2={xb} y={y1} />
+          </g>
+        );
+      })}
+    </g>
+  );
+}
+
+/** Lugares de un valor junto a un extremo de su curva (px, py): `desde` 1 en el extremo izquierdo y −1 en el derecho. */
+const lugaresExtremoMem = (px: number, py: number, desde: 1 | -1, arribaPrimero: boolean): LugarTexto[] => {
+  const ys = arribaPrimero ? [py - 4, py + 11, py - 13, py + 20] : [py + 11, py - 4, py + 20, py - 13];
+  return [6, 18, 34].flatMap((dx) => ys.map((y) => ({ x: px + desde * dx, y, anchor: desde > 0 ? "start" as const : "end" as const })));
+};
+/** Lugares de un valor de un tramo (xa a xb, px): encima o debajo de su punto y algo corrido a los lados, sin salir. */
+const lugaresMedioMem = (px: number, py: number, arribaPrimero: boolean, xa: number, xb: number, w: number): LugarTexto[] => {
+  const ys = arribaPrimero ? [py - 4, py + 11, py - 13, py + 20] : [py + 11, py - 4, py + 20, py - 13];
+  const m = w / 2 + 3, dentro = (x: number) => Math.min(Math.max(x, xa + m), Math.max(xa + m, xb - m));
+  return [0, -28, 28, -56, 56].flatMap((dx) => ys.map((y) => ({ x: dentro(px + dx), y, anchor: "middle" as const })));
+};
+interface ValorMem { t: string; color: string; lugares: LugarTexto[] }
+/** Valores de un diagrama sin tapar curvas ni otros textos (el mismo criterio del visor), con halo del fondo. */
+function ValoresDiagrama({ valores, trazos, ocupadas = [] }: { valores: ValorMem[]; trazos: Trazo[]; ocupadas?: CajaTexto[] }) {
+  const cajas = [...ocupadas];
+  return (
+    <g>
+      {valores.map((v, i) => {
+        const l = ubicarRotulo(v.lugares, anchoTexto(v.t, FS - 1), FS - 1, trazos, cajas);
+        return <text key={i} x={l.x} y={l.y} fontSize={FS - 1} textAnchor={l.anchor} fill={v.color} {...HALO}>{v.t}</text>;
+      })}
+    </g>
+  );
+}
+
+/** Curva de capacidad en gris pizarra, en rojo los segmentos donde no alcanza la demanda (como el visor). */
+function CurvaCapacidad({ xs, cap, dem, X, Y }: { xs: number[]; cap: number[]; dem: number[]; X: (v: number) => number; Y: (v: number) => number }) {
+  const tramos: { color: string; pts: string[] }[] = [];
+  for (let i = 0; i < xs.length - 1; i++) {
+    const color = cap[i] < dem[i] - 1e-3 || cap[i + 1] < dem[i + 1] - 1e-3 ? "var(--sb-fail)" : "var(--sb-phi)";
+    if (tramos[tramos.length - 1]?.color !== color) tramos.push({ color, pts: [`${X(xs[i])},${Y(cap[i])}`] });
+    tramos[tramos.length - 1].pts.push(`${X(xs[i + 1])},${Y(cap[i + 1])}`);
+  }
+  return <g>{tramos.map((q, i) => <polyline key={i} points={q.pts.join(" ")} fill="none" stroke={q.color} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />)}</g>;
+}
+
+/** Área de un diagrama desde la base: relleno suave y su borde solo por la curva (no cierra sobre la base). */
+function AreaDiagrama({ xs, vals, X, Y, yBase, fill, stroke }: { xs: number[]; vals: number[]; X: (v: number) => number; Y: (v: number) => number; yBase: number; fill: string; stroke: string }) {
+  const pts = xs.map((q, i) => `${X(q)},${Y(vals[i])}`);
+  return (
+    <g>
+      <polygon points={`${X(xs[0])},${yBase} ${pts.join(" ")} ${X(xs[xs.length - 1])},${yBase}`} fill={fill} stroke="none" />
+      <polyline points={pts.join(" ")} fill="none" stroke={stroke} strokeWidth={1.2} strokeLinejoin="round" />
+    </g>
+  );
+}
+
+/** Momento del tramo como el diagrama del visor: envolvente Mu (relleno: negativo arriba, positivo abajo) y ϕMn del
+ *  acero colocado (línea pizarra; roja donde no alcanza), con los apoyos en corte y los valores que deciden. */
+export function FiguraMomento({ p, k, n }: { p: PayloadDiseno; k: number; n: number }) {
+  const W = 600, alto = 70;
+  const { c, xi, xf, X, apoyos } = escalaDiagrama(p, k, W, 34);
+  const xs = c.x_global, nx = xs.length - 1, kc = Math.floor(nx / 2);
   const muN = c.Mu_neg.map(Math.abs), muP = c.Mu_pos.map((v) => Math.max(0, v));
   const capN = c.phiMn_sup.map(Math.abs), capP = c.phiMn_inf.map(Math.abs);
   const maxM = Math.max(1, ...muN, ...muP, ...capN, ...capP);
-  const xi = c.x_global[0], xf = c.x_global[c.x_global.length - 1];
-  const X = (v: number) => x0 + ((v - xi) / Math.max(1e-6, xf - xi)) * (x1 - x0);
-  const yBase = alto + 14;
+  const yBase = alto + 22;
   const Yn = (v: number) => yBase - (v / maxM) * alto, Yp = (v: number) => yBase + (v / maxM) * alto;
-  const area = (vals: number[], Y: (v: number) => number) =>
-    `M${X(xi)},${yBase} ${c.x_global.map((q, i) => `L${X(q)},${Y(vals[i])}`).join(" ")} L${X(xf)},${yBase} Z`;
-  const linea = (vals: number[], Y: (v: number) => number) => c.x_global.map((q, i) => `${i ? "L" : "M"}${X(q)},${Y(vals[i])}`).join(" ");
-  const kN = muN.indexOf(Math.max(...muN)), kP = muP.indexOf(Math.max(...muP));
+  const traza = (vals: number[], Y: (v: number) => number): Trazo => xs.map((q, i) => [X(q), Y(vals[i])]);
+  const trazos: Trazo[] = [
+    [[X(xi), yBase], [X(xf), yBase]], ...apoyos.flatMap(({ cara }) => [[[X(cara), yBase - alto - 8], [X(cara), yBase + alto + 8]] as Trazo]),
+    traza(muN, Yn), traza(capN, Yn), traza(muP, Yp), traza(capP, Yp),
+  ];
+  const xa = X(xi), xb = X(xf), f2 = (v: number) => v.toFixed(2);
+  const valores: ValorMem[] = [];
+  ([[0, 1], [nx, -1]] as const).forEach(([i, desde]) => {
+    if (muN[i] >= 0.005) valores.push({ t: f2(muN[i]), color: "var(--sb-mneg-stroke)", lugares: lugaresExtremoMem(X(xs[i]), Yn(muN[i]), desde, false) });
+  });
+  // ϕMn primero, por fuera de su línea; Mu⁺ después, dentro de su área: cada valor junto a su curva
+  ([[capN, muN, Yn, true], [capP, muP, Yp, false]] as const).forEach(([cap, dem, Y, arriba]) => {
+    const t = f2(cap[kc]);
+    valores.push({ t, color: cap[kc] < dem[kc] - 1e-3 ? "var(--sb-fail)" : "var(--sb-phi)", lugares: lugaresMedioMem(X(xs[kc]), Y(cap[kc]), arriba, xa, xb, anchoTexto(t, FS - 1)) });
+  });
+  const kP = muP.reduce((m, v, i) => (v > muP[m] ? i : m), 0);
+  if (muP[kP] > 0.005) valores.push({ t: f2(muP[kP]), color: "var(--sb-mpos-stroke)", lugares: lugaresMedioMem(X(xs[kP]), Yp(muP[kP]), true, xa, xb, anchoTexto(f2(muP[kP]), FS - 1)) });
   return (
     <figure className="my-3">
-      <svg viewBox={`0 0 ${W} ${2 * alto + 52}`} className="w-full" fontFamily="serif">
-        <path d={area(muN, Yn)} fill="#9a9a9a" stroke={NEGRO} strokeWidth={0.6} />
-        <path d={area(muP, Yp)} fill="#d4d4d4" stroke={NEGRO} strokeWidth={0.6} />
-        <line x1={x0} y1={yBase} x2={x1} y2={yBase} stroke={NEGRO} strokeWidth={1} />
-        <path d={linea(capN, Yn)} fill="none" stroke={NEGRO} strokeWidth={1.4} />
-        <path d={linea(capP, Yp)} fill="none" stroke={NEGRO} strokeWidth={1.4} />
-        {[x0, x1].map((q) => <line key={q} x1={q} y1={yBase - alto - 4} x2={q} y2={yBase + alto + 4} stroke={NEGRO} strokeWidth={0.6} />)}
-        <text x={x0 - 5} y={Yn(maxM) + 4} fontSize={FS - 1} textAnchor="end" fill={NEGRO}>{maxM.toFixed(2)} t·m</text>
-        <text x={x0 - 5} y={Yp(maxM)} fontSize={FS - 1} textAnchor="end" fill={NEGRO}>{maxM.toFixed(2)} t·m</text>
-        {muN[kN] > 0.005 && <text x={X(c.x_global[kN]) + (kN < c.x_global.length / 2 ? 4 : -4)} y={yBase - 5} fontSize={FS - 1} textAnchor={kN < c.x_global.length / 2 ? "start" : "end"}
-                                  fill={NEGRO} stroke="#fff" strokeWidth={2.5} paintOrder="stroke">Mu⁻ = {muN[kN].toFixed(2)}</text>}
-        {muP[kP] > 0.005 && <text x={X(c.x_global[kP]) + (kP < c.x_global.length / 3 ? 4 : kP > (2 * c.x_global.length) / 3 ? -4 : 0)} y={yBase + 11} fontSize={FS - 1}
-                                  textAnchor={kP < c.x_global.length / 3 ? "start" : kP > (2 * c.x_global.length) / 3 ? "end" : "middle"}
-                                  fill={NEGRO} stroke="#fff" strokeWidth={2.5} paintOrder="stroke">Mu⁺ = {muP[kP].toFixed(2)}</text>}
-        <text x={(x0 + x1) / 2} y={2 * alto + 44} fontSize={FS} textAnchor="middle" fill={NEGRO}>Tramo {k + 1} · Ln = {(xf - xi).toFixed(2)} m</text>
+      <svg viewBox={`0 0 ${W} ${2 * alto + 66}`} className="w-full" fontFamily="serif">
+        <ApoyosDiagrama X={X} apoyos={apoyos} yBase={yBase} alto={alto} />
+        <AreaDiagrama xs={xs} vals={muN} X={X} Y={Yn} yBase={yBase} fill="var(--sb-mneg-fill)" stroke="var(--sb-mneg-stroke)" />
+        <AreaDiagrama xs={xs} vals={muP} X={X} Y={Yp} yBase={yBase} fill="var(--sb-mpos-fill)" stroke="var(--sb-mpos-stroke)" />
+        <line x1={xa} y1={yBase} x2={xb} y2={yBase} stroke={LINEA_CONCRETO} strokeWidth={1} />
+        <CurvaCapacidad xs={xs} cap={capN} dem={muN} X={X} Y={Yn} />
+        <CurvaCapacidad xs={xs} cap={capP} dem={muP} X={X} Y={Yp} />
+        <ValoresDiagrama valores={valores} trazos={trazos} />
+        <Leyenda y={2 * alto + 58} x={W / 2} items={[["area", "var(--sb-mneg-fill)", "var(--sb-mneg-stroke)", "M_u −"], ["area", "var(--sb-mpos-fill)", "var(--sb-mpos-stroke)", "M_u +"], ["linea", "none", "var(--sb-phi)", "ϕM_n"]]} />
       </svg>
-      <Pie n={n}>Momento: envolvente Mu (relleno) y resistencia ϕMn del acero colocado (línea)</Pie>
+      <Pie n={n}>Momentos del tramo {k + 1}, en tonf·m (L<sub>n</sub> = {(xf - xi).toFixed(2)} m).</Pie>
     </figure>
   );
 }
 
-/** Momento torsor del tramo: envolvente Tu, umbral de torsión y, en la memoria por punto, la abscisa analizada. */
+/** Momento torsor del tramo con la misma franja del diagrama de momentos: envolvente Tu, umbral de torsión (ϕT umbral,
+ *  a trazos) y, en la memoria por punto, la abscisa analizada. */
 export function FiguraTorsor({ p, k, n, umbral, x }: { p: PayloadDiseno; k: number; n: number; umbral: number; x?: number }) {
-  const c = p.curvas_analiticas[k];
-  if (!c.Tu_max || !c.Tu_min) return null;
-  const W = 600, x0 = 62, x1 = W - 16, alto = 60, yBase = alto + 12;
-  const maxT = Math.max(umbral * 1.1, 0.01, ...c.Tu_max.map(Math.abs), ...c.Tu_min.map(Math.abs));
-  const xi = c.x_global[0], xf = c.x_global[c.x_global.length - 1];
-  const X = (v: number) => x0 + ((v - xi) / Math.max(1e-6, xf - xi)) * (x1 - x0);
+  const c0 = p.curvas_analiticas[k];
+  if (!c0.Tu_max || !c0.Tu_min) return null;
+  const W = 600, alto = 56;
+  const { c, xi, xf, X, apoyos } = escalaDiagrama(p, k, W, 34);
+  const tMax = c.Tu_max!, tMin = c.Tu_min!, xs = c.x_global;
+  const maxT = Math.max(umbral * 1.15, 0.01, ...tMax.map(Math.abs), ...tMin.map(Math.abs));
+  const yBase = alto + 18;
   const Y = (v: number) => yBase - (v / maxT) * alto;
-  const area = (vals: number[]) => `M${X(xi)},${yBase} ${c.x_global.map((q, i) => `L${X(q)},${Y(vals[i])}`).join(" ")} L${X(xf)},${yBase} Z`;
   const pico = (vals: number[], f: (a: number, b: number) => boolean) => vals.reduce((m, v, i) => (f(v, vals[m]) ? i : m), 0);
-  const iMax = pico(c.Tu_max, (a, b) => a > b), iMin = pico(c.Tu_min, (a, b) => a < b);
+  const iMax = pico(tMax, (a, b) => a > b), iMin = pico(tMin, (a, b) => a < b);
+  const xa = X(xi), xb = X(xf);
+  const trazos: Trazo[] = [
+    [[xa, yBase], [xb, yBase]], [[xa, Y(umbral)], [xb, Y(umbral)]], [[xa, Y(-umbral)], [xb, Y(-umbral)]],
+    xs.map((q, i) => [X(q), Y(tMax[i])]), xs.map((q, i) => [X(q), Y(tMin[i])]),
+    ...apoyos.map(({ cara }): Trazo => [[X(cara), yBase - alto - 8], [X(cara), yBase + alto + 8]]),
+  ];
+  const valores: ValorMem[] = [
+    ...(Math.abs(tMax[iMax]) > 0.005 ? [{ t: tMax[iMax].toFixed(2), color: "var(--sb-mneg-stroke)", lugares: lugaresMedioMem(X(xs[iMax]), Y(tMax[iMax]), true, xa, xb, 26) }] : []),
+    ...(Math.abs(tMin[iMin]) > 0.005 ? [{ t: tMin[iMin].toFixed(2).replace("-", "−"), color: "var(--sb-mneg-stroke)", lugares: lugaresMedioMem(X(xs[iMin]), Y(tMin[iMin]), false, xa, xb, 30) }] : []),
+  ];
+  // Rótulo del umbral junto a su línea (arriba o abajo, en un extremo) donde no lo toque la curva Tu; escrito como en la
+  // leyenda. El subíndice baja 2.5 px: la caja se mide con la base corrida 2 px y 4 px más alta
+  const tU = `ϕT_umbral = ${umbral.toFixed(2)}`, fsU = FS - 1.5, wU = anchoTexto(tU.replace("_", ""), fsU) - 3, yU = Y(umbral);
+  const lugaresU: LugarTexto[] = [
+    { x: xb - 4, y: yU - 6, anchor: "end" }, { x: xb - 4, y: yU + 10, anchor: "end" },
+    { x: xa + 4, y: yU - 6, anchor: "start" }, { x: xa + 4, y: yU + 10, anchor: "start" },
+  ];
+  const ocupadas: CajaTexto[] = [];
+  const lU = ubicarRotulo(lugaresU.map((l) => ({ ...l, y: l.y + 2 })), wU, fsU + 4,
+    trazos.filter((_, i) => i !== 1), ocupadas);
   return (
     <figure className="my-3">
-      <svg viewBox={`0 0 ${W} ${2 * alto + 42}`} className="w-full" fontFamily="serif">
-        <path d={area(c.Tu_max)} fill="#c9c9c9" stroke={NEGRO} strokeWidth={0.6} />
-        <path d={area(c.Tu_min)} fill="#c9c9c9" stroke={NEGRO} strokeWidth={0.6} />
-        <line x1={x0} y1={yBase} x2={x1} y2={yBase} stroke={NEGRO} strokeWidth={1} />
-        {[umbral, -umbral].map((u) => <line key={u} x1={x0} y1={Y(u)} x2={x1} y2={Y(u)} stroke={NEGRO} strokeWidth={0.6} strokeDasharray="5 3" />)}
-        {[x0, x1].map((q) => <line key={q} x1={q} y1={yBase - alto - 4} x2={q} y2={yBase + alto + 4} stroke={NEGRO} strokeWidth={0.6} />)}
-        <text x={x0 - 5} y={Y(maxT) + 4} fontSize={FS - 1} textAnchor="end" fill={NEGRO}>{maxT.toFixed(2)} t·m</text>
-        <text x={x0 - 5} y={Y(-maxT)} fontSize={FS - 1} textAnchor="end" fill={NEGRO}>{(-maxT).toFixed(2)} t·m</text>
-        <text x={x1 - 3} y={Y(umbral) - 3} fontSize={FS - 1.5} textAnchor="end" fill={NEGRO} stroke="#fff" strokeWidth={2.5} paintOrder="stroke">ϕTu umbral = {umbral.toFixed(2)}</text>
-        <text x={X(c.x_global[iMax])} y={Y(c.Tu_max[iMax]) - 3} fontSize={FS - 1} textAnchor={iMax < c.x_global.length / 2 ? "start" : "end"} fill={NEGRO} stroke="#fff" strokeWidth={2.5} paintOrder="stroke">{c.Tu_max[iMax].toFixed(2)}</text>
-        <text x={X(c.x_global[iMin])} y={Y(c.Tu_min[iMin]) + 10} fontSize={FS - 1} textAnchor={iMin < c.x_global.length / 2 ? "start" : "end"} fill={NEGRO} stroke="#fff" strokeWidth={2.5} paintOrder="stroke">{c.Tu_min[iMin].toFixed(2)}</text>
-        {x != null && <line x1={X(x)} y1={yBase - alto - 4} x2={X(x)} y2={yBase + alto + 4} stroke={NEGRO} strokeWidth={0.9} strokeDasharray="2 2" />}
-        <text x={(x0 + x1) / 2} y={2 * alto + 36} fontSize={FS} textAnchor="middle" fill={NEGRO}>Tramo {k + 1} · Ln = {(xf - xi).toFixed(2)} m</text>
+      <svg viewBox={`0 0 ${W} ${2 * alto + 62}`} className="w-full" fontFamily="serif">
+        <ApoyosDiagrama X={X} apoyos={apoyos} yBase={yBase} alto={alto} />
+        <AreaDiagrama xs={xs} vals={tMax} X={X} Y={Y} yBase={yBase} fill="var(--sb-mneg-fill)" stroke="var(--sb-mneg-stroke)" />
+        <AreaDiagrama xs={xs} vals={tMin} X={X} Y={Y} yBase={yBase} fill="var(--sb-mneg-fill)" stroke="var(--sb-mneg-stroke)" />
+        <line x1={xa} y1={yBase} x2={xb} y2={yBase} stroke={LINEA_CONCRETO} strokeWidth={1} />
+        {[umbral, -umbral].map((u) => <line key={u} x1={xa} y1={Y(u)} x2={xb} y2={Y(u)} stroke="var(--sb-phi)" strokeWidth={0.8} strokeDasharray="4 3" />)}
+        <TextoSub t={tU} x={lU.x} y={lU.y - 2} fontSize={fsU} textAnchor={lU.anchor} fill="var(--sb-phi)" {...HALO} />
+        <ValoresDiagrama valores={valores} trazos={trazos} ocupadas={ocupadas} />
+        {x != null && <line x1={X(x)} y1={yBase - alto - 8} x2={X(x)} y2={yBase + alto + 8} stroke={NEGRO} strokeWidth={0.9} strokeDasharray="5 3" />}
+        <Leyenda y={2 * alto + 54} x={W / 2} items={[["area", "var(--sb-mneg-fill)", "var(--sb-mneg-stroke)", "T_u"], ["linea", "none", "var(--sb-phi)", "ϕT_umbral"]]} dash={{ "ϕT_umbral": "4 3" }} />
       </svg>
-      <Pie n={n}>Momento torsor: envolvente Tu y umbral de torsión (línea discontinua){x != null ? ", con el punto analizado" : ""}</Pie>
+      <Pie n={n}>Momento torsor T<sub>u</sub> del tramo {k + 1}, en tonf·m.</Pie>
     </figure>
   );
 }
 
-/** Despiece del acero que pasa por el tramo: una línea por barra con cantidad, diámetro, longitud total y ganchos. */
+/** Despiece del acero del tramo (sus barras, las mismas de la elevación), como el del visor (dibujarDespiece): una línea
+ *  por barra del color de su tipo con cantidad, diámetro y longitud total; debajo, en gris, el largo recto, y a la altura
+ *  de la barra el de cada gancho; «…» en la línea de la barra que pasa el apoyo y sigue en el tramo vecino. Tamaños con
+ *  las escalas del visor: rótulo del tamaño del acero de la elevación y largos un punto menor. */
 export function FiguraDespiece({ p, k, n }: { p: PayloadDiseno; k: number; n: number }) {
-  const a = p.apoyos_render[k], b = p.apoyos_render[k + 1];
-  const x0 = a.x_inicio, x1 = b.x_fin, W = 600, mx = 34;
-  const X = (v: number) => mx + ((Math.min(x1, Math.max(x0, v)) - x0) / Math.max(1e-6, x1 - x0)) * (W - 2 * mx);
-  const PASO = 25;
-  let y = 12;
+  const { x0, x1, barras } = vistaTramo(p, k);
+  const W = 600, mx = 40;
+  const esc = (W - 2 * mx) / Math.max(1e-6, x1 - x0);
+  const X = (v: number) => mx + (Math.min(x1, Math.max(x0, v)) - x0) * esc;
+  const PASO = 24, fsR = FS - 1, fsL = FS - 2, PUNTOS = 12;   // fila del visor (22 a su letra de 9), ancho del «…»
+  const sigue = barras.some((q) => q.x_inicio < x0 - 1e-6 || q.x_fin > x1 + 1e-6);
+  const rotulo = (q: BarraDespiece) => `${q.cantidad}Ø${q.diametro}  L = ${formatoCota(q.longitud_total)}`;
+  // Rótulo al centro de lo que se ve. Si es más ancho que la barra y un extremo está tomado (el «…» de la barra que
+  // sigue, o el gancho que sube en el acero inferior, como en el visor), arranca junto a ese extremo hacia el otro
+  const lugarRotulo = (q: BarraDespiece): { a: number; z: number; anchor: "start" | "middle" | "end" } => {
+    const xa = X(q.x_inicio), xb = X(q.x_fin), w = anchoTexto(rotulo(q), fsR), c = (xa + xb) / 2;
+    const ini = q.x_inicio >= x0 - 1e-6, fin = q.x_fin <= x1 + 1e-6;
+    const tomadoIzq = !ini || (q.cara === "inf" && q.gancho_inicio > 0), tomadoDer = !fin || (q.cara === "inf" && q.gancho_fin > 0);
+    if (w + 8 > xb - xa && tomadoIzq !== tomadoDer) return tomadoIzq ? { a: xa + 4, z: xa + 4 + w, anchor: "start" } : { a: xb - 4 - w, z: xb - 4, anchor: "end" };
+    return { a: c - w / 2, z: c + w / 2, anchor: "middle" };
+  };
+  let y = 6;
   const grupos = (["sup", "inf"] as const).map((cara) => {
-    const lista = p.barras_despiece.filter((q) => q.cara === cara && q.x_fin > x0 && q.x_inicio < x1)
+    const yH = y + 10;
+    const lista = barras.filter((q) => q.cara === cara)
       .sort((q, r) => Number(!q.tipo.startsWith("CORRIDA")) - Number(!r.tipo.startsWith("CORRIDA")) || q.x_inicio - r.x_inicio);
-    const filas: number[] = [];
+    // Fila de cada barra: la primera donde caben su trazo (0.4 m tras la anterior) y sus textos (rótulo, ganchos y «…»)
+    const filas: { barra: number; texto: number }[] = [];
     const filaDe = lista.map((q) => {
-      let f = filas.findIndex((fin) => fin + 0.4 < q.x_inicio);
-      if (f < 0) { filas.push(q.x_fin); f = filas.length - 1; } else filas[f] = q.x_fin;
+      const xa = X(q.x_inicio), xb = X(q.x_fin), r = lugarRotulo(q);
+      const ini = q.x_inicio >= x0 - 1e-6, fin = q.x_fin <= x1 + 1e-6;
+      const izq = !ini ? xa - PUNTOS : q.gancho_inicio > 0 ? xa - 4 - anchoTexto(formatoCota(q.gancho_inicio), fsL) : xa;
+      const der = !fin ? xb + PUNTOS : q.gancho_fin > 0 ? xb + 4 + anchoTexto(formatoCota(q.gancho_fin), fsL) : xb;
+      const desde = Math.min(izq, r.a), hasta = Math.max(der, r.z);
+      let f = filas.findIndex((fl) => fl.barra + 0.4 * esc < xa && fl.texto + 6 < desde);
+      if (f < 0) { filas.push({ barra: xb, texto: hasta }); f = filas.length - 1; } else filas[f] = { barra: xb, texto: hasta };
       return f;
     });
-    const y0 = y + 12;
+    const y0 = yH + 14;
     y = y0 + filas.length * PASO + 6;
-    return { cara, lista, filaDe, y0 };
+    return { cara, lista, filaDe, y0, yH };
   });
   return (
     <figure className="my-3">
       <svg viewBox={`0 0 ${W} ${y}`} className="w-full" fontFamily="serif">
-        {grupos.map(({ cara, lista, filaDe, y0 }) => (
+        {grupos.map(({ cara, lista, filaDe, y0, yH }) => (
           <g key={cara}>
-            <text x={0} y={y0 - 4} fontSize={FS - 1} fontStyle="italic" fill={NEGRO}>{cara === "sup" ? "Acero superior" : "Acero inferior"}</text>
+            <text x={mx - 30} y={yH} fontSize={fsR} fill={GRIS_LINEA}>{cara === "sup" ? "Acero superior" : "Acero inferior"}</text>
             {lista.map((q, i) => {
-              const yy = y0 + filaDe[i] * PASO + 12, s = cara === "sup" ? 1 : -1;
-              const ini = q.x_inicio >= x0, fin = q.x_fin <= x1;
-              const xa = X(q.x_inicio), xb = X(q.x_fin);
+              const yy = y0 + filaDe[i] * PASO + 6, s = cara === "sup" ? 1 : -1;
+              const ini = q.x_inicio >= x0 - 1e-6, fin = q.x_fin <= x1 + 1e-6;
+              const xa = X(q.x_inicio), xb = X(q.x_fin), color = colorBarra(q), r = lugarRotulo(q);
+              const gi = q.gancho_inicio > 0 && ini, gf = q.gancho_fin > 0 && fin;
               let d = `M${xa},${yy} L${xb},${yy}`;
-              if (q.gancho_inicio > 0 && ini) d = `M${xa},${yy + s * 6} L${xa},${yy} L${xb},${yy}`;
-              if (q.gancho_fin > 0 && fin) d += ` L${xb},${yy + s * 6}`;
+              if (gi) d = `M${xa},${yy + s * 6} L${xa},${yy} L${xb},${yy}`;
+              if (gf) d += ` L${xb},${yy + s * 6}`;
               return (
                 <g key={q.id_barra}>
-                  <path d={d} fill="none" stroke={NEGRO} strokeWidth={1.4} />
-                  {!ini && <text x={xa - 3} y={yy + 3} fontSize={FS - 1} textAnchor="end" fill={NEGRO}>…</text>}
-                  {!fin && <text x={xb + 3} y={yy + 3} fontSize={FS - 1} fill={NEGRO}>…</text>}
-                  <text x={(xa + xb) / 2} y={yy - 3} fontSize={FS - 1} textAnchor="middle" fill={NEGRO}>{`${q.cantidad}ø${q.diametro}  L = ${q.longitud_total.toFixed(2)} m`}</text>
+                  <path d={d} fill="none" stroke={color} strokeWidth={1.3} strokeLinejoin="round" />
+                  {!ini && <text x={xa - 2} y={yy + 1.5} fontSize={fsR} textAnchor="end" fill={GRIS_LINEA}>…</text>}
+                  {!fin && <text x={xb + 2} y={yy + 1.5} fontSize={fsR} fill={GRIS_LINEA}>…</text>}
+                  <text x={r.anchor === "start" ? r.a : r.anchor === "end" ? r.z : (r.a + r.z) / 2} y={yy - 3} fontSize={fsR}
+                        textAnchor={r.anchor} fill={color} {...HALO}>{rotulo(q)}</text>
+                  {/* Largo recto de la barra (de extremo a extremo, como el visor), bajo lo que se ve de ella */}
+                  <text x={(xa + xb) / 2} y={yy + 10} fontSize={fsL} textAnchor="middle" fill={GRIS_LINEA} {...HALO}>{formatoCota(q.x_fin - q.x_inicio)}</text>
+                  {gi && <text x={xa - 4} y={yy + 3} fontSize={fsL} textAnchor="end" fill={GRIS_LINEA}>{formatoCota(q.gancho_inicio)}</text>}
+                  {gf && <text x={xb + 4} y={yy + 3} fontSize={fsL} fill={GRIS_LINEA}>{formatoCota(q.gancho_fin)}</text>}
                 </g>
               );
             })}
           </g>
         ))}
       </svg>
-      <Pie n={n}>Despiece del acero que pasa por el Tramo {k + 1} (longitud total de cada barra, ganchos incluidos; «…» indica que continúa en el tramo vecino)</Pie>
+      <Pie n={n}>{sigue ? `Despiece del acero del tramo ${k + 1}; «…»: la barra sigue en el tramo vecino.` : `Despiece del acero del tramo ${k + 1}.`}</Pie>
     </figure>
   );
 }
 
-/** Línea guía oblicua con su texto (esquema de requisitos sísmicos). */
-function Guia({ x1, y1, x2, y2, lineas, anchor = "start" }: { x1: number; y1: number; x2: number; y2: number; lineas: string[]; anchor?: "start" | "end" | "middle" }) {
+/** Leyenda centrada bajo un diagrama (no a su lado: así el diagrama usa todo el ancho), como la del visor. */
+function Leyenda({ x, y, items, dash = {} }: { x: number; y: number; items: [tipo: "area" | "linea", relleno: string, trazo: string, texto: string][]; dash?: Record<string, string> }) {
+  // «M_u −»: variable en cursiva y subíndice, como en el visor; el ancho sin el «_»
+  const ancho = (t: string) => anchoTexto(t.replace("_", ""), FS - 1) + 34;
+  const total = items.reduce((a, [, , , t]) => a + ancho(t), 0) - 14;
+  let cx = x - total / 2;
   return (
     <g>
-      <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={NEGRO} strokeWidth={0.5} />
-      <circle cx={x1} cy={y1} r={1.4} fill={NEGRO} />
-      {lineas.map((t, i) => (
-        <text key={i} x={x2 + (anchor === "start" ? 3 : anchor === "end" ? -3 : 0)} y={y2 + 3 + i * 11} fontSize={FS - 1.5} textAnchor={anchor} fill={NEGRO}>{t}</text>
-      ))}
+      {items.map(([tipo, relleno, trazo, t]) => {
+        const x0 = cx; cx += ancho(t);
+        return (
+          <g key={t}>
+            {tipo === "area" ? <rect x={x0} y={y - 7.5} width={14} height={8} fill={relleno} stroke={trazo} strokeWidth={0.9} />
+              : <line x1={x0} y1={y - 3.5} x2={x0 + 14} y2={y - 3.5} stroke={trazo} strokeWidth={1.5} strokeDasharray={dash[t]} />}
+            <TextoSub t={t} x={x0 + 19} y={y} fontSize={FS - 1} fill={COTA} />
+          </g>
+        );
+      })}
     </g>
   );
 }
 
-/** Figura 4: requisitos sísmicos de flexión y estribos (E.060 21.4.4 / 21.5), esquema acotado con líneas guía. */
-export function FiguraRequisitosSismicos({ sistema, n, norma = "2009" }: { sistema: "porticos" | "muros" | "albanileria"; n: number; norma?: "2009" | "2019" }) {
-  const lim = limitesConfinamiento(sistema, norma);
-  const porticos = sistema === "porticos";
-  const artCorr = porticos ? "21.5.2.1" : "21.4.4.1";
-  const artCap = porticos ? "21.5.2.2" : "21.4.4.3";
-  const artConf = norma === "2019" ? "E.060 2019" : porticos ? "21.5.3.2" : "21.4.4.4";
-  const artFuera = norma === "2019" ? "E.060 2019" : porticos ? "21.5.3.4" : "21.4.4.5";
-  const W = 600, xa0 = 30, xa1 = 70, xb0 = 530, xb1 = 570;   // apoyos izquierdo y derecho
-  const yT = 110, yB = 150, zona = 95;                       // viga y ancho de la zona 2h (px)
-  const estribos: number[] = [];
-  for (let x = xa1 + 6; x <= xa1 + zona; x += 9) estribos.push(x, xb0 - (x - xa1));
-  for (let x = xa1 + zona + 18; x < xb0 - zona - 6; x += 22) estribos.push(x);
+/** Nota con su guía fina desde el elemento que señala (punto) hasta el texto. */
+function Guia({ x1, y1, x2, y2, t, anchor = "start" }: { x1: number; y1: number; x2: number; y2: number; t: string; anchor?: "start" | "end" | "middle" }) {
+  return (
+    <g>
+      <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={GRIS_LINEA} strokeWidth={0.45} />
+      <circle cx={x1} cy={y1} r={1.3} fill="var(--sb-text)" />
+      <text x={x2 + (anchor === "start" ? 3 : anchor === "end" ? -3 : 0)} y={y2 + (anchor === "middle" ? -3 : 3)} fontSize={FS - 1} textAnchor={anchor} fill={COTA}>{t}</text>
+    </g>
+  );
+}
+
+/** Apoyo en elevación: columna con roturas arriba y abajo; la viga pasa de largo entre `yT` e `yB`. */
+function ApoyoEsquema({ x0, x1, yT, yB, stub }: { x0: number; x1: number; yT: number; yB: number; stub: number }) {
+  return (
+    <g>
+      <rect x={x0} y={yT - stub} width={x1 - x0} height={yB - yT + 2 * stub} fill={GRIS_APOYO} stroke="none" />
+      <rect x={x0} y={yT} width={x1 - x0} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
+      {[x0, x1].map((x) => (
+        <g key={x} stroke={LINEA_CONCRETO} strokeWidth={1}>
+          <line x1={x} y1={yT - stub} x2={x} y2={yT} /><line x1={x} y1={yB} x2={x} y2={yB + stub} />
+        </g>
+      ))}
+      <Rotura x1={x0} x2={x1} y={yT - stub} />
+      <Rotura x1={x0} x2={x1} y={yB + stub} />
+    </g>
+  );
+}
+
+/** Sección transformada fisurada (E.060 9.6.2.3), con el dibujo de sección del visor: concreto comprimido achurado sobre
+ *  el eje neutro, el de tracción sin relleno (no se considera), estribo con su gancho y el acero transformado. */
+export function FiguraSeccionFisurada({ n }: { n: number }) {
+  // Barras apoyadas en el estribo, como en la sección del visor: su centro a REC + radio (+ medio trazo) de la cara
+  const REC = 10, RS = 4.2, RI = 5;
+  const X0 = 164, X1 = 284, XN = X1 + 30, Y0 = 16, Y1 = 246, YN = 88, YS = Y0 + REC + RS + 0.8, YI = Y1 - REC - RI - 0.8;
+  const cota = (x: number, y0: number, y1: number, t: string) => (
+    <g stroke={COTA} strokeWidth={0.5}>
+      <line x1={x} y1={y0} x2={x} y2={y1} />
+      {[y0, y1].map((y) => <g key={y}><line x1={x - 4} y1={y} x2={x + 4} y2={y} /><line x1={x - 3} y1={y + 3} x2={x + 3} y2={y - 3} strokeWidth={0.9} /></g>)}
+      <text x={x - 7} y={(y0 + y1) / 2 + 3} fontSize={FS} fontStyle="italic" textAnchor="end" fill={COTA} {...HALO}>{t}</text>
+    </g>
+  );
+  const xsBarras = (r: number) => [X0 + REC + r + 0.8, (X0 + X1) / 2, X1 - REC - r - 0.8];
   return (
     <figure className="my-3">
-      <svg viewBox={`0 0 ${W} 240`} className="w-full" fontFamily="serif">
-        <text x={6} y={14} fontSize={FS - 1} fill={NEGRO}>{porticos ? "Pórticos (E.060 21.5)" : "Muros o dual tipo I (E.060 21.4)"}</text>
-        {/* Apoyos con roturas */}
-        {[[xa0, xa1], [xb0, xb1]].map(([x0, x1], i) => (
-          <g key={i}>
-            <rect x={x0} y={yT - 50} width={x1 - x0} height={yB - yT + 100} fill="#eee" stroke="none" />
-            <line x1={x0} y1={yT - 50} x2={x0} y2={yB + 50} stroke={NEGRO} strokeWidth={0.8} />
-            <line x1={x1} y1={yT - 50} x2={x1} y2={yT} stroke={NEGRO} strokeWidth={0.8} />
-            <line x1={x1} y1={yB} x2={x1} y2={yB + 50} stroke={NEGRO} strokeWidth={0.8} />
-            <Rotura x1={x0} x2={x1} y={yT - 50} />
-            <Rotura x1={x0} x2={x1} y={yB + 50} />
+      <Fig w={560} h={276}>
+        <Achurado id="mem-ach-fisurada" />
+        {/* Tracción: el contorno sin relleno; compresión: concreto con su achurado */}
+        <rect x={X0} y={Y0} width={X1 - X0} height={Y1 - Y0} fill="var(--sb-bg)" stroke="none" />
+        <rect x={X0} y={Y0} width={X1 - X0} height={YN - Y0} fill={COLOR_SECCION.concreto} stroke="none" />
+        <rect x={X0} y={Y0} width={X1 - X0} height={YN - Y0} fill="url(#mem-ach-fisurada)" />
+        <rect x={X0} y={Y0} width={X1 - X0} height={Y1 - Y0} fill="none" stroke={LINEA_CONCRETO} strokeWidth={1.1} />
+        {/* Estribo de esquinas redondeadas y gancho a 135°, como la sección del visor */}
+        <rect x={X0 + REC} y={Y0 + REC} width={X1 - X0 - 2 * REC} height={Y1 - Y0 - 2 * REC} rx={7} fill="none" stroke="var(--sb-text)" strokeWidth={0.75} />
+        {[-1, 1].map((q) => <line key={q} x1={X0 + REC + 2 + q} y1={Y0 + REC + 2 - q} x2={X0 + REC + 9 + q} y2={Y0 + REC + 9 - q} stroke="var(--sb-text)" strokeWidth={0.75} strokeLinecap="round" />)}
+        <line x1={X0 - 10} y1={YN} x2={XN} y2={YN} stroke="var(--sb-text)" strokeWidth={0.7} strokeDasharray={TRAZO_EJE} />
+        {xsBarras(RS).map((x) => <circle key={`s${x}`} cx={x} cy={YS} r={RS} fill="var(--sb-corrida)" stroke="var(--sb-corrida)" strokeWidth={0.6} />)}
+        {xsBarras(RI).map((x) => <circle key={`i${x}`} cx={x} cy={YI} r={RI} fill="var(--sb-corrida)" stroke="var(--sb-corrida)" strokeWidth={0.6} />)}
+        {cota(X0 - 80, Y0, Y1, "h")}
+        {cota(X0 - 50, Y0, YI, "d")}
+        {cota(X0 - 20, Y0, YN, "c")}
+        <Guia x1={X1 - REC - RS - 0.8} y1={YS} x2={XN} y2={YS} t="(2n − 1)·A′s, a la profundidad d′" />
+        <Guia x1={X1 - 40} y1={62} x2={XN} y2={62} t="Concreto comprimido" />
+        <text x={XN + 3} y={YN + 3} fontSize={FS - 1} fill={COTA}>Eje neutro</text>
+        <Guia x1={X1 - 40} y1={156} x2={XN} y2={156} t="Concreto en tracción: no se considera" />
+        <Guia x1={X1 - REC - RI - 0.8} y1={YI} x2={XN} y2={YI} t="n·As" />
+        <CotaH x1={X0} x2={X1} y={264} t="" />
+        <text x={(X0 + X1) / 2} y={260} fontSize={FS} fontStyle="italic" textAnchor="middle" fill={COTA}>b</text>
+      </Fig>
+      <Pie n={n}>Sección transformada fisurada.</Pie>
+    </figure>
+  );
+}
+
+/**
+ * Tramo continuo bajo carga de servicio (E.060 9.6.2.4): viga entre dos columnas con su deformada y Δ, y debajo,
+ * alineado, el diagrama de momentos con las tres secciones donde se evalúa Ie.
+ */
+export function FiguraTramoContinuo({ n }: { n: number }) {
+  const W = 560, XA = 120, XB = 440, XC = (XA + XB) / 2, L = XB - XA, ANCHO = 30, VOLADO = 44;
+  const yW = 38, yT = 58, yB = 84, STUB = 32, DELTA = 13;      // carga, viga, muñón de columna y flecha al centro
+  const y0 = 186, MA = 40, MS = 20, yIe = 237, yFormula = 262; // diagrama: Ma = Mb = wL²/12 y Ms = wL²/24
+  const us = Array.from({ length: 65 }, (_, i) => i / 64);
+  const yM = (u: number) => y0 - MA + (MA + MS) * 4 * u * (1 - u);
+  const curva = (y: (u: number) => number) => us.map((u, i) => `${i ? "L" : "M"}${(XA + L * u).toFixed(1)},${y(u).toFixed(1)}`).join(" ");
+  const flechas = Array.from({ length: 15 }, (_, i) => XA + (L * (i + 1)) / 16);
+  return (
+    <figure className="my-3">
+      <Fig w={W} h={yFormula + 10}>
+        {/* Secciones donde se evalúa Ie: caras de los apoyos y centro de la luz */}
+        {[XA, XC, XB].map((x) => <line key={x} x1={x} y1={yT - 4} x2={x} y2={yIe - 12} stroke={GRIS_LINEA} strokeWidth={0.45} strokeDasharray={TRAZO_EJE} />)}
+        {/* Carga de servicio */}
+        <line x1={XA} y1={yW} x2={XB} y2={yW} stroke={NEGRO} strokeWidth={0.7} />
+        {flechas.map((x) => (
+          <g key={x}>
+            <line x1={x} y1={yW} x2={x} y2={yT - 5} stroke={NEGRO} strokeWidth={0.5} />
+            <path d={`M${x - 2},${yT - 7.5} L${x},${yT - 2} L${x + 2},${yT - 7.5} Z`} fill={NEGRO} />
           </g>
         ))}
-        {/* Zonas de confinamiento 2h sombreadas */}
-        <rect x={xa1} y={yT} width={zona} height={yB - yT} fill="#ddd" />
-        <rect x={xb0 - zona} y={yT} width={zona} height={yB - yT} fill="#ddd" />
-        <line x1={xa1} y1={yT} x2={xb0} y2={yT} stroke={NEGRO} strokeWidth={0.9} />
-        <line x1={xa1} y1={yB} x2={xb0} y2={yB} stroke={NEGRO} strokeWidth={0.9} />
-        <CotaH x1={xa1} x2={xa1 + zona} y={yT - 12} t="2h" />
-        <CotaH x1={xb0 - zona} x2={xb0} y={yT - 12} t="2h" />
-        {/* Estribos */}
-        {estribos.map((x, i) => <line key={i} x1={x} y1={yT + 3} x2={x} y2={yB - 3} stroke={NEGRO} strokeWidth={0.6} />)}
-        {/* Acero corrido arriba/abajo y bastones superiores en los extremos */}
-        <line x1={xa0 + 6} y1={yT + 5} x2={xb1 - 6} y2={yT + 5} stroke={NEGRO} strokeWidth={1.4} />
-        <line x1={xa0 + 6} y1={yB - 5} x2={xb1 - 6} y2={yB - 5} stroke={NEGRO} strokeWidth={1.4} />
-        <line x1={xa0 + 6} y1={yT + 9} x2={xa1 + zona + 30} y2={yT + 9} stroke={NEGRO} strokeWidth={1.4} />
-        <line x1={xb0 - zona - 30} y1={yT + 9} x2={xb1 - 6} y2={yT + 9} stroke={NEGRO} strokeWidth={1.4} />
-        {/* Líneas guía */}
-        <Guia x1={xa1 + 30} y1={yT + 5} x2={110} y2={36} lineas={[`≥ 2 barras corridas arriba y abajo (${artCorr})`]} />
-        <Guia x1={xa1 + 2} y1={yB - 5} x2={150} y2={60} lineas={[`en la cara: ϕMn⁺ ≥ ${porticos ? "1/2" : "1/3"} Mu⁻ de esa cara (${artCap})`]} />
-        <Guia x1={(xa1 + xb0) / 2 + 40} y1={yT + 5} x2={380} y2={36} lineas={[`en toda sección ≥ 1/4 ϕMn máx (${artCap})`]} />
-        <Guia x1={xa1 + 6} y1={yB - 2} x2={60} y2={214} lineas={[`1er estribo ≤ 5 cm (${artConf})`]} />
-        <Guia x1={xa1 + 50} y1={yB - 2} x2={200} y2={214}
-              lineas={[`s ≤ min(d/4${lim.d4Min15 ? " (≥ 15 cm)" : ""}, ${lim.multDb} db, ${lim.usa24de ? "24 de, " : ""}${lim.topeCm} cm)`]} />
-        <Guia x1={(xa1 + xb0) / 2 + 60} y1={yB - 2} x2={420} y2={206} lineas={[`s ≤ d/2 (${artFuera})`, "empalmes clase A o B (12.15)"]} />
-      </svg>
-      <Pie n={n}>Requisitos sísmicos de flexión y estribos (E.060 {porticos ? "21.5" : "21.4.4"})</Pie>
+        <text x={XC} y={yW - 4} fontSize={FS} fontStyle="italic" textAnchor="middle" fill={COTA} {...HALO}>w</text>
+        {/* Apoyos y viga, que continúa a los tramos vecinos */}
+        <ApoyoEsquema x0={XA - ANCHO} x1={XA} yT={yT} yB={yB} stub={STUB} />
+        <ApoyoEsquema x0={XB} x1={XB + ANCHO} yT={yT} yB={yB} stub={STUB} />
+        <rect x={XA - ANCHO - VOLADO} y={yT} width={VOLADO} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
+        <rect x={XB + ANCHO} y={yT} width={VOLADO} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
+        <rect x={XA} y={yT} width={L} height={yB - yT} fill={GRIS_VIGA} stroke="none" />
+        {[yT, yB].map((y) => <line key={y} x1={XA - ANCHO - VOLADO} y1={y} x2={XB + ANCHO + VOLADO} y2={y} stroke={LINEA_CONCRETO} strokeWidth={1.1} />)}
+        <RoturaV x={XA - ANCHO - VOLADO} y1={yT} y2={yB} />
+        <RoturaV x={XB + ANCHO + VOLADO} y1={yT} y2={yB} />
+        {/* Deformada del fondo de la viga y flecha al centro */}
+        <path d={curva((u) => yB + DELTA * 16 * u * u * (1 - u) * (1 - u))} fill="none" stroke="var(--sb-mpos-stroke)" strokeWidth={0.9} strokeDasharray="5 2.5" />
+        <g stroke={COTA} strokeWidth={0.6}>
+          <line x1={XC} y1={yB} x2={XC} y2={yB + DELTA} />
+          {[yB, yB + DELTA].map((y) => <line key={y} x1={XC - 3} y1={y + 2} x2={XC + 3} y2={y - 2} strokeWidth={0.9} />)}
+        </g>
+        <text x={XC + 7} y={yB + DELTA - 2} fontSize={FS} fill={COTA}>Δ</text>
+        <CotaH x1={XA} x2={XB} y={14} t="" />
+        <text x={XC} y={10} fontSize={FS} fontStyle="italic" textAnchor="middle" fill={COTA}>L</text>
+        {[XA, XB].map((x) => <line key={x} x1={x} y1={14} x2={x} y2={yT - STUB - 6} stroke={COTA} strokeWidth={0.4} />)}
+        {/* Momentos de servicio, del lado de la tracción y con los colores del visor: negativo arriba, positivo abajo */}
+        <clipPath id="mem-tc-neg"><rect x={0} y={0} width={W} height={y0} /></clipPath>
+        <clipPath id="mem-tc-pos"><rect x={0} y={y0} width={W} height={yFormula} /></clipPath>
+        {([["neg", GRIS_DIAGRAMA, "var(--sb-mneg-stroke)"], ["pos", "var(--sb-mpos-fill)", "var(--sb-mpos-stroke)"]] as const).map(([lado, fill, trazo]) => (
+          <g key={lado} clipPath={`url(#mem-tc-${lado})`}>
+            <path d={`${curva(yM)} L${XB},${y0} L${XA},${y0} Z`} fill={fill} stroke="none" />
+            {flechas.map((x) => <line key={x} x1={x} y1={y0} x2={x} y2={yM((x - XA) / L)} stroke={trazo} strokeOpacity={0.45} strokeWidth={0.4} />)}
+            <path d={`M${XA},${y0} ${curva(yM).replace("M", "L")} L${XB},${y0}`} fill="none" stroke={trazo} strokeWidth={1.2} strokeLinejoin="round" />
+          </g>
+        ))}
+        <line x1={XA} y1={y0} x2={XB} y2={y0} stroke={LINEA_CONCRETO} strokeWidth={1} />
+        <TextoSub t="M_a" x={XA - 6} y={y0 - MA + 8} textAnchor="end" fill={COTA} />
+        <TextoSub t="M_b" x={XB + 6} y={y0 - MA + 8} fill={COTA} />
+        <TextoSub t="M_s" x={XC} y={y0 + MS + 12} textAnchor="middle" fill={COTA} {...HALO} />
+        <TextoSub t="I_e1" x={XA} y={yIe} textAnchor="middle" fill={COTA} />
+        <TextoSub t="I_e3" x={XC} y={yIe} textAnchor="middle" fill={COTA} />
+        <TextoSub t="I_e2" x={XB} y={yIe} textAnchor="middle" fill={COTA} />
+        <TextoSub t="I_e = (I_e1 + I_e2 + 2 I_e3) / 4" x={XC} y={yFormula} textAnchor="middle" fontSize={FS + 1} />
+      </Fig>
+      <Pie n={n}>Tramo continuo bajo carga de servicio.</Pie>
     </figure>
   );
 }

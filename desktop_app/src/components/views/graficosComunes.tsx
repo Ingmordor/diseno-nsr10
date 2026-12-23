@@ -1,12 +1,14 @@
 // Gráficos comunes de columnas y muros: ejes, diagrama P-M de diseño, contornos por combinación y superficie 3D.
 // Un solo componente por tipo de gráfico, para que columnas y muros se vean y se usen igual.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { fmt2 } from "../../lib/geometria";
 import { useBeamStore } from "../../store/useBeamStore";
 
 export const FS = 9;
+/** Halo del color del fondo para los textos que cruzan líneas: el mismo en todos los gráficos. */
+export const HALO = { stroke: "var(--sb-bg)", strokeWidth: 2.6, strokeLinejoin: "round" as const, paintOrder: "stroke" };
 
 /** Tamaño del contenedor (los SVG se dibujan en píxeles para que el texto no escale con la sección). */
 export function useTamano<T extends HTMLElement>(): [React.RefObject<T>, { w: number; h: number }] {
@@ -50,16 +52,75 @@ export function rangoLibre(vals: number[]): [number, number] {
 export interface TintaEjes { texto: string; tenue: string; rejilla: string; ejes: string; fs: number }
 export const TINTA_APP: TintaEjes = { texto: "var(--sb-text)", tenue: "var(--sb-text-dim)", rejilla: "var(--sb-border)", ejes: "var(--sb-concrete-line)", fs: FS };
 
+/** Número de un eje: signo menos tipográfico (−) y sin ceros de más. */
+export const numEje = (v: number): string => (v < 0 ? `\u2212${Math.abs(v)}` : String(v));
+/** Ancho aproximado de un texto (px) para separar rótulos: la letra del gráfico ocupa ~0.56 de su altura por carácter. */
+export const anchoTexto = (s: string, fs: number): number => s.length * fs * 0.56;
+
+/** Ejes de un gráfico: marco fino del área de datos, rejilla tenue en las marcas redondas, rayitas hacia afuera, los ejes
+ *  M = 0 y P = 0 marcados y sus rótulos junto a su eje (P a la izquierda arriba, M abajo a la derecha). Los números que no
+ *  caben se alternan (el cero siempre se rotula) y nunca se enciman con los del otro eje ni con los títulos. */
 export function Ejes2D({ e, xs, ys, etX, etY, t = TINTA_APP }: { e: Ejes; xs: number[]; ys: number[]; etX: string; etY: string; t?: TintaEjes }) {
-  const mx = marcas(Math.min(0, ...xs), Math.max(0, ...xs)), my = marcas(Math.min(0, ...ys), Math.max(0, ...ys));
+  const x0 = Math.min(0, ...xs), x1 = Math.max(0, ...xs), y0 = Math.min(0, ...ys), y1 = Math.max(0, ...ys);
+  const mx = marcas(x0, x1), my = marcas(y0, y1);
+  const fsN = t.fs - 2, fsT = t.fs - 1, rayita = 3;
+  const L = e.X(x0), R = e.X(x1), B = e.Y(y0), T = e.Y(y1);
+  // Rótulos que no caben entre dos marcas: uno sí y otro no, siempre con el cero
+  const pasoX = mx.length > 1 ? Math.abs(e.X(mx[1]) - e.X(mx[0])) : Infinity, pasoY = my.length > 1 ? Math.abs(e.Y(my[0]) - e.Y(my[1])) : Infinity;
+  const anchoX = Math.max(...mx.map((v) => anchoTexto(numEje(v), fsN)));
+  const saltoX = pasoX < anchoX + 6 ? 2 : 1, saltoY = pasoY < fsN * 1.7 ? 2 : 1;
+  const ver = (lista: number[], salto: number, v: number) => salto === 1 || Math.round(v / ((lista[1] - lista[0]) || 1)) % salto === 0;
+  // El número de P en la esquina inferior se apoya sobre el marco: no choca con el primero de M
+  const yNum = (v: number) => (Math.abs(e.Y(v) - B) < 0.5 ? B - 1 : e.Y(v) + fsN * 0.35);
+  const xNumY = L - rayita - 3;
+  // Títulos de los ejes: P encima del marco, desde su esquina (a la izquierda del marco solo si encima llegaría al título
+  // centrado del gráfico); M bajo sus números, al final del eje
+  const cabeIzqTxt = xNumY - anchoTexto(etY, fsT) >= 2;
+  // Si encima del marco el título del eje queda junto a otro texto (el título del gráfico, medido en pantalla), se aparta:
+  // a la izquierda de los números o, si no cabe, al borde izquierdo del gráfico
+  const titY = useRef<SVGTextElement>(null);
+  const [apartar, setApartar] = useState(false);
+  const cabeIzq = cabeIzqTxt && (apartar || L + anchoTexto(etY, fsT) > e.w / 2 - 40);
+  // Con un número rotulado en el marco superior, el título del eje sube un poco para no rozarlo
+  const numEnT = my.some((v) => ver(my, saltoY, v) && Math.abs(e.Y(v) - T) < 0.5);
+  const yTitY = Math.max(fsT, T - (numEnT ? 10 : 6));
+  const xTitY = cabeIzq || !apartar ? L : Math.max(2, xNumY - anchoTexto(etY, fsT));
+  useLayoutEffect(() => {
+    const el = titY.current, svg = el?.ownerSVGElement;
+    if (!el || !svg) return;
+    try {
+      const bb = el.getBBox(), r = el.getBoundingClientRect(), s = bb.width > 0 ? r.width / bb.width : 1;
+      // Caja que tendría en su sitio normal (desde la esquina del marco), con 20 px de aire a los lados: más cerca se leería
+      // como parte del otro texto
+      const aire = 20 * s, izq = r.left + (L - bb.x) * s - aire, der = izq + r.width + 2 * aire;
+      const choca = [...svg.querySelectorAll("text")].some((q) => {
+        if (q === el || q.closest("[data-ejes2d]") === el.closest("[data-ejes2d]")) return false;
+        const a = q.getBoundingClientRect();
+        return a.width > 0 && a.left < der && a.right > izq && a.top < r.bottom && a.bottom > r.top;
+      });
+      if (choca !== apartar) setApartar(choca);
+    } catch { /* oculto */ }
+  });
+  const yTitX = Math.min(e.h - 4, B + rayita + fsN + 4 + fsT + 2);
+  const lin = (x1_: number, y1_: number, x2: number, y2: number, c: string, w: number, k: string) =>
+    <line key={k} x1={x1_} y1={y1_} x2={x2} y2={y2} stroke={c} strokeWidth={w} shapeRendering="crispEdges" />;
   return (
-    <g fontSize={t.fs - 2} fill={t.tenue}>
-      {mx.map((v) => <g key={`x${v}`}><line x1={e.X(v)} x2={e.X(v)} y1={e.Y(Math.min(0, ...ys))} y2={e.Y(Math.max(0, ...ys))} stroke={t.rejilla} strokeWidth={0.5} /><text x={e.X(v)} y={e.Y(Math.min(0, ...ys)) + 11} textAnchor="middle">{v}</text></g>)}
-      {my.map((v) => <g key={`y${v}`}><line y1={e.Y(v)} y2={e.Y(v)} x1={e.X(Math.min(0, ...xs))} x2={e.X(Math.max(0, ...xs))} stroke={t.rejilla} strokeWidth={0.5} /><text x={40} y={e.Y(v) + 3} textAnchor="end">{v}</text></g>)}
-      <line x1={e.X(0)} x2={e.X(0)} y1={e.Y(Math.min(0, ...ys))} y2={e.Y(Math.max(0, ...ys))} stroke={t.ejes} strokeWidth={0.8} />
-      <line y1={e.Y(0)} y2={e.Y(0)} x1={e.X(Math.min(0, ...xs))} x2={e.X(Math.max(0, ...xs))} stroke={t.ejes} strokeWidth={0.8} />
-      <text x={e.w - 14} y={e.h - 6} textAnchor="end" fill={t.texto}>{etX}</text>
-      <text x={8} y={12} fill={t.texto}>{etY}</text>
+    <g fontSize={fsN} fill={t.tenue} data-ejes2d="">
+      {/* Rejilla tenue en las marcas (las de los ejes y el marco van aparte) */}
+      {mx.filter((v) => v !== 0 && Math.abs(e.X(v) - L) > 0.5 && Math.abs(e.X(v) - R) > 0.5).map((v) => lin(e.X(v), B, e.X(v), T, t.rejilla, 0.5, `gx${v}`))}
+      {my.filter((v) => v !== 0 && Math.abs(e.Y(v) - B) > 0.5 && Math.abs(e.Y(v) - T) > 0.5).map((v) => lin(L, e.Y(v), R, e.Y(v), t.rejilla, 0.5, `gy${v}`))}
+      <rect data-area-ejes="" x={L} y={T} width={Math.max(0, R - L)} height={Math.max(0, B - T)} fill="none" stroke={t.rejilla} strokeWidth={0.9} shapeRendering="crispEdges" />
+      {/* Ejes M = 0 y P = 0: más marcados que la rejilla */}
+      {x0 < 0 && x1 > 0 && lin(e.X(0), B, e.X(0), T, t.ejes, 0.8, "ex")}
+      {y0 < 0 && y1 > 0 && lin(L, e.Y(0), R, e.Y(0), t.ejes, 0.8, "ey")}
+      {mx.map((v) => lin(e.X(v), B, e.X(v), B + rayita, t.ejes, 0.6, `tx${v}`))}
+      {my.map((v) => lin(L - rayita, e.Y(v), L, e.Y(v), t.ejes, 0.6, `ty${v}`))}
+      {mx.filter((v) => ver(mx, saltoX, v)).map((v) => <text key={`nx${v}`} x={e.X(v)} y={B + rayita + fsN + 1} textAnchor="middle">{numEje(v)}</text>)}
+      {my.filter((v) => ver(my, saltoY, v)).map((v) => <text key={`ny${v}`} x={xNumY} y={yNum(v)} textAnchor="end">{numEje(v)}</text>)}
+      {etX && <text x={R} y={yTitX} textAnchor="end" fontSize={fsT} fill={t.texto}>{etX}</text>}
+      {etY && (cabeIzq
+        ? <text ref={titY} x={xNumY} y={Math.max(fsT, T - fsN * 0.35 - 6)} textAnchor="end" fontSize={fsT} fill={t.texto}>{etY}</text>
+        : <text ref={titY} x={xTitY} y={yTitY} textAnchor="start" fontSize={fsT} fill={t.texto}>{etY}</text>)}
     </g>
   );
 }
@@ -77,15 +138,50 @@ export function Marca({ x, y, r = 3, forma = "o", color, borde, children }: { x:
   return <circle cx={x} cy={y} r={r} {...st}>{children}</circle>;
 }
 
-export function Leyenda({ items, x, y, t = TINTA_APP }: { items: ItemLeyenda[]; x: number; y: number; t?: TintaEjes }) {
+/** Leyenda de un gráfico: (x, y) es la línea base del primer renglón. Dentro del área de datos (el marco de Ejes2D) va en un
+ *  recuadro opaco con borde fino, ajustado a sus textos medidos en pantalla, y baja 3 px para no tocar el marco de los ejes;
+ *  fuera de él (una fila de leyendas bajo el gráfico) va suelta. `marco={false}` la deja siempre suelta. */
+export function Leyenda({ items, x, y, t = TINTA_APP, marco = true }: { items: ItemLeyenda[]; x: number; y: number; t?: TintaEjes; marco?: boolean }) {
+  const fs = t.fs - 2, paso = Math.max(11, Math.round(fs * 1.3)), pad = 4;
+  const textos = useRef<SVGGElement>(null);
+  // `fondo`: borde inferior del marco de los ejes que la contiene (en unidades del svg), para que el recuadro no lo pase
+  const [caja, setCaja] = useState<{ ancho: number; dentro: boolean; fondo: number | null } | null>(null);
+  const clave = items.map((it) => it.texto).join("|");
+  useLayoutEffect(() => {
+    const g = textos.current;
+    if (!g || !marco) return;
+    try {
+      const bb = g.getBBox(), ancho = bb.width, r = g.getBoundingClientRect();
+      const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+      const area = [...(g.ownerSVGElement?.querySelectorAll("rect[data-area-ejes]") ?? [])].map((q) => q.getBoundingClientRect())
+        .find((a) => cx > a.left && cx < a.right && cy > a.top && cy < a.bottom);
+      const dentro = !!area;
+      // Pantalla → svg con la escala del propio grupo de textos (la hoja de la memoria va escalada)
+      const s = bb.height > 0 ? r.height / bb.height : 1;
+      const fondo = area && s > 0 ? Math.round((bb.y + (area.bottom - r.top) / s) * 10) / 10 : null;
+      if (ancho > 0 && (!caja || Math.abs(ancho - caja.ancho) > 0.5 || dentro !== caja.dentro || Math.abs((fondo ?? 0) - (caja.fondo ?? 0)) > 0.5))
+        setCaja({ ancho, dentro, fondo });
+    } catch { /* sin caja (oculto) */ }
+  }, [clave, fs, marco, x, y, caja]);
+  const conMarco = marco && !!caja?.dentro && items.length > 0;
+  const alto = (items.length - 1) * paso + fs + 5.5;
+  // Baja 3 px para despegarse del marco superior, salvo que el recuadro pase el marco inferior: entonces sube lo que sobre
+  const sobra = conMarco && caja?.fondo != null ? Math.max(0, y + 3 - fs - 2 + alto - (caja.fondo - 2)) : 0;
+  const dy = conMarco ? 3 - sobra : 0;
+  const ancho = 15 + (caja?.ancho ?? 0);
   return (
-    <g fontSize={t.fs - 2} fill={t.texto}>
+    <g fontSize={fs} fill={t.texto}>
+      {conMarco && (
+        <rect x={x - pad} y={y + dy - fs - 2} width={ancho + 2 * pad} height={alto}
+              fill="var(--sb-bg)" stroke={t.rejilla} strokeWidth={0.8} rx={1.5} />
+      )}
       {items.map((it, i) => (
-        <g key={it.texto} transform={`translate(${x},${y + i * 11})`}>
-          {it.punto ? <Marca x={5} y={-3} r={2.6} forma={it.forma} color={it.color} borde={it.borde} /> : <line x1={0} y1={-3} x2={11} y2={-3} stroke={it.color} strokeWidth={1.4} strokeDasharray={it.dash} />}
-          <text x={15} y={0}>{it.texto}</text>
+        <g key={it.texto} transform={`translate(${x},${y + dy + i * paso})`}>
+          {it.punto ? <Marca x={5.5} y={-fs * 0.35} r={2.6} forma={it.forma} color={it.color} borde={it.borde} />
+            : <line x1={0} y1={-fs * 0.35} x2={11} y2={-fs * 0.35} stroke={it.color} strokeWidth={1.6} strokeDasharray={it.dash} />}
         </g>
       ))}
+      <g ref={textos}>{items.map((it, i) => <text key={it.texto} x={x + 15} y={y + dy + i * paso}>{it.texto}</text>)}</g>
     </g>
   );
 }
@@ -94,6 +190,10 @@ export function Leyenda({ items, x, y, t = TINTA_APP }: { items: ItemLeyenda[]; 
 // Diagrama P-M de diseño
 // ---------------------------------------------------------------------------
 export interface PuntoPM { clave: string; M: number; P: number; dc: number; texto: string }
+
+/** Colores del P-M: los de PALETA_APP de graficosMuro (reducido, relleno, cp y ce), que usa la memoria; aquí repetidos
+ *  porque graficosMuro importa este archivo. Así el visor y la memoria dibujan las demandas igual. */
+const PM_VISOR = { curva: "var(--sb-phi)", relleno: "rgba(51,65,85,0.05)", demanda: "#ea8a1a", falla: "#dc2626" };
 
 /** Diagrama de interacción de diseño (ϕPn - ϕMn, curva cerrada) con los pares Pu - Mu de las combinaciones. */
 export function DiagramaPMDiseno({ M, P, puntos, titulo, subtitulo, etM, alerta = false }: {
@@ -113,12 +213,16 @@ export function DiagramaPMDiseno({ M, P, puntos, titulo, subtitulo, etM, alerta 
           <text x={w / 2} y={13} fontSize={FS + 1} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>{titulo}</text>
           {subtitulo && <text x={w / 2} y={25} fontSize={FS} textAnchor="middle" fill="var(--sb-text-dim)">{subtitulo}</text>}
           <Ejes2D e={e} xs={ejeX} ys={ejeY} etX="" etY="P (tonf)" />
-          <path d={camino(e, M, P)} fill="rgba(46,157,74,0.06)" stroke="var(--sb-phi)" strokeWidth={1.7} />
+          {/* Mismo cuerpo que el P-M de la memoria (FigPM y GraficoPMEje): curva, marcas de demanda y leyenda */}
+          <path d={camino(e, M, P)} fill={PM_VISOR.relleno} stroke={PM_VISOR.curva} strokeWidth={1.6} />
           {puntos.map((d) => (
-            <circle key={d.clave} cx={e.X(d.M)} cy={e.Y(d.P)} r={3.1}
-                    fill={d.dc > 1 ? "var(--sb-fail)" : "var(--sb-ok)"} stroke="var(--sb-bg)" strokeWidth={0.8}
-                    onMouseEnter={() => setTip(d.texto)} onMouseLeave={() => setTip(null)} />
+            <g key={d.clave} onMouseEnter={() => setTip(d.texto)} onMouseLeave={() => setTip(null)}>
+              <Marca x={e.X(d.M)} y={e.Y(d.P)} r={2.4} color={d.dc > 1 ? PM_VISOR.falla : PM_VISOR.demanda} />
+            </g>
           ))}
+          {w >= 260 && h >= 180 && <Leyenda x={e.X(ejeX[0]) + 8} y={h - 52} items={[
+            { color: PM_VISOR.curva, texto: "ϕPn - ϕMn" }, { color: PM_VISOR.demanda, texto: "Demanda", punto: true },
+          ]} />}
           {alerta && puntos.filter((d) => d.dc > 1).map((d) => (
             <circle key={d.clave} cx={e.X(d.M)} cy={e.Y(d.P)} r={9} fill="rgba(220, 38, 38, 0.1)" stroke="#dc2626" strokeWidth={1.6} strokeDasharray="4 2" pointerEvents="none">
               <animate attributeName="stroke-opacity" values="1;0.25;1" dur="1.2s" repeatCount="indefinite" />
@@ -136,7 +240,7 @@ export function DiagramaPMDiseno({ M, P, puntos, titulo, subtitulo, etM, alerta 
 // Contornos de momentos a la Pu de cada combinación
 // ---------------------------------------------------------------------------
 /** Un color por combinación (se repiten pasado el décimo). */
-export const COLORES_COMBO = ["#2e9d4a", "#2563eb", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#65a30d", "#b45309", "#4f46e5", "#0d9488"];
+export const COLORES_COMBO = ["#374151", "#2563eb", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#a16207", "#b45309", "#4f46e5", "#be185d"];
 
 /** Contorno ϕMn1 - ϕMn2 de una combinación a su Pu (puntos [M1, M2]) y su demanda (Mx = M1, My = M2). */
 export interface ContornoCombinacion { etiqueta: string; P: number; Mx: number; My: number; dc: number; puntos: number[][] }
@@ -161,14 +265,16 @@ export function ContornoCombinacionSvg({ contornos, c, titulo, etX, etY, nombreX
     <div ref={ref} className="h-full w-full">
       {w > 0 && lado > 40 && (
         <svg width={w} height={h}>
-          <text x={w / 2} y={15} fontSize={FS + 2} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>{titulo}</text>
+          {/* Título junto al cuadro que nombra (el cuadro se centra en el alto del panel) */}
+          <text x={w / 2} y={Math.max(15, cy - lado / 2 - 28)} fontSize={FS + 2} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>{titulo}</text>
           <Ejes2D e={e} xs={[-lim, lim]} ys={[-lim, lim]} etX={etX} etY={etY} t={TINTA_CONTORNO} />
           {c.puntos.length > 2 && (
-            <path d={`${camino(e, c.puntos.map((q) => q[0]), c.puntos.map((q) => q[1]))} Z`} fill="rgba(46,157,74,0.08)" stroke="var(--sb-phi)" strokeWidth={1.8}>
+            <path d={`${camino(e, c.puntos.map((q) => q[0]), c.puntos.map((q) => q[1]))} Z`} fill="rgba(51,65,85,0.06)" stroke="var(--sb-phi)" strokeWidth={1.8}>
               <title>ϕMn a Pu = {fmt2(c.P)} tonf</title>
             </path>
           )}
-          <circle cx={e.X(c.Mx)} cy={e.Y(c.My)} r={4.2} fill={mal ? "var(--sb-fail)" : "var(--sb-ok)"} stroke="#000" strokeWidth={1}>
+          {/* La demanda con el color de las demandas del P-M; un poco mayor y con borde porque es una sola */}
+          <circle cx={e.X(c.Mx)} cy={e.Y(c.My)} r={4.2} fill={mal ? PM_VISOR.falla : PM_VISOR.demanda} stroke="var(--sb-text)" strokeWidth={0.9}>
             <title>{c.etiqueta}: Pu = {fmt2(c.P)} · {nombreX} = {fmt2(c.Mx)} · {nombreY} = {fmt2(c.My)} · D/C = {fmt2(c.dc)}</title>
           </circle>
         </svg>
@@ -206,7 +312,7 @@ export function InteraccionBiaxial({ superficie, puntos, contornos, gobernante, 
             <select className="sb-input min-w-0 flex-1" value={c.etiqueta} onChange={(ev) => setElegida(ev.target.value)}>
               {contornos.map((q) => (
                 <option key={q.etiqueta} value={q.etiqueta}>
-                  {q.etiqueta} · Pu = {fmt2(q.P)} · D/C {fmt2(q.dc)}{q.etiqueta === gobernante ? " (gobierna)" : ""}
+                  {q.etiqueta} · Pu = {fmt2(q.P)} · D/C {fmt2(q.dc)}
                 </option>
               ))}
             </select>
@@ -296,6 +402,8 @@ export function SuperficieInteraccion({ Mx, My, P, puntos, ejeX, ejeY, contorno 
       const w = el.clientWidth, h = el.clientHeight;
       renderer.setSize(w, h);
       camara.aspect = w / Math.max(1, h);
+      // En un panel angosto el campo horizontal se mantiene en 40° (los rótulos de los ejes no quedan cortados)
+      camara.fov = camara.aspect >= 1 ? 40 : Math.min(75, (2 * Math.atan(Math.tan((20 * Math.PI) / 180) / camara.aspect) * 180) / Math.PI);
       camara.updateProjectionMatrix();
       pedir();
     });

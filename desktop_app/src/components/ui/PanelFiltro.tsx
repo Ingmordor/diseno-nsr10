@@ -1,4 +1,5 @@
-import { useBeamStore, VISIBLE_INICIAL, type TipoVista, type Visibilidad } from "../../store/useBeamStore";
+import { FUNCIONES } from "../../lib/funciones";
+import { useBeamStore, VISIBLE_INICIAL, type PestanaIzq, type TipoVista, type Visibilidad } from "../../store/useBeamStore";
 
 const TITULO = "px-1 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-[var(--sb-text-dim)]";
 
@@ -10,16 +11,22 @@ function Casilla({ etiqueta, marcado, onCambio }: { etiqueta: string; marcado: b
   );
 }
 
-/** Tipo de la ventana activa (null si al frente está el detallado o la columna). */
+/** Pestañas de los diseñadores (ventanas únicas del escritorio): con una al frente no hay una vista del modelo activa. */
+export const PESTANAS_DISENO = ["detallado", "columna", "muro", "zapata", "franja", "albanileria", "escalera"] as const satisfies readonly PestanaIzq[];
+export type PestanaDiseno = (typeof PESTANAS_DISENO)[number];
+/** ¿La pestaña es la de un diseñador? */
+export const esPestanaDiseno = (p: string): p is PestanaDiseno => (PESTANAS_DISENO as readonly string[]).includes(p);
+
+/** Tipo de la ventana de vista activa (planta, elevación o 3D); null si al frente está un diseñador. */
 export function useTipoVistaActiva(): TipoVista | null {
-  return useBeamStore((s) => (s.pestanaIzq === "detallado" || s.pestanaIzq === "columna" ? null : s.vistas.find((q) => q.id === s.vistaActiva)?.tipo ?? null));
+  return useBeamStore((s) => (esPestanaDiseno(s.pestanaIzq) ? null : s.vistas.find((q) => q.id === s.vistaActiva)?.tipo ?? null));
 }
 
 /** Opciones del filtro que se apartan de lo inicial en la ventana activa (para el indicador del botón). */
 export function cuantosFiltros(v: Visibilidad, tipo: TipoVista | null): number {
   if (!tipo) return 0;
   const claves: (keyof Visibilidad)[] = ["vigas", "columnas", "muros", ...(tipo !== "elevacion" ? ["losas" as const] : []),
-    ...(tipo === "3d" ? ["armadoVigas", "armadoColumnas", "armadoPlacas", "armadoCimentacion"] as const : [])];
+    ...(tipo === "3d" ? ["armadoVigas", "armadoColumnas", "armadoPlacas", "armadoCimentacion", "armadoLosas"] as const : [])];
   return claves.filter((k) => v[k] !== VISIBLE_INICIAL[k]).length;
 }
 
@@ -44,9 +51,10 @@ export function PanelFiltro() {
         <div className="my-1 h-px bg-[var(--sb-border)]" />
         <div className={TITULO}>Armado 3D</div>
         <Casilla etiqueta="Armado de vigas" marcado={v.armadoVigas} onCambio={() => toggle("armadoVigas")} />
-        <Casilla etiqueta="Armado de columnas" marcado={v.armadoColumnas} onCambio={() => toggle("armadoColumnas")} />
-        <Casilla etiqueta="Armado de placas" marcado={!!v.armadoPlacas} onCambio={() => toggle("armadoPlacas")} />
-        <Casilla etiqueta="Armado de cimentación" marcado={v.armadoCimentacion} onCambio={() => toggle("armadoCimentacion")} />
+        {(FUNCIONES.columnas || FUNCIONES.albanileria) && <Casilla etiqueta={FUNCIONES.albanileria ? "Armado de columnas y albañilería" : "Armado de columnas"} marcado={v.armadoColumnas} onCambio={() => toggle("armadoColumnas")} />}
+        {FUNCIONES.placas && <Casilla etiqueta="Armado de placas" marcado={!!v.armadoPlacas} onCambio={() => toggle("armadoPlacas")} />}
+        {FUNCIONES.cimentacion && <Casilla etiqueta="Armado de cimentación" marcado={v.armadoCimentacion} onCambio={() => toggle("armadoCimentacion")} />}
+        {FUNCIONES.losas && <Casilla etiqueta="Armado de losas" marcado={!!v.armadoLosas} onCambio={() => toggle("armadoLosas")} />}
         {(v.armadoVigas || v.armadoColumnas) &&
           <Casilla etiqueta="Incluir los que no verifican" marcado={v.armadoFallas} onCambio={() => toggle("armadoFallas")} />}
       </>}

@@ -1,9 +1,10 @@
-numpy>=2.0
-scipy>=1.13
-shapely>=2.0
-matplotlib>=3.8
+# Librerías del motor, con las versiones con que se probó el programa (Python 3.12).
+# Preparar-entorno.bat las instala en el entorno del proyecto (.venv), sin tocar otros Python de la PC.
+numpy==2.5.0
+scipy==1.18.0
+shapely==2.1.2
 # Planos .dxf en memoria (exportación rápida a AutoCAD)
-ezdxf>=1.4
+ezdxf==1.4.4
 # Conexión en vivo con ETABS, SAP2000 y AutoCAD (Windows)
-comtypes>=1.4
-pywin32>=306
+comtypes==1.4.16
+pywin32==312

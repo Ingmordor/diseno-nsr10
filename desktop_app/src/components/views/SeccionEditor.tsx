@@ -6,7 +6,7 @@ import { useBeamStore } from "../../store/useBeamStore";
 import { useColumnStore, type HerramientaSeccion } from "../../store/useColumnStore";
 import { COLOR_SECCION, colorPieza } from "../../lib/coloresSeccion";
 import { FONDO_AUTOCAD, setVistaAutocadFiel, tintaAutocad, useVistaAutocadFiel } from "../../lib/estiloAutocad";
-import { planoColumna } from "../../lib/planoColumna";
+import { nombreSeccion, planoColumna } from "../../lib/planoColumna";
 import { BotonVistaAutocad, VistaPlanoMuro } from "./VistaPlanoMuro";
 import { COTA_FILA, COTA_SEP, Cota } from "./cotasSeccion";
 import { separacionesExternas, textoSeparacion } from "../../lib/separacionesSeccion";
@@ -152,7 +152,7 @@ function carasGiradas(s: ResultadoColumna["seccion"]): { clave: string; x: numbe
 }
 
 /** Ancho que se reserva junto a la sección para un control de grupo (px). */
-const CHIP_RESERVA = 150;
+const CHIP_RESERVA = 105;
 
 /** Editor de la sección armada: todo se edita sobre la sección, seleccionando barras y piezas transversales (R, T, L y circular). */
 export function SeccionEditor({ r }: { r: ResultadoColumna }) {
@@ -188,11 +188,12 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
   const fiel = useVistaAutocadFiel();
   const cadFiel = esCad && fiel;
   const tinta = useMemo(() => tintaAutocad(), [fiel]);   // eslint-disable-line react-hooks/exhaustive-deps
-  const planoCad = useMemo(() => (cadFiel ? planoColumna(r) : null), [cadFiel, r]);
+  // La vista AUTOCAD, fiel o con la apariencia de la app, es el mismo plano que placas, zapatas y losas (VistaPlanoMuro)
+  const planoCad = useMemo(() => (esCad ? planoColumna(r) : null), [esCad, r]);
   // Cotas de separación entre barras: fuera de la sección, arriba y a la izquierda (donde no están las de b y h). No van
   // en la vista AUTOCAD, que muestra solo lo que se dibuja en el plano
   const conSep = !s.circular && cs.verSeparacion && !esCad;
-  const conChips = esArmado && w > 520 && h > 300;
+  const conChips = esArmado && w > 400 && h > 260;
   // Margen de cada lado (px): solo se reserva espacio para los controles de las caras que los llevan; cotas a la derecha y abajo
   const caras = carasGiradas(s).filter((c) => Array.isArray((s.armado as unknown as Record<string, unknown>)[c.clave]));
   const lado = (nx: number, ny: number) => conChips && caras.some((c) => c.nx === nx && c.ny === ny);
@@ -206,10 +207,11 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
   const mInf = (lado(0, -1) ? 100 : 66) + extraAbajo;
   // En la vista fiel se encuadra la celda completa (sección, cotas y rótulos), en cm
   const [fx0, fy0, fx1, fy1] = planoCad ? planoCad.caja.map((v) => v * 100) : [x0, y0, x1, y1];
-  // Encuadre inicial: la vista fiel un paso y medio de rueda más cerca; la AUTOCAD de la app, un paso más lejos
+  // Encuadre inicial: la vista AUTOCAD, la celda completa del plano (con sus rótulos); el armado llena lo que dejan libre los controles de
+  // cada cara, sin pasar de la mitad del panel (que no se vea enorme en un panel ancho); la AUTOCAD de la app, un paso más lejos
   const kBase = planoCad
-    ? Math.max(0.1, Math.min((w - 40) / (fx1 - fx0), (h - 40) / (fy1 - fy0)) * 1.15 ** 1.5)
-    : Math.max(0.1, Math.min((w - mIzq - mDer) / (x1 - x0), (h - mSup - mInf) / (y1 - y0)) / (esCad ? 1.15 : 1));
+    ? Math.max(0.1, Math.min((w - 40) / (fx1 - fx0), (h - 40) / (fy1 - fy0)))
+    : Math.max(0.1, Math.min((w - mIzq - mDer) / (x1 - x0), (h - mSup - mInf) / (y1 - y0), 0.5 * w / (x1 - x0), 0.5 * h / (y1 - y0)) / (esCad ? 1.15 : 1));
   const k = kBase * vista.z;
   const centroX = planoCad ? w / 2 : mIzq + (w - mIzq - mDer) / 2, centroY = planoCad ? h / 2 : mSup + (h - mSup - mInf) / 2;
   const cxp = centroX - ((fx0 + fx1) / 2) * k + vista.ox, cyp = centroY + ((fy0 + fy1) / 2) * k + vista.oy;
@@ -366,7 +368,8 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
   const chips = Object.entries(armado).filter(([clave, v]) => Array.isArray(v) && posChip[clave]).map(([clave, v]) => (
     { clave, n: (v as [number, string])[0], d: (v as [number, string])[1] }
   ));
-  const ashX = r.ash.find((a) => a.direccion === "X"), ashY = r.ash.find((a) => a.direccion === "Y");
+  // Ash mínimo (21.6.4.1): solo se exige en pórticos y dual II; en muros y dual I no se muestra
+  const ashX = r.ash.find((a) => a.direccion === "X" && a.exigido), ashY = r.ash.find((a) => a.direccion === "Y" && a.exigido);
   const nombre = (k2: string) => (k2 === "interseccion" ? "Intersección" : k2.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase()));
   const seps = separaciones(s);
   const sepMin = seps.length ? seps.reduce((a, q) => (q.libre - q.requerido < a.libre - a.requerido ? q : a)) : null;
@@ -375,8 +378,8 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
   // Esquinas e intersección tienen cantidad fija: su etiqueta solo cambia el diámetro
   const fijos = ["esquinas", "interseccion"].filter((c) => typeof armado[c] === "string" && armado[c]);
   const Ash = ({ a, d }: { a: NonNullable<typeof ashX>; d: string }) => {
-    const min = Math.max(a.Ash1, a.Ash2), ok = a.Ash >= min - 1e-9;
-    return <span className={ok ? "" : a.exigido ? "font-semibold text-[var(--sb-fail)]" : "text-[var(--sb-label-orange)]"} title={`Área de ramas en ${d} frente a la mínima (E.060 21.6.4)`}>Ash {d} = {a.Ash.toFixed(2)} {ok ? "≥" : "<"} {min.toFixed(2)} cm²</span>;
+    const min = a.exento_21_3 ? a.Ash2 : Math.max(a.Ash1, a.Ash2), ok = a.Ash >= min - 1e-9;
+    return <span className={ok ? "" : "font-semibold text-[var(--sb-fail)]"} title={a.exento_21_3 ? `Área de ramas en ${d} frente a la mínima: solo (21-4), el núcleo resiste las combinaciones (E.060 21.6.4.1 d)` : `Área de ramas en ${d} frente a la mínima (E.060 21.6.4)`}>Ash {d} = {a.Ash.toFixed(2)} {ok ? "≥" : "<"} {min.toFixed(2)} cm²</span>;
   };
   const Dato = ({ children }: { children: ReactNode }) => <span className="whitespace-nowrap">{children}</span>;
 
@@ -408,7 +411,7 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
       <div className={`flex h-[18px] items-center gap-[2px] rounded-[3px] border bg-[var(--sb-bg)] pl-[2px] text-[9.5px] shadow-sm ${claveActiva === clave ? "border-[var(--sb-brand)]" : "border-[var(--sb-border-strong)]"}`}>
       {n !== null && <>
         <button type="button" disabled={!editable} title="Una barra menos" onClick={() => cambiarCantidad(clave, -1)} className="flex h-[16px] w-[14px] items-center justify-center hover:bg-[var(--sb-hover-ui)] disabled:opacity-40"><Minus size={9} /></button>
-        <span className="min-w-[10px] text-center font-mono text-[var(--sb-text)]">{n}</span>
+        <span className="min-w-[10px] text-center tabular-nums text-[var(--sb-text)]">{n}</span>
         <button type="button" disabled={!editable} title="Una barra más" onClick={() => cambiarCantidad(clave, 1)} className="flex h-[16px] w-[14px] items-center justify-center hover:bg-[var(--sb-hover-ui)] disabled:opacity-40"><Plus size={9} /></button>
       </>}
       <select disabled={!editable} title="Diámetro del grupo" value={d} onChange={(e) => cambiarDiametro(clave, e.target.value)}
@@ -422,7 +425,7 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
   return (
     <div className="flex h-full w-full flex-col">
       {/* Agregar piezas transversales; lo demás se edita sobre la sección */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-[2px] border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-1.5 py-[3px] text-[10px]">
+      <div className="flex shrink-0 items-center gap-x-1 overflow-hidden whitespace-nowrap border-b border-[var(--sb-border)] bg-[var(--sb-panel)] px-1.5 py-[3px] text-[10px]">
         {esArmado && <span className="text-[var(--sb-text-dim)]">Agregar:</span>}
         {esArmado && HERRAMIENTAS.map((t) => (
           <button key={t.id} type="button" title={t.titulo} disabled={!editable || s.circular} onClick={() => cs.setHerramienta(herr === t.id ? "seleccion" : t.id)}
@@ -436,12 +439,7 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
             Proponer
           </button>
         )}
-        {!esCad && dosClics && (
-          <span className="ml-1 truncate text-[9.5px] text-[var(--sb-text-dim)]">
-            {`${nombreTipo}: ${primera === null ? HERRAMIENTAS.find((t) => t.id === herr)?.ayuda : "elija la segunda barra"} (Esc: cancelar)`}
-          </span>
-        )}
-        <button type="button" className="sb-btn sb-btn-primary ml-auto h-[18px] px-2 text-[10px] disabled:opacity-40" disabled={(!cs.pendiente[r.id] && r.completo !== false) || cs.ocupado}
+        <button type="button" className="sb-btn sb-btn-primary ml-auto !h-[18px] !px-2 !text-[10px] disabled:opacity-40" disabled={(!cs.pendiente[r.id] && r.completo !== false) || cs.ocupado}
                 title="Calcula diagramas, verificaciones y armado 3D con la distribución actual"
                 onClick={() => void cs.calcular().then((m) => { if (m) setMensaje(m); }).catch((err: unknown) => setMensaje(err instanceof Error ? err.message : String(err)))}>
           {cs.ocupado ? "Calculando…" : "Calcular"}
@@ -454,33 +452,21 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
                onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); if (e.button === 0 || e.button === 1) { seMovio.current = false; arrastre.current = { x: e.clientX, y: e.clientY, ox: vista.ox, oy: vista.oy, movio: false }; } }}
                onDoubleClick={() => setVista({ z: 1, ox: 0, oy: 0 })}
                onClick={() => { if (!seMovio.current) { setSel(null); setGrupoSel(null); } }}>
-            {planoCad ? <rect width={w} height={h} fill={FONDO_AUTOCAD} /> : <FondoCuadricula w={w} h={h} k={k} ox={P(0, 0)[0]} oy={P(0, 0)[1]} />}
-            {planoCad && <VistaPlanoMuro plano={planoCad} X={(xc) => P(xc, 0)[0]} Y={(yc) => P(0, yc)[1]} k={k} autocad={tinta} />}
+            {cadFiel ? <rect width={w} height={h} fill={FONDO_AUTOCAD} /> : <FondoCuadricula w={w} h={h} k={k} ox={P(0, 0)[0]} oy={P(0, 0)[1]} />}
+            {planoCad && <VistaPlanoMuro plano={planoCad} X={(xc) => P(xc, 0)[0]} Y={(yc) => P(0, yc)[1]} k={k} autocad={cadFiel ? tinta : undefined} />}
+            {/* Sin plano (la vista AUTOCAD lo dibuja con VistaPlanoMuro): la sección de trabajo con su título */}
             {!planoCad && <>
-            {!esCad && (
-              <text x={w / 2} y={14} fontSize={FS + 0.5} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>
-                {r.label} · {s.designacion} · {s.texto_acero}
-              </text>
-            )}
-            {esCad && (() => {
-              // Encabezado del plano: nombre, acero y estribos, centrados sobre la sección y a igual distancia entre líneas
-              const xc = P((x0 + x1) / 2, 0)[0], yTop = P(0, y1)[1] - COTA_SEP - 22;
-              return (
-                <g textAnchor="middle" pointerEvents="none">
-                  <text x={xc} y={yTop} fontSize={FS + 1} fill="var(--sb-text-dim)">{r.confinamiento.texto}</text>
-                  <text x={xc} y={yTop - 17} fontSize={FS + 1} fill="var(--sb-text-dim)">{s.designacion}  {s.texto_acero}</text>
-                  <text x={xc} y={yTop - 34} fontSize={FS + 5} fontWeight={600} fill="var(--sb-text)">COLUMNA {r.label} ({r.nivel})</text>
-                </g>
-              );
-            })()}
+            <text x={w / 2} y={14} fontSize={FS + 0.5} textAnchor="middle" fill="var(--sb-text)" fontWeight={600}>
+              {r.label} · {nombreSeccion(r)} · {s.texto_acero}
+            </text>
             {s.circular
               ? <circle cx={P(0, 0)[0]} cy={P(0, 0)[1]} r={(s.D / 2) * k} fill={COLOR_SECCION.concreto} stroke={COLOR_SECCION.borde} strokeWidth={0.9} />
-              : <polygon points={s.contorno.map(([x, y]) => P(x, y).join(",")).join(" ")} fill={COLOR_SECCION.concreto} stroke={COLOR_SECCION.borde} strokeWidth={0.9} />}
+              : <polygon points={s.contorno.map(([x, y]) => P(x, y).join(",")).join(" ")} fill={COLOR_SECCION.concreto} stroke={COLOR_SECCION.borde} strokeWidth={0.9} strokeLinejoin="round" />}
             {s.piezas.map((p) => {
               const puntos = p.puntos.map(([x, y]) => P(x, y).join(",")).join(" ");
               const activa = piezaHover === p.nombre || piezaSel?.nombre === p.nombre;
               const ad = adicionalDe(p);
-              const grosor = Math.max(1.1, p.db * k * 0.55);
+              const grosor = Math.max(0.35, p.db * k * 0.55);
               return (
                 <g key={p.nombre} onMouseEnter={() => setPiezaHover(p.nombre)} onMouseLeave={() => setPiezaHover(null)}
                    onClick={(e) => { e.stopPropagation(); if (!dosClics && !esCad) seleccionarPieza(p.nombre, e); }}
@@ -497,7 +483,7 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
                                  fill="none" stroke="var(--sb-select)" strokeWidth={1.4} strokeDasharray="4 3" pointerEvents="none" />}
             {s.barras.map((b) => {
               const [bx, by] = P(b.x, b.y);
-              const rad = Math.max(2.6, (b.db / 2) * k);
+              const rad = Math.max(0.6, (b.db / 2) * k);
               const kG = claveGrupo(b.grupo, armado);
               const enGrupo = !dosClics && kG !== null && kG === claveActiva;
               const activo = hover === b.n || primera === b.n;
@@ -567,8 +553,8 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
         {/* Capas de visualización: ARMADO (edición) y AUTOCAD (como el plano) */}
         <div className="absolute bottom-1 right-1.5 z-10 flex items-center gap-[2px] rounded-[4px] border border-[var(--sb-border)] bg-[var(--sb-bg)] p-[2px] text-[9px] shadow-sm">
           {([
-            { id: "armado", et: "ARMADO", desc: "Edición del armado: cantidad y diámetro de cada grupo, estribos, grapas y rombos" },
-            { id: "cad", et: "AUTOCAD", desc: "Igual al cuadro de columnas que se dibuja en AutoCAD: nombre, acero, estribos y cotas (solo lectura)" },
+            { id: "armado", et: "ARMADO", desc: "Edición del armado" },
+            { id: "cad", et: "AUTOCAD", desc: "Plano de la columna" },
           ] as { id: CapaSeccion; et: string; desc: string }[]).map((m) => (
             <button key={m.id} type="button" title={m.desc} onClick={() => { cs.setCapaSeccion(m.id); cs.setHerramienta("seleccion"); setSel(null); setGrupoSel(null); }}
                     className={`rounded-[2px] px-1.5 py-[2px] font-semibold tracking-tight transition-colors ${capa === m.id ? "bg-[var(--sb-brand)] text-white" : "text-[var(--sb-text-dim)] hover:bg-[var(--sb-hover-ui)] hover:text-[var(--sb-text)]"}`}>
@@ -604,7 +590,10 @@ export function SeccionEditor({ r }: { r: ResultadoColumna }) {
       </div>
       {/* Resumen de la sección */}
       <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-3 border-t border-[var(--sb-border)] bg-[var(--sb-panel)] px-1.5 py-[2px] text-[10px] text-[var(--sb-text-dim)]">
-        <Dato><b className="text-[var(--sb-text)]">ρ = {(s.rho * 100).toFixed(2)} %</b></Dato>
+        {/* Sobre la cuantía máxima recomendada (Parámetros de columnas, 4 %): solo este aviso ámbar, no es una falla */}
+        <Dato>{s.rho > (cs.config.rho_max_recomendada ?? 0.04) + 1e-9
+          ? <b className="text-[var(--sb-label-orange)]" title={`Mayor que la cuantía máxima recomendada (${((cs.config.rho_max_recomendada ?? 0.04) * 100).toFixed(0)} %): la norma admite 6 %; sobre 4 %, detallar el nudo en los planos (21.6.3.1)`}>ρ = {(s.rho * 100).toFixed(2)} %</b>
+          : <b className="text-[var(--sb-text)]">ρ = {(s.rho * 100).toFixed(2)} %</b>}</Dato>
         {ashX && <Dato><Ash a={ashX} d="X" /></Dato>}
         {ashY && <Dato><Ash a={ashY} d="Y" /></Dato>}
         {cs.verSeparacion && sepMin && (

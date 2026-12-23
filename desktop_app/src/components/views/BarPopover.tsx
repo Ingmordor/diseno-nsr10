@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { VentanaFlotante } from "../ui/VentanaFlotante";
+import type { ReactNode } from "react";
 import { DIAMETROS_POPOVER, areaBarra } from "../../engine/aceros";
 import type { DemandaCapacidad } from "../../engine/capacidad";
 import { useBeamStore } from "../../store/useBeamStore";
@@ -42,7 +43,7 @@ function Contador({ valor, onCambio, min = 0 }: { valor: number; onCambio: (v: n
 
 function SelectorDiametro({ valor, onCambio }: { valor: string; onCambio: (d: string) => void }) {
   return (
-    <select className="sb-input w-[62px]" value={valor} onChange={(e) => onCambio(e.target.value)}>
+    <select className="sb-input w-[54px]" value={valor} onChange={(e) => onCambio(e.target.value)}>
       {DIAMETROS_POPOVER.map((d) => <option key={d} value={d}>{d}</option>)}
     </select>
   );
@@ -50,57 +51,57 @@ function SelectorDiametro({ valor, onCambio }: { valor: string; onCambio: (d: st
 
 const Fila = ({ etiqueta, children }: { etiqueta: string; children: ReactNode }) => (
   <div className="flex min-h-[26px] items-center gap-1.5">
-    <span className="w-[66px] shrink-0 text-[var(--sb-text-dim)]">{etiqueta}</span>{children}
+    <span className="w-[62px] shrink-0 text-[var(--sb-text-dim)]">{etiqueta}</span>{children}
   </div>
 );
 
-/** Popover anclado a la barra: recálculo instantáneo de ϕMn(x) y D/C en el frontend. */
-export function BarPopover({ clic, original, edicion, dc, anchoPanel, altoPanel = 900, onCerrar }: {
-  clic: BarraClic; original: BarraDespiece; edicion?: EdicionBarra; dc: DemandaCapacidad;
-  anchoPanel: number; altoPanel?: number; onCerrar: () => void;
+/** Popover anclado a la barra: recálculo instantáneo de ϕMn(x) y D/C en el frontend. `actual`: la barra tal como está (con
+ *  lo editado, también lo arrastrado), de la que salen sus cotas y ganchos. */
+export function BarPopover({ clic, original, actual, edicion, dc, onCerrar }: {
+  clic: BarraClic; original: BarraDespiece; actual: BarraDespiece; edicion?: EdicionBarra; dc: DemandaCapacidad;
+  anchoPanel?: number; altoPanel?: number; onCerrar: () => void;
 }) {
   const editarBarra = useBeamStore((s) => s.editarBarra);
   const pl = useBeamStore((s) => (s.vigaActiva ? s.disenos[s.vigaActiva] : undefined));
-  const tieneGancho = original.gancho_inicio > 0 || original.gancho_fin > 0;
-  const inicial: EdicionBarra = edicion ?? {
-    cantidad: original.cantidad, diametro: original.diametro, cantidad2: 0, diametro2: original.diametro,
-    L_izq: original.L_izq, L_der: original.L_der, gancho_exterior: tieneGancho, capa: original.capa,
+  // Lo editado manda (también lo que se arrastró en el dibujo); si no hay edición, la barra del diseño
+  const f: EdicionBarra = edicion ?? {
+    cantidad: original.cantidad, diametro: original.diametro, cantidad2: 0, diametro2: original.diametro, capa: original.capa,
   };
-  const [f, setF] = useState<EdicionBarra>(inicial);
-  useEffect(() => { setF(edicion ?? inicial); }, [original.id_barra]); // eslint-disable-line react-hooks/exhaustive-deps
   const lado = pl ? ladoEditado(original, pl, clic.x) : null;
   const claveL = lado === "izq" ? "L_izq" : "L_der";
-  const Lorig = lado ? original[claveL] : null;
-  const Lact = lado ? f[claveL] ?? Lorig : null;
-  const [auto, setAuto] = useState(Lact == null || Math.abs((Lact ?? 0) - (Lorig ?? 0)) < 1e-6);
+  const claveX = lado === "izq" ? "x_inicio" : "x_fin";
+  const Lact = lado ? actual[claveL] : null;
+  // Automática: ese extremo como lo dejó el diseño (sin longitud ni extremo editados)
+  const auto = !lado || (f[claveL] == null && f[claveX] == null);
 
-  const cambiar = (parcial: Partial<EdicionBarra>) => {
-    const nuevo = { ...f, ...parcial };
-    setF(nuevo);
-    editarBarra(original.id_barra, nuevo);
+  const cambiar = (parcial: Partial<EdicionBarra>) => editarBarra(original.id_barra, { ...f, ...parcial });
+  // La longitud escrita es literal, desde la cara de la que se acota ese extremo (sin la regla «Anclar»)
+  const cambiarL = (v: number | null) => {
+    if (!lado || !pl) return;
+    const ref = pl.apoyos_render[((lado === "izq" ? actual.apoyo_izq_idx : actual.apoyo_der_idx) ?? actual.apoyo_idx)!];
+    if (v === null || !ref) { cambiar({ [claveL]: undefined, [claveX]: undefined }); return; }
+    cambiar({ [claveL]: undefined, [claveX]: lado === "izq" ? ref.x_inicio - v : ref.x_fin + v });
   };
-  const cambiarL = (v: number | null) => cambiar(lado === "izq" ? { L_izq: v } : { L_der: v });
   const As = f.cantidad * areaBarra(f.diametro) + f.cantidad2 * areaBarra(f.diametro2);
   const esCorrida = original.tipo.startsWith("CORRIDA");
-  const ancho = esCorrida ? 392 : 470;
-  const x = Math.max(4, Math.min(clic.px - 160, anchoPanel - ancho - 10));
-  const y = Math.max(6, Math.min(clic.py + 14, altoPanel - (esCorrida ? 110 : 255)));
-  const n2 = (v: number) => (Number.isFinite(v) ? v.toFixed(2) : "—");
+  const ancho = esCorrida ? 330 : 345;
+  // Junto al clic; la ventana flotante se acomoda entera en la pantalla y se puede arrastrar
+  const x = clic.px - 160, y = clic.py + 14;
   const barras = (
     <>
       <Contador valor={f.cantidad} min={esCorrida ? 2 : 1} onCambio={(v) => cambiar({ cantidad: v })} />
-      <span>ø</span>
+      <span>Ø</span>
       <SelectorDiametro valor={f.diametro} onCambio={(d) => cambiar({ diametro: d })} />
       <span className="px-0.5">+</span>
       <Contador valor={f.cantidad2} onCambio={(v) => cambiar({ cantidad2: v })} />
-      <span>ø</span>
+      <span>Ø</span>
       <SelectorDiametro valor={f.diametro2} onCambio={(d) => cambiar({ diametro2: d })} />
-      <span className="ml-2 text-[var(--sb-text-dim)]">As = <span className="font-mono text-[var(--sb-text)]">{As.toFixed(2)}</span> cm²</span>
     </>
   );
   const cabecera = (
     <div className="mb-1.5 flex items-center">
-      <span className="flex-1 font-semibold">{nombreBarra(original, lado)}</span>
+      <span className="font-semibold">{nombreBarra(original, lado)}</span>
+      <span className="ml-3 flex-1 text-[var(--sb-text-dim)]">As = <span className="font-mono text-[var(--sb-text)]">{As.toFixed(2)}</span> cm²</span>
       <button type="button" title="Cerrar" onClick={onCerrar} className="text-[var(--sb-text-dim)] hover:text-[var(--sb-text)]"><X size={12} /></button>
     </div>
   );
@@ -108,32 +109,30 @@ export function BarPopover({ clic, original, edicion, dc, anchoPanel, altoPanel 
   // Acero corrido: tarjeta compacta (solo cantidad/diámetro y As)
   if (esCorrida) {
     return (
-      <div className="absolute z-30 rounded-[4px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] p-2.5 text-[11px] shadow-xl"
-           style={{ left: x, top: y, width: ancho }} onMouseDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
+      <VentanaFlotante x={x} y={y} ancho={ancho}>
         {cabecera}
         <div className="flex min-h-[26px] items-center gap-1.5">{barras}</div>
         <div className="mt-2 flex items-center">
           <div className="flex-1" />
           <button type="button" className="sb-btn sb-btn-primary w-[72px]" onClick={onCerrar}>OK</button>
         </div>
-      </div>
+      </VentanaFlotante>
     );
   }
 
   return (
-    <div className="absolute z-30 rounded-[4px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] p-2.5 text-[11px] shadow-xl"
-         style={{ left: x, top: y, width: ancho }} onMouseDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
+    <VentanaFlotante x={x} y={y} ancho={ancho}>
       <div>
         {cabecera}
         <Fila etiqueta="Barras">{barras}</Fila>
         <Fila etiqueta="Longitud">
-          <input type="number" step={0.05} min={0.3} className="sb-input w-[60px] font-mono" disabled={!lado || auto}
-                 value={Lact != null ? Lact.toFixed(2) : (original.x_fin - original.x_inicio).toFixed(2)}
-                 onChange={(e) => lado && cambiarL(parseFloat(e.target.value) || 0)} />
+          <input type="number" step={0.05} min={0.05} className="sb-input w-[60px] font-mono" disabled={!lado || Lact == null}
+                 value={Lact != null ? Lact.toFixed(2) : (actual.x_fin - actual.x_inicio).toFixed(2)}
+                 onChange={(e) => { const v = parseFloat(e.target.value); if (lado && v > 0) cambiarL(v); }} />
           <span>m</span>
           <label className={`ml-1 flex items-center gap-1 ${lado ? "" : "opacity-50"}`}>
-            <input type="checkbox" className="sb-check" disabled={!lado} checked={auto}
-                   onChange={(e) => { setAuto(e.target.checked); if (e.target.checked && lado) cambiarL(Lorig); }} />
+            <input type="checkbox" className="sb-check" disabled={!lado || auto} checked={auto}
+                   onChange={(e) => { if (e.target.checked) cambiarL(null); }} />
             Automática
           </label>
         </Fila>
@@ -142,18 +141,17 @@ export function BarPopover({ clic, original, edicion, dc, anchoPanel, altoPanel 
             <option value={1}>Primera</option><option value={2}>Segunda</option><option value={3}>Tercera (no recomendable)</option>
           </select>
         </Fila>
-        {tieneGancho && (
-          <Fila etiqueta="Anclaje">
-            <label className="flex items-center gap-1.5">
-              <input type="checkbox" className="sb-check" checked={f.gancho_exterior !== false} onChange={(e) => cambiar({ gancho_exterior: e.target.checked })} />
-              Gancho a 90° en el apoyo exterior
+        <Fila etiqueta="Ganchos">
+          {(["inicio", "fin"] as const).map((ext) => (
+            <label key={ext} className="mr-2 flex items-center gap-1.5">
+              <input type="checkbox" className="sb-check" checked={actual[ext === "inicio" ? "gancho_inicio" : "gancho_fin"] > 0}
+                     onChange={(e) => cambiar(ext === "inicio" ? { con_gancho_inicio: e.target.checked, gancho_exterior: undefined } : { con_gancho_fin: e.target.checked, gancho_exterior: undefined })} />
+              {ext === "inicio" ? "Extremo izquierdo" : "Extremo derecho"}
             </label>
-          </Fila>
-        )}
+          ))}
+        </Fila>
         <Fila etiqueta="Verificación">
-          <span className={dc.cumple ? "text-[var(--sb-text)]" : "font-semibold text-[var(--sb-fail)]"}>
-            <b>{dc.cumple ? "OK" : "No cumple"}</b> · Mu {n2(dc.Mu)} tonf·m · ϕMn {n2(dc.phiMn)} tonf·m · As req {n2(dc.As_req)} cm² · As col {n2(dc.As_col)} cm²
-          </span>
+          <span className={dc.cumple ? "text-[var(--sb-text)]" : "font-semibold text-[var(--sb-fail)]"}>{dc.cumple ? "Cumple" : "No cumple"}</span>
         </Fila>
         <div className="mt-2 flex items-center">
           <button type="button" className="sb-btn" onClick={() => { cambiar({ cantidad: 0 }); onCerrar(); }}>Quitar bastón</button>
@@ -161,6 +159,6 @@ export function BarPopover({ clic, original, edicion, dc, anchoPanel, altoPanel 
           <button type="button" className="sb-btn sb-btn-primary w-[80px]" onClick={onCerrar}>OK</button>
         </div>
       </div>
-    </div>
+    </VentanaFlotante>
   );
 }

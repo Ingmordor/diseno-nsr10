@@ -11,7 +11,7 @@ export const TABLA_ACEROS: Record<string, { area: number; diam: number }> = {
   "8mm": { area: 0.5, diam: 0.8 },
 };
 
-export const DIAMETROS_POPOVER = ['3/8"', '1/2"', '5/8"', '3/4"', '1"', '1 3/8"'];
+export const DIAMETROS_POPOVER = ['3/8"', '1/2"', '5/8"', '3/4"', '1"'];
 export const DIAMETROS_ESTRIBO = ["6mm", "8mm", '1/4"', '3/8"', '1/2"', '5/8"'];
 
 export const areaBarra = (d: string): number => TABLA_ACEROS[d]?.area ?? 0;
