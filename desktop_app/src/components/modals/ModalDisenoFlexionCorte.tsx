@@ -183,7 +183,7 @@ export function ModalDisenoFlexionCorte() {
       indicesFlexion(bl).forEach((i) => lineas.push(filaFlexion(bl, i, bl.flex.tsv[i]).join("\t")));
       lineas.push("", ["Verificación flexión", "E.060", "Unidad", "Límite", "Colocado", "Estado"].join("\t"));
       bl.verFlex.tsv.forEach((f) => lineas.push(f.join("\t")));
-      lineas.push("", ["Diseño por corte", "Unidad", "Sismo izq.→der. (ext. der.)", "Sismo der.→izq. (ext. izq.)"].join("\t"));
+      lineas.push("", ["Diseño por corte", "Unidad", "Sismo der.→izq. (ext. izq.)", "Sismo izq.→der. (ext. der.)"].join("\t"));
       bl.tsvCorteIzq.forEach((f) => lineas.push(f.join("\t")));
       lineas.push("", ["Verificación corte", "E.060", "Unidad", "Límite", "Colocado", "Estado"].join("\t"));
       bl.tsvVerCorte.forEach((f) => lineas.push(f.join("\t")));
@@ -311,12 +311,12 @@ export function ModalDisenoFlexionCorte() {
                             <tr className="text-[10px]">
                               <th rowSpan={2} className="px-1.5 py-0.5 font-normal">CONCEPTO</th>
                               <th rowSpan={2} className="px-1.5 py-0.5 font-normal">UNIDAD</th>
-                              <th className="w-[116px] py-0.5 font-normal">SISMO IZQ. → DER.</th>
                               <th className="w-[116px] py-0.5 font-normal">SISMO DER. → IZQ.</th>
+                              <th className="w-[116px] py-0.5 font-normal">SISMO IZQ. → DER.</th>
                             </tr>
                             <tr className="text-[10px] text-[var(--sb-text-dim)]">
-                              <th className="pb-0.5 font-normal">extremo derecho</th>
                               <th className="pb-0.5 font-normal">extremo izquierdo</th>
+                              <th className="pb-0.5 font-normal">extremo derecho</th>
                             </tr>
                           </>
                         }

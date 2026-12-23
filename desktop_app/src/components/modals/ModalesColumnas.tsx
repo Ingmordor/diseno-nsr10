@@ -14,7 +14,7 @@ import { Ejes2D, Leyenda, Marca, camino, escalas, rangoLibre } from "../views/gr
 import { PALETA_MEMORIA_COLOR as PM } from "../views/graficosMuro";
 import { DIAMETROS_ESTRIBO } from "../views/SeccionEditor";
 import { Ec, Encabezado, Estado, Fig, H2, H3, P, Pie, Sub, TablaMem, TablaParametros, TexT, TINTA_HOJA } from "./piezasMemoria";
-import { VentanaModal } from "./VentanaModal";
+import { InfoTip, VentanaModal } from "./VentanaModal";
 import { gruposEtabs } from "../../lib/pisosEtabs";
 import { formatoCota } from "../../lib/geometria";
 import { nombreSeccion, rotuloEstribosColumna } from "../../lib/planoColumna";
@@ -65,7 +65,18 @@ export function ModalConfigColumnas() {
             <CampoNumero className="sb-input w-[90px] text-right" valor={Number(((c.rho_max_recomendada ?? 0.04) * 100).toFixed(2))} min={1} max={6}
                          alCambiar={(v) => set({ rho_max_recomendada: v / 100 })} /><span>%</span>
           </Campo>
+          <Campo etiqueta="Mpr del cortante">
+            <select className="sb-input w-[150px]" value={c.mpr_por_fy ? "fy" : "Mn"} onChange={(e) => set({ mpr_por_fy: e.target.value === "fy" })}>
+              <option value="Mn">1.25·Mn (E.060)</option>
+              <option value="fy">Con 1.25·fy (ACI 318)</option>
+            </select>
+            <InfoTip texto="Solo en pórticos y dual II. E.060 21.6.5.1: Mpr = 1.25·Mn. ACI 318: diagrama recalculado con fs = 1.25·fy y ϕ = 1. En muros y dual I se usa Mn." />
+          </Campo>
           <label className="flex items-center gap-2"><input type="checkbox" className="sb-check" checked={c.empalme} onChange={(e) => set({ empalme: e.target.checked })} />Empalme en la mitad central</label>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" className="sb-check" checked={!!c.magnificar_momentos} onChange={(e) => set({ magnificar_momentos: e.target.checked })} />Magnificar momentos por esbeltez
+            <InfoTip texto="E.060 10.11 a 10.13: si k·lu/r > 22, Mc = δ·máx(Mu, Pu·(1.5 + 0.03h)), en cada eje y combinación. Desactivado: se diseña con los momentos del análisis." />
+          </label>
         </fieldset>
       </div>
     </VentanaModal>
@@ -418,7 +429,7 @@ function MemoriaColumna({ r, origen }: { r: ResultadoColumna; origen: string | n
   const subA = (a: string): ReactNode => (a.length > 1 ? <Sub b="A" s={a.slice(1)} /> : a);     // Ash → A con subíndice sh
   /** Cortante de diseño: por capacidad con Mpr (pórticos y dual II) o el menor de 2Mn/hn y el del análisis con 2.5·S. */
   const reglaVu = (capacidad: boolean) => (capacidad
-    ? <Ec f={"V_u = \\frac{M_{pr,sup} + M_{pr,inf}}{h_n} = \\frac{2\\,M_{pr}}{h_n} \\ge V_u^{análisis} \\qquad " + (ent.params?.mpr_por_fy ? "(M_{pr}:\\ 1.25 f_y,\\ \\phi = 1)" : "(M_{pr} = 1.25\\,M_n)")} ref_="E.060 21.6.5" />
+    ? <Ec f={"V_u = \\frac{M_{pr,sup} + M_{pr,inf}}{h_n} = \\frac{2\\,M_{pr}}{h_n} \\ge V_u^{análisis} \\qquad " + (ent.params?.mpr_por_fy ? "(M_{pr}:\\ 1.25 f_y,\\ \\phi = 1)" : "(M_{pr} = 1.25\\,M_n)")} ref_={ent.params?.mpr_por_fy ? "E.060 21.6.5 · Mpr del ACI 318" : "E.060 21.6.5"} />
     : <Ec f={"V_u = \\min\\left(\\frac{2\\,M_n}{h_n},\\; V_u (2.5\\,S)\\right)"} ref_="E.060 21.4.3" />);
   const de = (o: { nivel: string; label: string }) => `${o.nivel} · ${o.label}`;
   let fig = 0, tab = 0;
@@ -466,11 +477,11 @@ function MemoriaColumna({ r, origen }: { r: ResultadoColumna; origen: string | n
       </>}
 
       <H2>3. Esbeltez</H2>
-      <Ec f={"\\frac{k\\,l_u}{r} \\le 34 - 12\\,\\frac{M_1}{M_2} \\le 40 \\qquad \\delta_{ns} = \\frac{C_m}{1 - P_u / (0.75\\,P_c)} \\ge 1"} ref_="E.060 10.11 a 10.13" />
+      <Ec f={"\\frac{k\\,l_u}{r} \\le 34 - 12\\,\\frac{M_1}{M_2} \\le 40" + (r.magnificado === false ? "" : " \\qquad \\delta_{ns} = \\frac{C_m}{1 - P_u / (0.75\\,P_c)} \\ge 1")} ref_="E.060 10.11 a 10.13" />
       <TablaMem cab={["Eje", <>k·<Sub b="l" s="u" />/r</>, "Límite", <Sub b="δ" s="ns" />, "Pu", <>0.75·<Sub b="P" s="c" /></>, "Resultado"]}
                 filas={Object.entries(r.pandeo).map(([k, q]) => [k, n1(q.klu_r), n1(q.limite), q.delta.toFixed(3), n2(q.Pu), n2(q.phiPcr),
-                  q.despreciable ? "Esbeltez despreciable" : q.cumple ? "Momentos magnificados" : <b>No cumple</b>])} />
-      <P>Solo magnificación local, con <TexT f="k = 1" /> y <TexT f="C_m = 1" />: se supone que el análisis incluye P-Δ o que el entrepiso no es desplazable (E.060 10.10).</P>
+                  q.despreciable ? "Esbeltez despreciable" : q.cumple ? (r.magnificado === false ? "Sin magnificar" : "Momentos magnificados") : <b>No cumple</b>])} />
+      {r.magnificado === false ? <P>Se diseña con los momentos del análisis, sin magnificación por esbeltez.</P> : <P>Solo magnificación local, con <TexT f="k = 1" /> y <TexT f="C_m = 1" />: se supone que el análisis incluye P-Δ o que el entrepiso no es desplazable (E.060 10.10).</P>}
 
       <H2>4. Flexocompresión</H2>
       <P>Diagrama de interacción por compatibilidad de deformaciones (<TexT f={"\\varepsilon_{cu} = 0.003"} />, bloque de Whitney){r.demandas.criterio === "Radial (P, Mx, My)" ? " en 72 orientaciones del eje neutro" : ""}{ent.opciones?.norma_diagrama ? `; ϕ según ${ent.opciones.norma_diagrama}` : ""}.</P>
@@ -501,13 +512,14 @@ function MemoriaColumna({ r, origen }: { r: ResultadoColumna; origen: string | n
           <div key={d}>
             <H3>Dirección {d}-{d}{mismaRegla ? "" : ` · ${sinClausula(sistema(k.sistema))}`}</H3>
             {!mismaRegla && reglaVu(k.capacidad)}
-            <TablaMem titulo={T(`Cortante de diseño en ${d}-${d} (tonf, tonf·m)`)} cab={["Combinación", "Pu", k.capacidad ? "Mpr" : "Mn", <>2M/<Sub b="h" s="n" /></>, "Vu", <><Sub b="V" s="u" /> (2.5S)</>, <Sub b="V" s="ud" />]}
-                      filas={k.filas.map((f) => [f.combinacion, n2(f.Pu), n2(f.Mn), n2(f.Vn), n2(f.Vu), n2(f.V25), n2(f.Vud)])} />
+            <TablaMem titulo={T(`Cortante de diseño en ${d}-${d} (tonf, tonf·m)`)} cab={["Combinación", "Pu", k.capacidad ? "Mpr" : "Mn", <>2M/<Sub b="h" s="n" /></>, "Vu", <><Sub b="V" s="u" /> (2.5S)</>, <Sub b="V" s="ud" />, "ϕVn", "D/C"]}
+                      filas={k.filas.map((f) => [f.combinacion, n2(f.Pu), n2(f.Mn), n2(f.Vn), n2(f.Vu), n2(f.V25), Math.abs(f.Vud - k.Vud) < 1e-6 ? <b>{n2(f.Vud)}</b> : n2(f.Vud),
+                        f.phiVn === undefined ? "—" : n2(f.phiVn), f.dc === undefined ? "—" : f.dc.toFixed(3)])} />
             {a && <>
               <Ec f={`b_w = ${n1(a.bw)}\\ \\text{cm} \\qquad d = ${n1(a.d)}\\ \\text{cm} \\qquad A_v = ${n2(a.Av)}\\ \\text{cm}^2 \\qquad s = ${n1(k.s)}\\ \\text{cm}`} />
               <Ec f={`V_c = ${n2(a.Vc)}\\ \\text{tonf} \\qquad V_s = ${n2(a.Vs)}\\ \\text{tonf} \\qquad V_{s,máx} = ${n2(a.Vs_max)}\\ \\text{tonf}`} />
             </>}
-            <Ec f={`V_{ud} = ${n2(k.Vud)}\\ \\text{tonf} \\;${k.dc <= 1 ? "\\le" : ">"}\\; \\phi V_n = ${n2(k.phiVn)}\\ \\text{tonf} \\qquad D/C = ${n2(k.dc)}`} />
+            <Ec f={`V_{ud} = ${n2(k.Vud)}\\ \\text{tonf} \\;${k.dc <= 1 ? "\\le" : ">"}\\; \\phi V_n = ${n2(k.phiVn)}\\ \\text{tonf} \\qquad (D/C)_{máx} = ${n2(k.dc)}`} />
           </div>
         );
       })}

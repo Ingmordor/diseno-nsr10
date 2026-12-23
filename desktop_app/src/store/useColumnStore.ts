@@ -5,28 +5,28 @@ import type {
 } from "../types/columnaDTO";
 
 /** Pestaña interna del panel «Columna». */
-export type PestanaColumna = "pm" | "mxmy" | "cortante" | "elevacion" | "verificaciones";
+export type PestanaColumna = "combos" | "pm" | "mxmy" | "cortante" | "elevacion" | "verificaciones";
 /** Herramienta del editor de sección: seleccionar lo dibujado o agregar una pieza transversal. */
 export type HerramientaSeccion = "seleccion" | "estribo" | "grapa" | "rombo";
 
 const CONFIG_INICIAL: ConfiguracionColumnas = {
   sistema_x: "SPE", sistema_y: "SPE", fc: 210, fy: 4200, recubrimiento: 4, estribo: 'Ø3/8"', rho_inicial: 0.01,
-  criterio_dc: "RADIAL", norma_diagrama: "E060", mpr_por_fy: false, empalme: false, confinar_toda: false, compartir_armado: "no",
+  criterio_dc: "RADIAL", norma_diagrama: "E060", mpr_por_fy: false, magnificar_momentos: false, empalme: false, confinar_toda: false, compartir_armado: "no",
   tramos_pisos: [], pisos_tipicos: {}, secciones_uniformes: [], pisos_tipicos_columna: {}, h_viga_defecto: 0.5, paso_estribos: 2.5,
   rho_max_recomendada: 0.04,
 };
 
-/** Los criterios ACI de columnas (Ø por deformación unitaria, Mpr con 1.25 fy) tienen código, pero aún no se ofrecen. */
+/** El diagrama con el Ø del ACI (por deformación unitaria) tiene código, pero aún no se ofrece. */
 export const CRITERIOS_ACI_COLUMNAS = false;
 
 /** Criterios fijos (ya no se eligen en Parámetros de columnas; un proyecto guardado puede traer otros): armado inicial
  *  desde ρ = 1 %, D/C radial, So y S cada 2.5 cm, viga de 0.50 m si no se conoce y sin confinar toda la altura. */
 const CRITERIOS_FIJOS_COLUMNAS = { rho_inicial: 0.01, criterio_dc: "RADIAL", paso_estribos: 2.5, h_viga_defecto: 0.5, confinar_toda: false } as const;
 
-/** Configuración que se usa: con los criterios fijos y sin los criterios ACI mientras no estén disponibles. */
+/** Configuración que se usa: con los criterios fijos y sin el diagrama ACI mientras no esté disponible. */
 export const configColumnasVigente = (c: ConfiguracionColumnas): ConfiguracionColumnas => {
   const f = { ...c, ...CRITERIOS_FIJOS_COLUMNAS, rho_max_recomendada: c.rho_max_recomendada ?? 0.04 };
-  return CRITERIOS_ACI_COLUMNAS ? f : { ...f, norma_diagrama: "E060", mpr_por_fy: false };
+  return CRITERIOS_ACI_COLUMNAS ? f : { ...f, norma_diagrama: "E060" };
 };
 
 /** Estado a mostrar: la falta de refuerzo transversal va aparte de una falla de resistencia a flexocompresión. */

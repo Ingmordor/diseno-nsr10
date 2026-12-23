@@ -157,6 +157,7 @@ class OpcionesDiseno:
     suavizar_transicion: bool = False
     confinar_toda: bool = False             # columna fuerte - viga débil no cumple
     aporte_secundario: bool = True          # T y L: sumar el rectángulo secundario
+    magnificar_momentos: bool = True        # False: Mu del análisis, sin δ ni M2,mín (10.11 a 10.13)
     magnificar_todas: bool = True           # δ a todas las combinaciones
     despreciar_esbeltez: bool = True        # δ = 1 si k·lu/r ≤ 34 − 12·M1/M2 (False: siempre magnifica)
     primer_estribo: float = 5.0             # cm desde la cara del nudo

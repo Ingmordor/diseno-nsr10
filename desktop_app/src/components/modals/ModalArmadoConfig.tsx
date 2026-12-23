@@ -55,17 +55,15 @@ function Checks({ opciones, valores, onCambio }: { opciones: string[]; valores: 
   );
 }
 
-/** Opción de norma con su cuadro flotante: dice qué se está eligiendo al pasar el cursor. */
+/** Opción de norma con su círculo de información: dice qué se está eligiendo. */
 function OpcionNorma({ etiqueta, marcada, onCambio, lineas, deshabilitada = false }: { etiqueta: string; marcada: boolean; onCambio: (v: boolean) => void; lineas: string[]; deshabilitada?: boolean }) {
   return (
-    <div className="group relative">
+    <div className="flex items-center gap-1">
       <label className={`flex items-center gap-1.5 text-[11px] ${deshabilitada ? "text-[var(--sb-text-dim)]" : "cursor-pointer"}`}>
         <input type="checkbox" className="sb-check" checked={marcada} disabled={deshabilitada} onChange={(e) => onCambio(e.target.checked)} />
         {etiqueta}
       </label>
-      <div className="pointer-events-none absolute left-0 top-[18px] z-30 hidden w-[430px] rounded-[3px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] px-2 py-1 text-[10.5px] leading-[14px] shadow-lg group-hover:block">
-        {lineas.map((l) => <div key={l} className="py-[1px]">{l}</div>)}
-      </div>
+      <InfoTip texto={lineas.join("\n")} />
     </div>
   );
 }
@@ -104,7 +102,7 @@ export function ModalArmadoConfig() {
       <div className="grid grid-cols-2 gap-6 px-3 pb-2 pt-3">
         <div>
           <Seccion titulo="Norma de diseño">
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2.5">
               {/* La E.060 se elige una sola: marcar una desmarca la otra y no se puede quedar sin ninguna */}
               <OpcionNorma etiqueta="E.060 (2009)" marcada={a.norma_e060 === "2009"} onCambio={() => setA({ norma_e060: "2009" })} lineas={[
                 "Norma vigente. Separación de estribos en la zona de confinamiento de vigas:",
@@ -182,23 +180,19 @@ export function ModalArmadoConfig() {
 
         <div>
           <Seccion titulo="Corte de bastones">
-            <div className="group relative flex items-center gap-2 text-[11px]">
+            <div className="flex items-center gap-2 text-[11px]">
               <span className="w-[44px] shrink-0">Anclar</span>
               <span className="flex-1 leading-[13px]">Llevar el bastón al apoyo con gancho si queda a menos de</span>
               <Num valor={Math.round(a.distancia_minima_extender_gancho * 100)} ancho={52} onCambio={(v) => setA({ distancia_minima_extender_gancho: v / 100 })} />
               <span className="text-[var(--sb-text-dim)]">cm</span>
-              <div className="pointer-events-none absolute left-[60px] top-[24px] z-20 hidden w-[340px] rounded-[3px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] px-2 py-1 text-[10.5px] leading-[14px] shadow-lg group-hover:block">
-                Si el bastón termina más cerca que este valor de la cara de un apoyo, se lleva al apoyo y se ancla (gancho en columna extrema, Ld recto en placa si cabe, o pasa el apoyo interior). Un valor de 0: nunca.
-              </div>
+              <InfoTip texto="Si el bastón termina más cerca que este valor de la cara de un apoyo, se lleva al apoyo y se ancla (gancho en columna extrema, Ld recto en placa si cabe, o pasa el apoyo interior). Un valor de 0: nunca." />
             </div>
-            <div className="group relative mt-1.5 flex items-center gap-2 text-[11px]">
+            <div className="mt-1.5 flex items-center gap-2 text-[11px]">
               <span className="w-[44px] shrink-0">Unir</span>
               <span className="flex-1 leading-[13px]">Correr de largo dos barras iguales si sus puntas quedan a menos de</span>
               <Num valor={Math.round((a.distancia_unir_barras ?? 0.5) * 100)} ancho={52} onCambio={(v) => setA({ distancia_unir_barras: v / 100 })} />
               <span className="text-[var(--sb-text-dim)]">cm</span>
-              <div className="pointer-events-none absolute left-[60px] top-[24px] z-20 hidden w-[340px] rounded-[3px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] px-2 py-1 text-[10.5px] leading-[14px] shadow-lg group-hover:block">
-                Mismo diámetro: la corrida anclada a cada lado de una placa interior y dos bastones que casi se tocan van como una sola barra; con distinta cantidad, la cantidad común va de corrido. Los que se cruzan, siempre. Un valor de 0: solo los que se cruzan.
-              </div>
+              <InfoTip texto="Mismo diámetro: la corrida anclada a cada lado de una placa interior y dos bastones que casi se tocan van como una sola barra; con distinta cantidad, la cantidad común va de corrido. Los que se cruzan, siempre. Un valor de 0: solo los que se cruzan." />
             </div>
           </Seccion>
 

@@ -15,8 +15,10 @@ export interface ConfiguracionColumnas {
   criterio_dc: "RADIAL" | "P_CONSTANTE" | "BRESLER";
   /** Ø del diagrama P-M: E.060 (9.3.2.2). ACI318 es un criterio ACI, aún no disponible. */
   norma_diagrama: "ACI318" | "E060";
-  /** Criterio ACI: Mpr con fs = 1.25·fy y Ø = 1 (E.060 21.6.5.1: Mpr = 1.25·Mn). */
+  /** Mpr del cortante en pórticos y dual II: true, con fs = 1.25·fy y Ø = 1 (ACI 318); false, 1.25·Mn (E.060 21.6.5.1). */
   mpr_por_fy?: boolean;
+  /** Momentos magnificados por esbeltez (E.060 10.11 a 10.13); por defecto, los del análisis. */
+  magnificar_momentos?: boolean;
   empalme: boolean;
   confinar_toda: boolean;
   compartir_armado: "no" | "etiqueta" | "tramos";
@@ -60,8 +62,12 @@ export interface Verificacion {
 /** Distribución de estribos elegida por el usuario (cm). */
 export interface EstribosColumna { p1: number; n: number; So: number; resto: number }
 
-export interface FilaCortante { combinacion: string; Pu: number; Mn: number; Vn: number; Vu: number; V25: number; Vud: number }
+export interface FilaCortante { combinacion: string; Pu: number; Mn: number; Vn: number; Vu: number; V25: number; Vud: number; phiVn?: number; dc?: number }
 export interface AporteCortante { rol: string; bw: number; d: number; Vc: number; Av: number; Vs: number; Vs_max: number; phi: number }
+/** Fuerzas de un caso o de una combinación en un extremo: P > 0 compresión; Mx = M22, My = M33, Vx = V2, Vy = V3. */
+export interface FuerzasColumna { P: number; Mx: number; My: number; Vx: number; Vy: number }
+export type CombinacionColumna = FuerzasColumna & { nombre: string; direccion: string; etiqueta: string; sismica: boolean };
+/** Vud: el máximo de las combinaciones, con su Pu y su ϕVn; dc: el mayor D/C de todas. */
 export interface CortanteDir {
   Vud: number; phiVn: number; dc: number; s: number; Pu: number; sistema: string; capacidad: boolean;
   filas: FilaCortante[]; aportes: AporteCortante[];
@@ -91,13 +97,17 @@ export interface ResultadoColumna {
   estribos?: EstribosColumna | null;
   verificaciones: Verificacion[];
   capacidad_axial: Record<string, number>;
-  combinaciones: { nombre: string; direccion: string; etiqueta: string; sismica: boolean; P: number; Mx: number; My: number; Vx: number; Vy: number }[];
+  combinaciones: CombinacionColumna[];
+  /** Casos y combinaciones de cada extremo (falta en resultados antiguos). */
+  fuerzas?: Record<"inf" | "sup", { casos: (FuerzasColumna & { caso: string })[]; combinaciones: CombinacionColumna[] }>;
   diagramas: { x: Record<"nominal" | "reducido" | "probable", Poligono>; y: Record<"nominal" | "reducido" | "probable", Poligono> };
   demandas: { x: Demanda[]; y: Demanda[]; biaxial: Demanda[]; gobernante: Demanda; criterio: string };
   contorno: { P: number; puntos: [number, number][] };
   /** Contorno de cada combinación a su propia Pu (falta en resultados antiguos). */
   contornos?: { etiqueta: string; P: number; Mx: number; My: number; dc: number; puntos: [number, number][] }[];
   superficie: { Mx: number[][]; My: number[][]; P: number[][] };
+  /** false: con los momentos del análisis, sin δ (los resultados antiguos, sin el dato, sí magnifican). */
+  magnificado?: boolean;
   pandeo: Record<string, { combinacion: string; Pu: number; Mu: number; phiPcr: number; delta: number; Mc: number; klu_r: number; limite: number; despreciable: boolean; cumple: boolean }>;
   cortante: Record<"X" | "Y", CortanteDir>;
   /** Confinamiento de la columna: Lo, So, S, s_nudo y resto en cm (las vigas usan m). */

@@ -366,8 +366,10 @@ class DisenoVigaEstructural:
         res_t = torsion.evaluar_torsion(Tu_izq_etabs, Tu_der_etabs, x_local_T, Tmax, Tmin, L_n,
                                         Vu_corte_dis, Vs_req, Vc, d_corte,
                                         nom_est, n_ramas, Lo_cm, So_adop, Snc_adop, n_est_conf,
-                                        As_col_sup_izq, As_req_izq_sup, As_col_sup_der, As_req_der_sup,
-                                        As_col_inf_cen, As_req_cen_inf, arm_cfg.get('piel_barras'))
+                                        [[(As_col_sup_izq, As_req_izq_sup), (As_col_inf_izq, As_req_izq_inf)],
+                                         [(As_col_sup_cen, As_req_cen_sup), (As_col_inf_cen, As_req_cen_inf)],
+                                         [(As_col_sup_der, As_req_der_sup), (As_col_inf_der, As_req_der_inf)]],
+                                        arm_cfg.get('piel_barras'))
         So_t = res_t['So_t']
         Snc_t = res_t['Snc_t']
         n_est_conf_t = res_t['n_est_conf_t']

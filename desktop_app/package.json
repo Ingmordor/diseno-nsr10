@@ -2,7 +2,7 @@
   "name": "structural-design-vigas-escaleras",
   "productName": "STRUCTURAL DESIGN - Vigas y escaleras",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "STRUCTURAL DESIGN - Diseño de vigas y escaleras de concreto armado (NTE E.060 / ACI 318)",
   "main": "electron/main.cjs",
   "type": "module",

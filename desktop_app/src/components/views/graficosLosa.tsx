@@ -41,19 +41,21 @@ export const PALETA_LOSA_MEMORIA: PaletaLosa = {
   ...PALETA_LOSA_APP, texto: "#111", tenue: "#444", fs: 10, fuente: "serif", titulos: false, fondo: "#fff", leyendaAbajo: true,
 };
 
-const MARGEN_IZQ = 44, MARGEN_DER = 86;   // a la derecha va la leyenda, como en vigas
+const MARGEN_IZQ = 70, MARGEN_DER = 96;   // los del detallado de vigas; a la derecha va la leyenda
+const MARGEN_MEMORIA = 44;                // a cada lado, con la leyenda abajo
 const ALTO_LEYENDA = 16;                  // px bajo el gráfico para la leyenda en una fila
 
 /** Escala horizontal común a los gráficos de una franja: de un extremo al otro (sin la columna de la leyenda si va abajo). */
 function ejeX(f: ResultadoFranja, w: number, p?: PaletaLosa) {
   const a = Math.min(f.s0, f.apoyos[0]?.s0 ?? f.s0), b = Math.max(f.s1, f.apoyos[f.apoyos.length - 1]?.s1 ?? f.s1);
-  const k = (w - MARGEN_IZQ - (p?.leyendaAbajo ? MARGEN_IZQ : MARGEN_DER)) / Math.max(b - a, 1e-6);
-  return { X: (s: number) => MARGEN_IZQ + (s - a) * k, a, b, k };
+  const [izq, der] = p?.leyendaAbajo ? [MARGEN_MEMORIA, MARGEN_MEMORIA] : [MARGEN_IZQ, MARGEN_DER];
+  const k = (w - izq - der) / Math.max(b - a, 1e-6);
+  return { X: (s: number) => izq + (s - a) * k, a, b, k };
 }
 
 /** Título de un gráfico: chico y tenue a la izquierda, como los de vigas. */
 function Titulo({ p, y, children }: { p: PaletaLosa; y: number; children: ReactNode }) {
-  return p.titulos ? <text x={6} y={y} fontSize={p.fs - 1} fill={p.tenue}>{children}</text> : null;
+  return p.titulos ? <text x={MARGEN_IZQ - 20} y={y} fontSize={p.fs - 1} fill={p.tenue}>{children}</text> : null;
 }
 
 /** Leyenda a la derecha del gráfico, como en vigas; con `leyendaAbajo`, en una fila centrada bajo el dibujo. */

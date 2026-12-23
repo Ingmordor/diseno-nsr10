@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { formatoCota, seccionTxt } from "../../lib/geometria";
 import { diamBarra } from "../../engine/aceros";
+import { bastonesDelTramo } from "../../engine/bastones";
 import { ldE060, nombreCasoDeflexion, peralteEfectivo, recalcularCapacidad, seccionesDePayload, separacionEstribo, verificarDeflexionViga, verificarFisuracionViga, verificarGanchos, Z_MAXIMO, type Recalculo } from "../../engine/capacidad";
 import type { ResultadoTorsion } from "../../engine/torsion";
 import { useBeamStore, vigaDe, type DestinoMemoria } from "../../store/useBeamStore";
@@ -154,7 +155,7 @@ const FORMULAS: Record<string, string> = {
   "ϕVc = ϕ·0.53√f'c·b·d": "\\phi V_c = \\phi\\,0.53\\sqrt{f'_c}\\,b\\,d",
   "Vs = (Vu − ϕVc)/ϕ": "V_s = \\dfrac{V_u - \\phi V_c}{\\phi}",
   "s por cálculo = Av·fy·d/Vs": "s = \\dfrac{A_v f_y\\, d}{V_s}",
-  "s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "s = \\dfrac{A_v f_y}{\\max(0.2\\sqrt{f'_c},\\ 3.5)\\, b}",
+  "s máx. por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "s_{máx} = \\dfrac{A_v f_y}{\\max(0.2\\sqrt{f'_c},\\ 3.5)\\, b}",
   "ϕVn = ϕ(Vc + Vs)": "\\phi V_n = \\phi\\,(V_c + V_s)",
   "ϕVn ≥ Vu": "\\phi V_n \\ge V_u",
   "Acp = b·h": "A_{cp} = b\\,h",
@@ -165,12 +166,12 @@ const FORMULAS: Record<string, string> = {
   "s máx. por torsión = mín(Ph/8, 30)": "s_{máx} = \\min(P_h/8,\\ 30)",
   "s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)": "s_{máx} = \\dfrac{2 A_b f_y}{\\max(0.2\\sqrt{f'_c},\\ 3.5)\\,b}",
   "Al calculado = (At/s)·Ph": "A_l = (A_t/s)\\,P_h",
-  "Al neto = Al de diseño − excedente": "A_{l,neto} = A_{l} - \\text{excedente}",
+  "Al neto = Al de diseño − menor excedente": "A_{l,neto} = A_{l} - \\text{menor excedente}",
 };
 /** Texto antes de las fórmulas que no se entienden solas («s por cálculo» → «Por cálculo: s = …»). */
 const PREFIJO: Record<string, string> = {
   "s por cálculo = Av·fy·d/Vs": "Por cálculo: ",
-  "s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
+  "s máx. por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
   "At/s por rama = Tu/(2·ϕ·Ao·fy)": "Por rama: ",
   "s máx. por torsión = mín(Ph/8, 30)": "Por torsión: ",
   "s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
@@ -261,10 +262,12 @@ function TablasTramo({ bloque, sistema, parte, conD = true, estribos, n }: {
   // de él, de dónde sale el resto. El criterio de s también como fórmula
   const enConf = corte.slice(iVu + 1).filter((f) => !f[0].startsWith("Fuera de 2h"));
   const valor = (f: string[]): ReactNode => (f[0] === "Criterio de s" ? formula(f[g]) : celdaEstado(f[g]));
+  const conZonas = conCapacidad && !cf.vigaChata;   // dentro y fuera de la zona de confinamiento, cada una con su título
   const diseno: ReactNode[][] = [
+    ...(conZonas ? [[<i key="t">Zona de confinamiento</i>, "", ""]] : []),
     [formula(conCapacidad ? "Vu de diseño (el mayor)" : "Vu de diseño (el mayor del análisis en las caras)"), "tonf", corte[iVu][g]],
     ...enConf.map((f): ReactNode[] => [f[0] === "s máx. en confinamiento" ? sMaxConf : formula(f[0]), f[1], valor(f)]),
-    ...(conCapacidad && !cf.vigaChata && bloque.filasFuera.length ? [
+    ...(conZonas && bloque.filasFuera.length ? [
       [<i key="t">Fuera de la zona de confinamiento</i>, "", ""],
       ...bloque.filasFuera.map(([c, u, v]): ReactNode[] => [c === "s máx. fuera del confinamiento" ? S_MAX_FUERA[cf.fueraCriterio] : formula(c), u, celdaEstado(v)]),
     ] : []),
@@ -272,7 +275,7 @@ function TablasTramo({ bloque, sistema, parte, conD = true, estribos, n }: {
   ];
   return (
     <>
-      {conCapacidad && <TablaTitulada n={n} titulo="Cortante por capacidad" cab={["Concepto", "Unidad", "Sismo izq. → der.", "Sismo der. → izq."]} centro={[1, 2, 3]} filas={capacidad} />}
+      {conCapacidad && <TablaTitulada n={n} titulo="Cortante por capacidad" cab={["Concepto", "Unidad", "Sismo der. → izq.", "Sismo izq. → der."]} centro={[1, 2, 3]} filas={capacidad} />}
       <TablaTitulada n={n && n + (conCapacidad ? 1 : 0)} titulo="Diseño de estribos" cab={["Concepto", "Unidad", "Valor"]} centro={[1, 2]} filas={diseno} />
     </>
   );
@@ -382,8 +385,8 @@ function SeccionTorsion({ t, Tu, TuCentro, n, nEstribo, sColocado, piel }: {
         ["Al calculado = (At/s)·Ph", "cm²", n2(t.AlCalc)],
         ["Al mínimo", "cm²", n2(t.AlMin)],
         ["Al de diseño", "cm²", n2(t.AlDiseno)],
-        ["Excedente de flexión", "cm²", n2(t.excedente)],
-        ["Al neto = Al de diseño − excedente", "cm²", n2(t.AlNeto)],
+        ["Excedente izq. / centro / der.", "cm²", t.excedentes.map(n2).join(" / ")],
+        ["Al neto = Al de diseño − menor excedente", "cm²", n2(t.AlNeto)],
         ["Distribución", "-", t.distribucion],
         ["Acero de piel colocado", "-", piel && piel.n > 0 ? `${piel.n}Ø${piel.diametro} c/cara` : "Sin piel"],
       ] as ReactNode[][]).map(([c, ...r]) => [formula(c), ...r])} />
@@ -409,15 +412,11 @@ function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion, fisuracion }: {
   // Bastones del tramo: lo que se prolonga el corte teórico, su desarrollo y la longitud desde la cara (total en el central)
   const tramoRender = p.tramos_render[k];
   const exacto = cfg.criterio_corte !== "coeficientes";
-  const bastones = p.barras_despiece.filter((b) => !b.tipo.startsWith("CORRIDA")).flatMap((b): ReactNode[][] => {
+  const bastones = bastonesDelTramo(p.barras_despiece, tramoRender).map(({ b, lado, L }): ReactNode[] => {
     const db = diamBarra(b.diametro), cara = b.cara === "sup" ? "Superior" : "Inferior";
-    const fila = (lado: string, L: number): ReactNode[][] => [[`${cara} ${lado}`, `${b.cantidad}Ø${b.diametro}`, ...(exacto ? [
+    return [`${cara} ${lado}`, `${b.cantidad}Ø${b.diametro}`, ...(exacto ? [
       n2(Math.max(peralteEfectivo(cfg, sec, db, b.capa), 12 * db) / 100), n2(ldE060(db, b.cara === "sup" && sec.superior, sec.fc, sec.fy, sec.norma) / 100),
-    ] : []), n2(L)]];
-    if (b.apoyo_idx === k && b.L_der) return fila("izquierdo", b.L_der);
-    if (b.apoyo_idx === k + 1 && b.L_izq) return fila("derecho", b.L_izq);
-    if (b.apoyo_idx === null && b.x_inicio >= tramoRender.x_inicio - 1e-3 && b.x_fin <= tramoRender.x_fin + 1e-3) return fila("central", b.x_fin - b.x_inicio);
-    return [];
+    ] : []), n2(L)];
   });
   const criterioCorte: ReactNode = cfg.criterio_corte === "coeficientes"
     ? "Longitudes por coeficientes de la luz libre."
@@ -471,12 +470,12 @@ function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion, fisuracion }: {
       {!bloque.torsion ? <P><i>{SIN_TORSOR}</i></P>
         : torsionDiseno
           ? <SeccionTorsion t={bloque.torsion} Tu={TuCaras} TuCentro={TuCentro} n={tabla(3)} nEstribo={nEstribo} sColocado={{ conf: cf.sCm, resto: cf.sncCm }} piel={p.estribos_render[k]?.piel} />
-          // Despreciable: una línea (Luis, M-07); las tablas y el torsor solo cuando se diseña por torsión
+          // Despreciable: una línea; las tablas y el torsor solo cuando se diseña por torsión
           : <P>{fx("", `T_u = ${n2(Math.max(TuCaras, TuCentro))} \\le \\phi T_{umbral} = ${n2(bloque.torsion.umbral)}\\ \\text{tonf·m}`)}: se desprecia (E.060 11.6.1).</P>}
 
       <H2>{++nSec}. Longitud de los bastones</H2>
       {bastones.length ? <>
-        <P>{criterioCorte} Longitud desde la cara del apoyo; en el bastón central, total.</P>
+        <P>{criterioCorte} Longitud desde la cara del apoyo; en el central y en el que va en todo el tramo, total.</P>
         <TablaMem titulo={`Tabla ${tabla()}. Bastones del tramo`} filas={bastones}
                   cab={["Bastón", "Acero", ...(exacto ? [<>{fx("", "\\max(d,\\ 12\\,d_b)")} (m)</>, <>{fx("", "l_d")} (m)</>] : []), "Longitud (m)"]} />
       </> : <P><i>El tramo no lleva bastones: basta el acero corrido.</i></P>}

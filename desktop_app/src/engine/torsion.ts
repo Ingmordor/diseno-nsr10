@@ -12,8 +12,8 @@ export interface DatosTorsion {
   Tu: number; TuCentro: number;
   /** tonf */
   Vu: number; Vs: number; VsCentro: number;
-  /** cm², acero colocado por encima del requerido por flexión, arriba y abajo. */
-  excedenteSup: number; excedenteInf: number;
+  /** cm²: As colocado − As requerido por flexión, arriba y abajo, en la cara izquierda, el centro y la cara derecha. */
+  excedentes: { sup: number; inf: number }[];
   /** E.060 11.6.2.2: torsión de compatibilidad, Tu ≤ ϕTcr (ver `torsionCompatibilidad`). */
   compatibilidad?: boolean;
   /** cm: mayor separación de estribos (db ≥ 0.042·s) y diámetro de las barras longitudinales de las esquinas. */
@@ -31,6 +31,8 @@ export interface ResultadoTorsion {
   AtSCalc: number; AtSCalcCentro: number;
   /** cm² */
   AlCalc: number; AlMin: number; AlDiseno: number; excedente: number; AlNeto: number;
+  /** Excedente de flexión (cm²) de cada sección: izquierda, centro y derecha; `excedente` es el menor. */
+  excedentes: number[];
   /** cm separación por torsión y corte con el estribo actual, y el tope Ph/8 y 30 cm. */
   sTorsion: number; sTorsionCentro: number; sLimite: number;
   /** s (cm) del área mínima de estribos cerrados (11.6.5.2): 2·Ab·fy/(máx(0.2√f'c, 3.5)·bw). */
@@ -94,12 +96,14 @@ export function disenoTorsion(q: DatosTorsion): ResultadoTorsion {
   const AlCalc = AtS * Ph;
   const AlMin = requiere ? Math.max(0, (1.33 * raiz * Acp) / fy - Math.max(AtS, (1.76 * b) / fy) * Ph) : 0;
   const AlDiseno = Math.max(AlCalc, AlMin);
-  const excedente = Math.max(0, q.excedenteSup) + Math.max(0, q.excedenteInf);
+  // Cada sección aprovecha solo lo que le sobra a ella (11.6.3.8) y la piel va corrida: manda la que menos tiene
+  const excedentes = q.excedentes.map((e) => Math.max(0, e.sup || 0) + Math.max(0, e.inf || 0));
+  const excedente = excedentes.length ? Math.min(...excedentes) : 0;
   const AlNeto = Math.max(0, AlDiseno - excedente);
   return {
     Acp, Pcp, Aoh, Ao, Ph, umbral, phiTcr, requiere, vCombinado, vMaximo, dc: vCombinado / vMaximo, AtS, AtSCentro, AvS, AvSCentro,
     AtSCalc: AtCalc(Tu), AtSCalcCentro: AtCalc(TuCentro),
-    AlCalc, AlMin, AlDiseno, excedente, AlNeto, sTorsion: sCon(AtS, AvS), sTorsionCentro: sCon(AtSCentro, AvSCentro), sLimite: Math.min(Ph / 8, 30),
+    AlCalc, AlMin, AlDiseno, excedente, excedentes, AlNeto, sTorsion: sCon(AtS, AvS), sTorsionCentro: sCon(AtSCentro, AvSCentro), sLimite: Math.min(Ph / 8, 30),
     sMinimo: (2 * q.areaEst * fy) / (Math.max(0.2 * raiz, 3.5) * b),
     distribucion: requiere ? distribucionAl(AlNeto, q.h, q.recLibre, q.dbEst, q.sEstribo ?? 0, q.dbLong ?? 1.59) : "No requiere: Tu no supera el umbral",
     TuDiseno: Tu, TuCentroDiseno: TuCentro, compatibilidad,

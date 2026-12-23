@@ -2,6 +2,8 @@
 """Módulo de Diseño por Torsión según Norma E.060 (Capítulo 11.6)."""
 
 import math
+from typing import List, Optional, Sequence, Tuple
+
 import numpy as np
 from .constantes import PHI_TORSION, TABLA_ACEROS
 from .materiales import Materiales
@@ -28,14 +30,16 @@ class DisenoTorsion:
                         Vu_corte_dis: float, Vs_req: float, Vc: float, d_corte: float,
                         nom_est: str, n_ramas: int, Lo_cm: float,
                         So_adop: float, Snc_adop: float, n_est_conf: int,
-                        As_col_sup_izq: float = 0.0, As_req_izq_sup: float = 0.0,
-                        As_col_sup_der: float = 0.0, As_req_der_sup: float = 0.0,
-                        As_col_inf_cen: float = 0.0, As_req_cen_inf: float = 0.0,
+                        secciones_flexion: Optional[Sequence[Sequence[Tuple[float, float]]]] = None,
                         piel_barras: list = None, Vu_no_conf: float = None) -> dict:
         """
         Evalúa completamente los requerimientos de torsión. Cada zona con el máximo de su subtramo (E.060 11.6.2.4 y
         11.1.3: el valor constante solo vale hasta d de la cara): el confinamiento con el Tu de las caras y el corte de
         diseño; fuera de él, con el mayor Tu entre Lo y Ln − Lo y el Vu donde termina el confinamiento (``Vu_no_conf``).
+
+        ``secciones_flexion``: por sección (cara izquierda, centro, cara derecha), sus pares (As colocado, As requerido)
+        arriba y abajo. El excedente de flexión cubre parte de Al solo en su propia sección (E.060 11.6.3.8) y la piel
+        va corrida en todo el tramo: se descuenta el de la sección que menos tiene.
         """
         Acp = self.sec.b * self.sec.h
         Pcp = 2.0 * (self.sec.b + self.sec.h)
@@ -78,7 +82,7 @@ class DisenoTorsion:
         At_s_conf, At_s_no_conf = 0.0, 0.0
         Av_s_conf, Av_s_no_conf = 0.0, 0.0
         Al_calc, Al_min, Al_dis, Al_neto = 0.0, 0.0, 0.0, 0.0
-        exc_sup, exc_inf = 0.0, 0.0
+        excedentes: List[float] = []
         As_piel_cara_req, As_piel_col = 0.0, 0.0
         txt_piel = "No requerida"
         So_t = So_adop
@@ -123,11 +127,8 @@ class DisenoTorsion:
             Al_dis = max(Al_calc, Al_min)
 
             if self.descontar_excedente_flexion:
-                exc_sup = min(max(0.0, As_col_sup_izq - As_req_izq_sup), max(0.0, As_col_sup_der - As_req_der_sup))
-                exc_inf = max(0.0, As_col_inf_cen - As_req_cen_inf)
-                Al_neto = max(0.0, Al_dis - (exc_sup + exc_inf))
-            else:
-                Al_neto = Al_dis
+                excedentes = [sum(max(0.0, col - req) for col, req in caras) for caras in secciones_flexion or ()]
+            Al_neto = max(0.0, Al_dis - min(excedentes, default=0.0))
 
             # E.060 11.6.6.2: el Al neto va en las caras laterales en toda viga, cualquiera sea su peralte
             As_piel_cara_req = (Al_neto / 2.0)
@@ -146,7 +147,7 @@ class DisenoTorsion:
             'modo_torsion': modo_torsion, 'requiere_diseno': requiere_diseno,
             'vu_comb': vu_comb, 'phi_vn_max': phi_vn_max, 'dc_strut': dc_torsion_strut,
             'At_s_conf': At_s_conf, 'At_s_no_conf': At_s_no_conf,
-            'Al_dis': Al_dis, 'Al_neto': Al_neto,
+            'Al_dis': Al_dis, 'Al_neto': Al_neto, 'excedentes_flexion': excedentes,
             'As_piel_cara_req': As_piel_cara_req, 'As_piel_col': As_piel_col, 'txt_piel': txt_piel,
             'So_t': So_t, 'Snc_t': Snc_t, 'n_est_conf_t': n_est_conf_t,
             'texto_estribos_final': texto_estribos_final

@@ -2,7 +2,7 @@
 
 Programa para diseñar **vigas y escaleras** de concreto armado según la norma peruana **E.060**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero, genera la memoria de cálculo y dibuja los planos en **AutoCAD**.
 
-Funciona en **Windows 10 u 11**. Hay dos formas de tenerlo: **con el instalador** o **desde el código**. Las dos hacen lo mismo.
+Funciona en **Windows 10 u 11**. Para importar el modelo necesitas ETABS y para los planos, AutoCAD, los dos instalados en la misma PC. Hay dos formas de tenerlo: **con el instalador** o **desde el código**. Las dos hacen lo mismo.
 
 ---
 
@@ -25,20 +25,6 @@ Funciona en **Windows 10 u 11**. Hay dos formas de tenerlo: **con el instalador*
 
 Después de cambiar el código de la interfaz (`desktop_app/src`), vuelve a ejecutar `Preparar-entorno.bat` para compilarla; los cambios del motor (`motor/`) se ven al volver a abrir el programa.
 
-## Módulos
-
-El código incluye también columnas, placas, albañilería, cimentación y losas, pero esos módulos vienen **apagados**: no aparecen en la app. Para encender uno:
-
-1. Abre `desktop_app/src/lib/funciones.ts` y cambia su `false` por `true`:
-
-   ```ts
-   export const FUNCIONES = {
-     columnas: false,   // true para encenderlo
-     ...
-   ```
-
-2. Vuelve a ejecutar `Preparar-entorno.bat` para compilar y abre el programa.
-
 ## Otras opciones
 
 **Tu propio instalador:** en la carpeta `desktop_app`, `npm run empaquetar` lo deja en la carpeta `instalador`.
@@ -47,10 +33,10 @@ El código incluye también columnas, placas, albañilería, cimentación y losa
 
 ## Conectar con ETABS
 
-1. Abre tu modelo en ETABS, con el análisis corrido. Ten **un solo** ETABS abierto.
+1. Abre tu modelo en ETABS (probado con ETABS 20), con el análisis corrido. Ten **un solo** ETABS abierto.
 2. **Archivo → Importar de ETABS…**: asigna a cada caso de carga su uso y dale **Importar**.
 3. **Diseño → Parámetros de diseño…**: elige el sistema estructural en X y en Y.
-4. En **Diseño:** (barra superior) eliges vigas o escaleras. Las escaleras no necesitan un modelo de ETABS.
+4. En **Diseño:** (barra superior) eliges el elemento. Las escaleras no necesitan un modelo de ETABS.
 
 Guarda tu avance con **Archivo → Guardar proyecto** (Ctrl+S).
 

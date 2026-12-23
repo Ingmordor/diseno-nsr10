@@ -105,6 +105,17 @@ class BarraDetallada:
         return d
 
 
+def texto_bastones(barras: List[BarraDetallada]) -> str:
+    """«2Ø1" + 1Ø3/4"»: los bastones de una sección (sin las corridas), sumados por diámetro, del mayor al menor. Como
+    ``textoBastones`` de engine/bastones.ts."""
+    n: Dict[str, int] = {}
+    for b in barras:
+        if not b.tipo.startswith("CORRIDA"):
+            n[b.diametro] = n.get(b.diametro, 0) + b.cantidad
+    orden = sorted(n, key=lambda d: -TABLA_ACEROS[d]["diam"])
+    return " + ".join(f"{n[d]}Ø{d}" for d in orden) or "-"
+
+
 @dataclass
 class DatosTramo:
     """Objetos de cálculo asociados a un tramo."""
@@ -1551,6 +1562,9 @@ class DetalladorContinuo:
                     "phiMn_sup": dt.flex.calcular_phiMn_exacto(As_s, d_s, As_i, t.h - d_i),
                     "phiMn_inf": dt.flex.calcular_phiMn_exacto(As_i, d_i, As_s, t.h - d_s),
                     "Mu_neg": dt.curvas["Mneg_" + lado_tramo], "Mu_pos": dt.curvas["Mpos_" + lado_tramo],
+                    # Las mismas barras que suman el As, también las que vienen de corrido de otro apoyo
+                    "bastones_sup": texto_bastones(self._barras_en_cara(apoyo.indice, lado_nudo, "sup")),
+                    "bastones_inf": texto_bastones(self._barras_en_cara(apoyo.indice, lado_nudo, "inf")),
                 }
             # Centro: todas las barras inferiores que cruzan el punto de Mu+ máximo (corrida, balancín y bastones que llegan)
             x_cen = t.x_inicio_global + float(dt.curvas["x_Mpos_cen"])
@@ -1559,8 +1573,15 @@ class DetalladorContinuo:
             capas_cen = max([1] + [b.capa for b in bs_cen])
             db_cen = max([self.corridas["inf"]["db"]] + [TABLA_ACEROS[b.diametro]["diam"] for b in bs_cen])
             d_cen = self._peralte(dt, capas_cen, db_cen)
+            # Arriba, al centro de la luz: lo que sobra ahí también cubre torsión
+            x_med = 0.5 * (t.x_inicio_global + t.x_fin_global)
+            sup_cen = [b for b in self.barras if b.cara == "sup" and b.x_inicio <= x_med <= b.x_fin]
             info["centro"] = {
+                "As_sup": sum(b.area for b in sup_cen), "Mu_neg": dt.curvas["Mneg_cen"],
+                "d_sup": self._peralte(dt, max([1] + [b.capa for b in sup_cen]),
+                                       max([self.corridas["sup"]["db"]] + [TABLA_ACEROS[b.diametro]["diam"] for b in sup_cen])),
                 "As_inf": As_cen, "d_inf": d_cen, "Mu_pos": dt.curvas["Mpos_cen"],
+                "bastones_inf": texto_bastones(bs_cen),
                 "phiMn_inf": dt.flex.calcular_phiMn_exacto(As_cen, d_cen, self.corridas["sup"]["area"],
                                                            t.h - self._d_corrida(dt, "sup")),
             }
@@ -1663,9 +1684,9 @@ class DetalladorContinuo:
             res_t = torsion.evaluar_torsion(
                 Tu_izq, Tu_der, t.x_local, t.Tmax, t.Tmin, t.L_n, res_v["Vu_max"], res_v["Vs_req"], res_v["Vc"],
                 d_corte, nom_est, n_ramas, res_est["Lo_cm"], res_est["So_adop"], res_est["Snc_adop"],
-                res_est["cant_conf"], caras["izq"]["As_sup"], self._as_flexion(t, "Mneg_izq", caras["izq"]["d_sup"]),
-                caras["der"]["As_sup"], self._as_flexion(t, "Mneg_der", caras["der"]["d_sup"]),
-                caras["centro"]["As_inf"], self._as_flexion(t, "Mpos_cen", caras["izq"]["d_inf"]), None,
+                res_est["cant_conf"],
+                [[(caras[s]["As_" + c], self._as_flexion(t, m, caras[s]["d_" + c])) for c, m in (("sup", neg), ("inf", pos))]
+                 for s, neg, pos in (("izq", "Mneg_izq", "Mpos_izq"), ("centro", "Mneg_cen", "Mpos_cen"), ("der", "Mneg_der", "Mpos_der"))],
                 Vu_no_conf=self._vu_diseno_en(t, res_v, min(res_est["Lo_cm"] / 100.0, 0.5 * t.L_n)))
             So, Snc, n_conf = res_t["So_t"], res_t["Snc_t"], int(res_t["n_est_conf_t"])
             Lo = res_est["Lo_cm"] / 100.0
@@ -1691,7 +1712,7 @@ class DetalladorContinuo:
                 "n_ramas": n_ramas, "Lo": Lo, "So": So / 100.0, "Snc": Snc / 100.0, "n_conf": n_conf,
                 "So_limite": res_est["So_limite"] / 100.0, "So_calc": res_est["So_calc"] / 100.0, "texto": texto,
                 "torsion": {k: res_t[k] for k in ("requiere_diseno", "Tu_confinada", "Tu_no_conf", "phi_Tn_umbral",
-                                                  "phi_Tcr", "dc_strut", "Al_dis", "As_piel_cara_req",
+                                                  "phi_Tcr", "dc_strut", "Al_dis", "Al_neto", "excedentes_flexion", "As_piel_cara_req",
                                                   "Tu_dis_confinada", "Tu_dis_no_conf", "modo_torsion")},
                 "refuerzo_piel": piel, "Vu_resto": Vu_resto, "db_est_min": db_est_min, "phiVn_resto": phiVn_resto,
                 "phiVn_conf": phiVn_conf, "Vu_conf": res_v["Vu_max"], "n_trans": n_trans, "S_trans": S_trans / 100.0,
@@ -2140,9 +2161,9 @@ class DetalladorContinuo:
         return alargo
 
     def _as_flexion(self, t: TramoContinuo, clave: str, d: float) -> float:
-        """As (cm²) que pide la flexión para el momento `clave` de las curvas de diseño del tramo."""
+        """As (cm²) requerido por flexión, con su mínimo, para el momento `clave` de las curvas de diseño del tramo."""
         dt = self.datos[t.indice]
-        return max(0.0, dt.flex.disenar_seccion(dt.curvas[clave], d)["As_calc"])
+        return max(0.0, dt.flex.disenar_seccion(dt.curvas[clave], d)["As_req"])
 
     # Orquestación
     def ejecutar(self) -> Dict[str, Any]:

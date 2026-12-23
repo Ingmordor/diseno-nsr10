@@ -265,7 +265,7 @@ def dc_nucleo(col: Columna) -> float:
     nuc = seccion_nucleo(sec)
     combos = combinaciones(col.cargas, col.tabla_combinaciones)
     clave = (_clave_motor(nuc, mat, op, col.params), tuple(astuple(c) for c in combos), col.hn, col.k_pandeo, col.beta_d,
-             col.m1_m2, op.despreciar_esbeltez, op.magnificar_todas)
+             col.m1_m2, op.despreciar_esbeltez, op.magnificar_todas, op.magnificar_momentos)
     if clave in _DC_NUCLEO:
         _DC_NUCLEO.move_to_end(clave)
         return _DC_NUCLEO[clave]
@@ -274,7 +274,9 @@ def dc_nucleo(col: Columna) -> float:
     pd = pandeo(sec, mat, combos, col.hn, col.k_pandeo, col.beta_d, op.pandeo_por_direccion, col.m1_m2, desp)
     mag = Demanda("Magnificado (δ)", max(pd["X"].Pu, pd["Y"].Pu), pd["X"].Mc, pd["Y"].Mc, magnificado=True)
     momentos = None
-    if op.magnificar_todas:
+    if not op.magnificar_momentos:
+        mag = None
+    elif op.magnificar_todas:
         momentos = {c.etiqueta: magnificar(c, sec, mat, col.hn, col.k_pandeo, col.beta_d, col.m1_m2, desp) for c in combos}
         mag = None
     elif pd["X"].despreciable and pd["Y"].despreciable:
@@ -319,12 +321,17 @@ def disenar(col: Columna, motor=None, rapido: bool = False) -> ResultadoDiseno:
     pd = pandeo(sec, mat, combos, col.hn, col.k_pandeo, col.beta_d, op.pandeo_por_direccion, col.m1_m2, desp)
     mag = Demanda("Magnificado (δ)", max(pd["X"].Pu, pd["Y"].Pu), pd["X"].Mc, pd["Y"].Mc, magnificado=True)
     momentos = None
-    if op.magnificar_todas:
+    if not op.magnificar_momentos:
+        mag = None
+    elif op.magnificar_todas:
         momentos = {c.etiqueta: magnificar(c, sec, mat, col.hn, col.k_pandeo, col.beta_d, col.m1_m2, desp)
                     for c in combos}
         mag = None
     elif pd["X"].despreciable and pd["Y"].despreciable:
         mag = None
+
+    if not op.magnificar_momentos:      # se informa lo que se usó: δ = 1 y Mc = Mu
+        pd = {k: dc_replace(q, delta=1.0, Mc=abs(q.Mu)) for k, q in pd.items()}
 
     op_pm = dc_replace(op, diagrama_pm=DiagramaPM.EJE_NEUTRO) if rapido else op
     fx = uniaxial(motor, "x", combos, mag, op_pm, momentos)
@@ -391,7 +398,11 @@ def disenar(col: Columna, motor=None, rapido: bool = False) -> ResultadoDiseno:
             q["So"], q["S"] = min(q["So"], s_d), max(s_d, min(q["So"], s_d))
     for d in ("X", "Y"):
         gob, aportes = gobernante(filas_d[d], sec, mat, elementos, d, s_corte, op)   # mayor D/C, cada una con su Pu
-        corte[d] = ResultadoCorte(d, filas_d[d], gob.Vud, gob.Pu, s_corte, aportes, op.aporte_secundario)
+        rige = gob
+        if op.corte_por_dc:     # se informa el Vud máximo (a igual Vud, el de mayor D/C); el D/C, el mayor de todas
+            gob = max(filas_d[d], key=lambda f: (round(f.Vud, 6), f.dc))
+            aportes = resistencia(sec, mat, elementos, d, gob.Pu, s_corte, op)
+        corte[d] = ResultadoCorte(d, filas_d[d], gob.Vud, gob.Pu, s_corte, aportes, op.aporte_secundario, rige)
 
     return ResultadoDiseno(col, motor, combos, pd, mag, fx, fy, bi, esp, ash, nudo,
                            ash_min, zun, rho_circ, corte, separacion(sec), soporte_lateral(sec, elementos),

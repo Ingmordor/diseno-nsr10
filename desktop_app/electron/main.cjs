@@ -7,7 +7,7 @@ const readline = require("readline");
 const { registrarMemorias } = require("./memoria.cjs");
 const { registrarActualizaciones } = require("./actualizacion.cjs");
 
-// Instalado (instalador de la versión compartida): el motor y su Python portátil van en resources/backend
+// Instalado: el motor y su Python portátil van en resources/backend
 // (scripts/empaquetar.py); en desarrollo, el Python del sistema y la carpeta del proyecto.
 const RAIZ_PROYECTO = app.isPackaged ? path.join(process.resourcesPath, "backend") : path.resolve(__dirname, "..", "..");
 // En desarrollo, el entorno del proyecto (.venv, lo crea Preparar-entorno.bat) si existe; si no, el Python del sistema

@@ -90,7 +90,9 @@ export async function restaurarProyecto(texto: string, ruta: string): Promise<vo
     const col = useColumnStore.getState();
     col.reiniciar();
     useColumnStore.setState({ ...d.columnas, disenos: {}, columnaActiva: null } as Partial<typeof col>);
-    useColumnStore.setState((s) => ({ config: configColumnasVigente({ ...s.config }) }));
+    // Guardado antes de la opción de magnificar momentos: sus D/C eran con δ y ya no corresponden (se rediseña al abrir)
+    if ((d.columnas.config as { magnificar_momentos?: boolean } | undefined)?.magnificar_momentos === undefined) useColumnStore.setState({ resumen: {}, armado3d: {} });
+    useColumnStore.setState((s) => ({ config: configColumnasVigente({ ...s.config, magnificar_momentos: !!s.config.magnificar_momentos }) }));
     useMuroStore.getState().reiniciar();
     if (d.muros) useMuroStore.setState({ ...d.muros } as Partial<ReturnType<typeof useMuroStore.getState>>);
     const excluidas = (d.vigas.seccionesExcluidas as string[] | undefined) ?? [];
@@ -104,7 +106,7 @@ export async function restaurarProyecto(texto: string, ruta: string): Promise<vo
     if (Array.isArray(vigas.vistas)) {
       vigas.vistas = (vigas.vistas as Vista[]).map((v) => ({ ...v, visible: { ...VISIBLE_INICIAL, ...viejo, ...v.visible, ...ARMADO_APAGADO } }));
     }
-    // Un proyecto guardado en un módulo apagado se abre en vigas, sin las ventanas de ese módulo
+    // Un proyecto guardado en un módulo no disponible se abre en vigas, sin las ventanas de ese módulo
     const modoApagado = typeof vigas.modoDiseno === "string" && !modoDisponible(vigas.modoDiseno as ModoDiseno);
     const sistemas = (vigas.config ?? useBeamStore.getState().config) as Parameters<typeof modoDelSistema>[1];
     useColumnStore.setState((s) => ({ config: { ...s.config, ...sistemasColumna(sistemas) } }));

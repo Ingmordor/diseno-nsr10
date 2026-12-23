@@ -1,5 +1,6 @@
 import { Info, Minus, Square, X } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { IconoApp } from "../layout/TitleBar";
 
 /** Ventanas abiertas, la última encima: Esc cierra solo la de arriba. */
@@ -120,8 +121,64 @@ export function Seccion({ titulo, children, className = "" }: { titulo: string; 
   );
 }
 
+const ANCHO_AYUDA = 340, MARGEN_AYUDA = 8;
+
+/** Círculo de información: el texto se ve al pasar el cursor y, con un clic, queda abierto hasta el siguiente clic o Esc.
+ *  Se dibuja sobre toda la app y entero en la pantalla: no agranda ni desplaza la ventana donde está. */
 export function InfoTip({ texto }: { texto: string }) {
+  const [sobre, setSobre] = useState(false);
+  const [fijo, setFijo] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const boton = useRef<HTMLButtonElement>(null);
+  const cuadro = useRef<HTMLDivElement>(null);
+  const abierto = sobre || fijo;
+
+  // Debajo del círculo; si no cabe, encima
+  useLayoutEffect(() => {
+    if (!abierto || !boton.current || !cuadro.current) return;
+    const b = boton.current.getBoundingClientRect(), w = cuadro.current.offsetWidth, h = cuadro.current.offsetHeight;
+    const abajo = b.bottom + 4;
+    setPos({
+      left: Math.max(MARGEN_AYUDA, Math.min(b.left, window.innerWidth - w - MARGEN_AYUDA)),
+      top: abajo + h <= window.innerHeight - MARGEN_AYUDA ? abajo : Math.max(MARGEN_AYUDA, b.top - h - 4),
+    });
+  }, [abierto, texto]);
+
+  useEffect(() => {
+    if (!fijo) return;
+    const cerrar = () => { setFijo(false); setSobre(false); };
+    const clic = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (!boton.current?.contains(t) && !cuadro.current?.contains(t)) cerrar();
+    };
+    // Esc cierra la ayuda, no la ventana de atrás
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopImmediatePropagation(); cerrar(); } };
+    window.addEventListener("pointerdown", clic, true);
+    window.addEventListener("keydown", esc, true);
+    window.addEventListener("wheel", cerrar, true);
+    return () => {
+      window.removeEventListener("pointerdown", clic, true);
+      window.removeEventListener("keydown", esc, true);
+      window.removeEventListener("wheel", cerrar, true);
+    };
+  }, [fijo]);
+
   return (
-    <span title={texto} className="inline-flex cursor-help text-[var(--sb-text-dim)]"><Info size={12} /></span>
+    <>
+      <button ref={boton} type="button" aria-label="Más información"
+              className="inline-flex shrink-0 cursor-help text-[var(--sb-text-dim)] hover:text-[var(--sb-brand)]"
+              onMouseEnter={() => setSobre(true)} onMouseLeave={() => setSobre(false)}
+              onClick={(e) => { e.preventDefault(); e.stopPropagation(); if (fijo) setSobre(false); setFijo(!fijo); }}>
+        <Info size={12} />
+      </button>
+      {abierto && createPortal(
+        <div ref={cuadro} role="tooltip"
+             className={`fixed z-[80] whitespace-pre-line rounded-[3px] border border-[var(--sb-border-strong)] bg-[var(--sb-bg)] px-2 py-1 text-[10.5px] leading-[14px] text-[var(--sb-text)] shadow-lg ${fijo ? "" : "pointer-events-none"}`}
+             style={{ left: pos?.left ?? 0, top: pos?.top ?? 0, width: "max-content", maxWidth: ANCHO_AYUDA, visibility: pos ? "visible" : "hidden" }}>
+          {texto}
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }

@@ -66,6 +66,8 @@ class ResultadoCorte:
     s: float
     aportes: list[AporteRect] = field(default_factory=list)
     considera_secundario: bool = True
+    # Combinación de mayor D/C (con su Pu): puede no ser la de Vud máximo, porque Vc baja con menos compresión
+    rige: FilaCapacidad | None = None
 
     @property
     def usados(self) -> list[AporteRect]:
@@ -81,6 +83,12 @@ class ResultadoCorte:
 
     @property
     def dc(self) -> float:
+        """El mayor D/C de todas las combinaciones, no solo el de la de Vud máximo."""
+        return self.rige.dc if self.rige is not None else self.dc_vud
+
+    @property
+    def dc_vud(self) -> float:
+        """D/C de la combinación de Vud máximo."""
         return self.Vud / self.phiVn if self.phiVn > 0 else math.inf
 
 
@@ -95,21 +103,15 @@ def cortante_diseno(combos: list[Combinacion], direccion: str, hn: float, op: Op
                     m_capacidad) -> tuple[list[FilaCapacidad], float, float]:
     """m_capacidad(P) -> momento máximo (nominal o probable) del diagrama asociado a la dirección.
 
-    Mpr (21.6.5.1) o Mn (21.4.3): el mayor del diagrama en todo el rango de Pu de las combinaciones de la dirección
-    (incluido el punto balanceado si cae dentro), el mismo en todas las filas; Vc sigue con el Pu de cada una.
+    Mpr (21.6.5.1) o Mn (21.4.3) de cada combinación: el del diagrama a su propio Pu (criterio de Luis, como su hoja), el
+    mayor de los dos sentidos.
     Devuelve las filas y el Vud máximo con su Pu; la combinación que gobierna la elige `gobernante` por D/C.
     """
     filas = []
-    # Rango de Pu de las combinaciones con sismo de la dirección (la de gravedad no amplifica); sin ellas, todas
-    pus = [c.Pu for c in combos if c.direccion == direccion and c.sismica] or [c.Pu for c in combos if c.direccion == direccion]
-    Mn_rango = 0.0
-    if pus:
-        p0, p1 = min(pus), max(pus)
-        Mn_rango = max(m_capacidad(p0 + (p1 - p0) * k / 60.0) for k in range(61))
     for c in combos:
         if c.direccion != direccion:
             continue
-        Mn = Mn_rango
+        Mn = m_capacidad(c.Pu)
         Vn = 2 * Mn / hn
         Vu, V25 = abs(c.V), abs(c.V25)
         if op.sistema_en(direccion).es_porticos:

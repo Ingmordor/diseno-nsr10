@@ -219,6 +219,52 @@ export const Th = ({ children, izq = false }: { children?: ReactNode; izq?: bool
 export const Td = ({ children, izq = false, fuerte = false, mal = false }: { children?: ReactNode; izq?: boolean; fuerte?: boolean; mal?: boolean }) =>
   <td className={`border-b border-[var(--sb-border)] px-1.5 py-[2px] ${izq ? "text-left" : "text-right"} ${fuerte ? "font-semibold" : ""} ${mal ? "text-[var(--sb-fail)]" : ""}`}>{children}</td>;
 
+/** Casos de carga y combinaciones de diseño en los dos extremos, por dirección de sismo (sin resultados del diseño). */
+function TablaCombinaciones({ r }: { r: ResultadoColumna }) {
+  const extremos = (["sup", "inf"] as const).flatMap((e) => {
+    const f = r.fuerzas?.[e] ?? (e === r.extremo ? { casos: [], combinaciones: r.combinaciones } : null);
+    return f ? [{ e, ...f }] : [];
+  });
+  const grupo = "border-b border-[var(--sb-border)] px-1.5 py-[2px] text-center font-semibold";
+  const sep = "border-l border-[var(--sb-border-strong)]";
+  return (
+    <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px] tabular-nums">
+      <div className="mb-2 text-[var(--sb-text-dim)]">tonf, tonf·m · P &gt; 0 en compresión</div>
+      {extremos.map(({ e, casos, combinaciones }) => {
+        const x = combinaciones.filter((k) => k.direccion === "X"), y = combinaciones.filter((k) => k.direccion === "Y");
+        return (
+          <div key={e} className="mb-4">
+            <div className="mb-1 font-semibold">{e === "inf" ? "Bottom" : "Top"}</div>
+            {casos.length > 0 && (
+              <table className="mb-2 w-full border-collapse">
+                <thead><tr><Th izq>Caso</Th><Th>P</Th><Th>M33</Th><Th>M22</Th><Th>V2</Th><Th>V3</Th></tr></thead>
+                <tbody>{casos.map((k) => (
+                  <tr key={k.caso}><Td izq>{k.caso}</Td><Td>{fmt2(k.P)}</Td><Td>{fmt2(k.My)}</Td><Td>{fmt2(k.Mx)}</Td><Td>{fmt2(k.Vx)}</Td><Td>{fmt2(k.Vy)}</Td></tr>
+                ))}</tbody>
+              </table>
+            )}
+            <table className="w-full border-collapse">
+              <colgroup><col style={{ width: "20%" }} />{Array.from({ length: 8 }, (_, i) => <col key={i} style={{ width: "10%" }} />)}</colgroup>
+              <thead>
+                <tr><th /><th colSpan={4} className={`${grupo} ${sep}`}>Dirección X-X</th><th colSpan={4} className={`${grupo} ${sep}`}>Dirección Y-Y</th></tr>
+                <tr><Th izq>Combinación</Th><Th>Pu</Th><Th>M33</Th><Th>M22</Th><Th>V2</Th><Th>Pu</Th><Th>M33</Th><Th>M22</Th><Th>V3</Th></tr>
+              </thead>
+              <tbody>{x.map((k, i) => {
+                const q = y[i];
+                return (
+                  <tr key={k.nombre}><Td izq>{k.nombre.replace(/\s*([+-])\s*/g, "$1")}</Td>
+                    <Td>{fmt2(k.P)}</Td><Td>{fmt2(k.My)}</Td><Td>{fmt2(k.Mx)}</Td><Td>{fmt2(k.Vx)}</Td>
+                    {q && <><Td>{fmt2(q.P)}</Td><Td>{fmt2(q.My)}</Td><Td>{fmt2(q.Mx)}</Td><Td>{fmt2(q.Vy)}</Td></>}</tr>
+                );
+              })}</tbody>
+            </table>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function TablaCortante({ r }: { r: ResultadoColumna }) {
   return (
     <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
@@ -228,14 +274,14 @@ function TablaCortante({ r }: { r: ResultadoColumna }) {
         const c = r.cortante[d];
         return (
           <div key={d} className="mb-3">
-            <div className="mb-1 font-semibold">Dirección {d}-{d} · {c.sistema === "SPE" || c.sistema === "Dual tipo II" ? "pórticos (E.060 21.6.5: Vu = 2·Mpr / hn)" : "muros / dual I (E.060 21.4.3: Vu = mín(2·Mn / hn, Vu 2.5S))"}</div>
+            <div className="mb-1 font-semibold">Dirección {d}-{d} · {c.sistema === "SPE" || c.sistema === "Dual tipo II" ? `pórticos (E.060 21.6.5: Vu = 2·Mpr / hn, Mpr ${(r.entrada as { params?: { mpr_por_fy?: boolean } } | undefined)?.params?.mpr_por_fy ? "con 1.25·fy" : "= 1.25·Mn"})` : "muros / dual I (E.060 21.4.3: Vu = mín(2·Mn / hn, Vu 2.5S))"}</div>
             <div className="mb-1 text-[var(--sb-text-dim)]">
-              Vud = {fmt2(c.Vud)} tonf · ϕVn = {fmt2(c.phiVn)} tonf · D/C = <span className={c.dc > 1 ? "text-[var(--sb-fail)]" : ""}>{fmt2(c.dc)}</span> · s = {c.s.toFixed(1)} cm · Pu asociado = {fmt2(c.Pu)} tonf
+              Vud = {fmt2(c.Vud)} tonf · ϕVn = {fmt2(c.phiVn)} tonf · D/C máx = <span className={c.dc > 1 ? "text-[var(--sb-fail)]" : ""}>{fmt2(c.dc)}</span> · s = {c.s.toFixed(1)} cm · Pu asociado = {fmt2(c.Pu)} tonf
             </div>
             <table className="w-full border-collapse">
-              <thead><tr><Th izq>Combinación</Th><Th>Pu</Th><Th>{c.capacidad ? "Mpr" : "Mn"}</Th><Th>Vn = 2M/hn</Th><Th>Vu</Th><Th>Vu (2.5S)</Th><Th>Vud</Th></tr></thead>
+              <thead><tr><Th izq>Combinación</Th><Th>Pu</Th><Th>{c.capacidad ? "Mpr" : "Mn"}</Th><Th>Vn = 2M/hn</Th><Th>Vu</Th><Th>Vu (2.5S)</Th><Th>Vud</Th><Th>ϕVn</Th><Th>D/C</Th></tr></thead>
               <tbody>{c.filas.map((f) => (
-                <tr key={f.combinacion}><Td izq>{f.combinacion}</Td><Td>{fmt2(f.Pu)}</Td><Td>{fmt2(f.Mn)}</Td><Td>{fmt2(f.Vn)}</Td><Td>{fmt2(f.Vu)}</Td><Td>{fmt2(f.V25)}</Td><Td fuerte={Math.abs(f.Vud - c.Vud) < 1e-6}>{fmt2(f.Vud)}</Td></tr>
+                <tr key={f.combinacion}><Td izq>{f.combinacion}</Td><Td>{fmt2(f.Pu)}</Td><Td>{fmt2(f.Mn)}</Td><Td>{fmt2(f.Vn)}</Td><Td>{fmt2(f.Vu)}</Td><Td>{fmt2(f.V25)}</Td><Td fuerte={Math.abs(f.Vud - c.Vud) < 1e-6}>{fmt2(f.Vud)}</Td><Td>{f.phiVn === undefined ? "—" : fmt2(f.phiVn)}</Td><Td mal={(f.dc ?? 0) > 1} fuerte={f.dc !== undefined && Math.abs(f.dc - c.dc) < 1e-6}>{f.dc === undefined ? "—" : f.dc.toFixed(3)}</Td></tr>
               ))}</tbody>
             </table>
             <table className="mt-1 w-full border-collapse">
@@ -595,7 +641,7 @@ function TablaVerificaciones({ r }: { r: ResultadoColumna }) {
         <thead><tr><Th izq>Eje</Th><Th>k·lu/r</Th><Th>Límite</Th><Th>δ</Th><Th>Pu</Th><Th>ϕPc</Th><Th izq>Estado</Th></tr></thead>
         <tbody>{Object.entries(r.pandeo).map(([k, p]) => (
           <tr key={k}><Td izq>{k}</Td><Td>{p.klu_r.toFixed(1)}</Td><Td>{p.limite.toFixed(1)}</Td><Td>{p.delta.toFixed(3)}</Td><Td>{fmt2(p.Pu)}</Td><Td>{fmt2(p.phiPcr)}</Td>
-            <Td izq mal={!p.cumple}>{p.despreciable ? "Despreciable" : p.cumple ? "Magnificado" : "No cumple"}</Td></tr>
+            <Td izq mal={!p.cumple}>{p.despreciable ? "Despreciable" : p.cumple ? (r.magnificado === false ? "Sin magnificar" : "Magnificado") : "No cumple"}</Td></tr>
         ))}</tbody>
       </table>
     </div>
@@ -606,7 +652,7 @@ function TablaVerificaciones({ r }: { r: ResultadoColumna }) {
 // Panel
 // ---------------------------------------------------------------------------
 const PESTANAS: { id: PestanaColumna; titulo: string }[] = [
-  { id: "pm", titulo: "P-M" }, { id: "mxmy", titulo: "P-M-M" },
+  { id: "combos", titulo: "Combinaciones" }, { id: "pm", titulo: "P-M" }, { id: "mxmy", titulo: "P-M-M" },
   { id: "cortante", titulo: "Cortante" }, { id: "elevacion", titulo: "Elevación" }, { id: "verificaciones", titulo: "Verificaciones" },
 ];
 
@@ -682,6 +728,7 @@ export function ColumnaView() {
           {cs.ocupado && <Cargando texto="Calculando…" retraso={250} sobre />}
           {cs.pestana === "pm" && pm}
           {cs.pestana === "mxmy" && <InteraccionColumna r={r} />}
+          {cs.pestana === "combos" && <TablaCombinaciones r={r} />}
           {cs.pestana === "cortante" && <TablaCortante r={r} />}
           {cs.pestana === "elevacion" && <ElevacionColumna r={r} />}
           {cs.pestana === "verificaciones" && <TablaVerificaciones r={r} />}

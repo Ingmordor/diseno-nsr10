@@ -103,7 +103,8 @@ def opciones_de(config: ConfiguracionColumnas, angulo: float = 0.0, empalme: Opt
         sx, sy = sy, sx
     return OpcionesDiseno(sistema=sx, sistema_y=sy, criterio_dc=CriterioDC[config.criterio_dc],
                           norma_diagrama=Norma[config.norma_diagrama], empalme=config.empalme if empalme is None else empalme,
-                          confinar_toda=config.confinar_toda, paso_espaciamiento=config.paso_estribos)
+                          confinar_toda=config.confinar_toda, paso_espaciamiento=config.paso_estribos,
+                          magnificar_momentos=config.magnificar_momentos)
 
 
 def lleva_empalme(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: ConfiguracionColumnas) -> bool:
@@ -708,6 +709,20 @@ def pares_radiales(res: ResultadoDiseno, extremo: str) -> List[Dict[str, Any]]:
     return filas
 
 
+def _combinaciones_json(res: ResultadoDiseno) -> List[Dict[str, Any]]:
+    """Fuerzas amplificadas de cada combinación, sin magnificar por esbeltez."""
+    return [{"nombre": k.nombre, "direccion": k.direccion, "etiqueta": _combo(k.etiqueta), "sismica": k.sismica,
+             "P": _r(k.f.P, 3), "Mx": _r(k.f.Mx, 3), "My": _r(k.f.My, 3), "Vx": _r(k.f.Vx, 3),
+             "Vy": _r(k.f.Vy, 3)} for k in res.combos]
+
+
+def _casos_json(res: ResultadoDiseno) -> List[Dict[str, Any]]:
+    """Fuerzas de servicio de cada caso (CM, CV, SX, SY y SZ si hay), las que entran a las combinaciones."""
+    c = res.columna.cargas
+    return [{"caso": n, "P": _r(f.P, 3), "Mx": _r(f.Mx, 3), "My": _r(f.My, 3), "Vx": _r(f.Vx, 3), "Vy": _r(f.Vy, 3)}
+            for n, f in (("CM", c.CM), ("CV", c.CV), ("SX", c.SX), ("SY", c.SY), ("SZ", c.SZ)) if f is not None]
+
+
 def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: bool = True) -> Dict[str, Any]:
     c, m, e = res.columna, res.motor, res.espaciamiento
     gob = res.biaxial.gobernante
@@ -743,9 +758,7 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
                    "dc_max": _r(max(res.dc_flexion, res.dc_corte), 4), "estribos": e.texto},
         "verificaciones": _verificaciones(res),
         "capacidad_axial": {k: _r(v, 3) for k, v in m.capacidad_axial.items()},
-        "combinaciones": [{"nombre": k.nombre, "direccion": k.direccion, "etiqueta": _combo(k.etiqueta), "sismica": k.sismica,
-                           "P": _r(k.f.P, 3), "Mx": _r(k.f.Mx, 3), "My": _r(k.f.My, 3), "Vx": _r(k.f.Vx, 3),
-                           "Vy": _r(k.f.Vy, 3)} for k in res.combos],
+        "combinaciones": _combinaciones_json(res),
         "diagramas": {
             "x": {t: _poligono(res.flexo_x.diagramas[t]) for t in ("nominal", "reducido", "probable")},
             "y": {t: _poligono(res.flexo_y.diagramas[t]) for t in ("nominal", "reducido", "probable")},
@@ -757,6 +770,7 @@ def resultado_json(res: ResultadoDiseno, col: ColumnaDTO, extremo: str, malla: b
         "contornos": _contornos_por_combinacion(res, malla),
         "superficie": {"Mx": [_lista(f, 3) for f in X], "My": [_lista(f, 3) for f in Y], "P": [_lista(f, 3) for f in Z]},
         "completo": not res.rapido,
+        "magnificado": bool(c.opciones.magnificar_momentos),
         "pandeo": {k: {"combinacion": _combo(p.combinacion), "Pu": _r(p.Pu, 3), "Mu": _r(p.Mu, 3), "phiPcr": _r(p.phiPcr, 2),
                        "delta": _r(p.delta, 4), "Mc": _r(p.Mc, 3), "klu_r": _r(p.klu_r, 2), "limite": _r(p.limite, 2),
                        "despreciable": bool(p.despreciable), "cumple": bool(p.cumple)} for k, p in res.pandeo.items()},
@@ -1004,7 +1018,7 @@ def _ejes_cruzados(T: Simetria) -> bool:
 
 
 def _combinacion_corte(rc: Any) -> str:
-    """Combinación que da el Vud de diseño de una dirección (la de mayor D/C, con su Pu)."""
+    """Combinación que da el Vud de diseño (el máximo) de una dirección, con su Pu."""
     f = next((f for f in rc.filas if math.isclose(f.Vud, rc.Vud, abs_tol=1e-9) and math.isclose(f.Pu, rc.Pu_asociado, abs_tol=1e-9)), None)
     return f.combinacion if f else ""
 
@@ -1035,6 +1049,7 @@ def columna_patron(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Con
     pares: List[Dict[str, Any]] = []
     dem: Dict[str, List[Dict[str, Any]]] = {"x": [], "y": []}
     corte: Dict[str, List[Dict[str, Any]]] = {"X": [], "Y": []}
+    corte_dc: Dict[str, List[Dict[str, Any]]] = {"X": [], "Y": []}     # la combinación de mayor D/C de cada extremo
     peores: List[Dict[str, Any]] = []
     errores: Dict[str, str] = {}
     for m in miembros:
@@ -1069,8 +1084,13 @@ def columna_patron(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Con
                                        "M": _r(mx if eje_p == "x" else my, 3), "dc": _r(d.dc, 4), "magnificado": bool(d.magnificado)})
             for d_m, rc in r.corte.items():
                 d_p = ({"X": "Y", "Y": "X"}[d_m]) if cruz else d_m
-                corte[d_p].append({**origen, "extremo": ext, "combinacion": _combo(_combinacion_corte(rc), d_m), "Vud": _r(rc.Vud, 3),
-                                   "phiVn": _r(rc.phiVn, 3), "dc": _r(rc.dc, 4), "Pu": _r(rc.Pu_asociado, 3), "hn": _r(r.columna.hn, 3)})
+                comun = {**origen, "extremo": ext, "hn": _r(r.columna.hn, 3)}
+                corte[d_p].append({**comun, "combinacion": _combo(_combinacion_corte(rc), d_m), "Vud": _r(rc.Vud, 3),
+                                   "phiVn": _r(rc.phiVn, 3), "dc": _r(rc.dc_vud, 4), "Pu": _r(rc.Pu_asociado, 3)})
+                g = rc.rige
+                corte_dc[d_p].append(corte[d_p][-1] if g is None else {
+                    **comun, "combinacion": _combo(g.combinacion, d_m), "Vud": _r(g.Vud, 3), "phiVn": _r(g.phiVn, 3),
+                    "dc": _r(g.dc, 4), "Pu": _r(g.Pu, 3)})
         dc_f = max(r.dc_flexion for r in res.values())
         dc_v = max(r.dc_corte for r in res.values())
         esp, cm = res["inf"].espaciamiento, res["inf"].columna
@@ -1102,7 +1122,7 @@ def columna_patron(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Con
     return {
         "grupo": grupo_armado(col, edificio, config), "agrupador": agrupador_pisos(col, config),
         "miembros": lista_m, "pares": pares, "demandas": dem, "contornos": contornos,
-        "cortante": {d: {"envolvente": envolvente(f), "gobernante": max(f, key=lambda q: q["dc"]) if f else None, "filas": f}
+        "cortante": {d: {"envolvente": envolvente(f), "gobernante": max(corte_dc[d], key=lambda q: q["dc"]) if f else None, "filas": f}
                      for d, f in corte.items()},
         "gobernante": {
             "dc_flexion": _r(dc_flex, 4), "dc_corte": _r(max((m["dc_corte"] for m in lista_m), default=0.0), 4),
@@ -1143,6 +1163,7 @@ def disenar_columna(col: ColumnaDTO, edificio: Optional[EdificioDTO] = None,
     peor = max(EXTREMOS, key=lambda k: max(resultados[k].dc_flexion, resultados[k].dc_corte))
     out = resultado_json(resultados[peor], col, peor, malla)
     out["pares"] = [fila for ext in EXTREMOS for fila in pares_radiales(resultados[ext], ext)]
+    out["fuerzas"] = {k: {"casos": _casos_json(r), "combinaciones": _combinaciones_json(r)} for k, r in resultados.items()}
     out["extremos"] = {k: {"dc_flexion": _r(r.dc_flexion, 4), "dc_corte": _r(r.dc_corte, 4), "cumple": bool(r.cumple)}
                        for k, r in resultados.items()}
     out["cumple"] = bool(all(r.cumple for r in resultados.values()))

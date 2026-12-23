@@ -111,7 +111,12 @@ export function FranjaView() {
   const conEnsanche = f.tramos.some((t) => Object.values(t.corte).some((q) => q && q.ensanche !== "sin"));
   return (
     <div ref={caja} className="relative h-full w-full">
-      {modo === "armado" && <Lienzo>{(w, h) => <GraficoDetalle f={f} w={w} h={h} temperatura={r?.temperatura?.texto} onBarra={abrirMenu} />}</Lienzo>}
+      {/* Con aire a los lados, como el detallado de vigas: el ancho no pasa de una proporción del alto */}
+      {modo === "armado" && (
+        <div className="mx-auto h-full max-w-full" style={{ aspectRatio: "2" }}>
+          <Lienzo>{(w, h) => <GraficoDetalle f={f} w={w} h={h} temperatura={r?.temperatura?.texto} onBarra={abrirMenu} />}</Lienzo>
+        </div>
+      )}
       {menu && modo === "armado" && (
         <MenuArmado key={`${menu.b.clave}${menu.b.orden ?? ""}`} f={f} {...menu}
                     onElegir={(t) => { setMenu(null); if (t !== undefined && nivel) void fijarArmado(nivel, f.id, menu.b.clave, t); }}

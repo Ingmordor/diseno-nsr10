@@ -358,3 +358,26 @@ export function proponerBaston(p: PayloadDiseno, rec: Recalculo, z: ZonaBaston, 
     edicion: { cantidad: n, diametro: diam, cantidad2: 0, diametro2: diam, L_izq: Lizq, L_der: Lder, gancho_exterior: true, capa, nueva },
   };
 }
+
+/** «2Ø1" + 1Ø3/4"»: los bastones de una sección (sin las corridas), sumados por diámetro, del mayor al menor. Como
+ *  texto_bastones del motor. */
+export function textoBastones(barras: Pick<BarraDespiece, "tipo" | "diametro" | "cantidad">[]): string {
+  const n = new Map<string, number>();
+  barras.filter((b) => !b.tipo.startsWith("CORRIDA")).forEach((b) => n.set(b.diametro, (n.get(b.diametro) ?? 0) + b.cantidad));
+  return [...n].sort((p, q) => diamBarra(q[0]) - diamBarra(p[0])).map(([d, c]) => `${c}Ø${d}`).join(" + ") || "-";
+}
+
+/** Bastones que hay en un tramo y su longitud (m): desde la cara del apoyo o, en el central y en el que cruza todo el
+ *  tramo (de corrido entre apoyos), total. Por su posición, no por el apoyo donde nacen. */
+export function bastonesDelTramo<B extends Pick<BarraDespiece, "tipo" | "cara" | "x_inicio" | "x_fin">>(
+  barras: B[], tramo: { x_inicio: number; x_fin: number },
+): { b: B; lado: "izquierdo" | "derecho" | "central" | "en todo el tramo"; L: number }[] {
+  const { x_inicio: xa, x_fin: xb } = tramo, TOL = 0.01;
+  const ORDEN = ["izquierdo", "en todo el tramo", "central", "derecho"];
+  return barras.filter((b) => !b.tipo.startsWith("CORRIDA") && b.x_fin > xa + TOL && b.x_inicio < xb - TOL).map((b): { b: B; lado: "izquierdo" | "derecho" | "central" | "en todo el tramo"; L: number } => {
+    const izq = b.x_inicio <= xa + 1e-3, der = b.x_fin >= xb - 1e-3;
+    return izq && der ? { b, lado: "en todo el tramo", L: b.x_fin - b.x_inicio }
+      : izq ? { b, lado: "izquierdo", L: b.x_fin - xa }
+        : der ? { b, lado: "derecho", L: xb - b.x_inicio } : { b, lado: "central" as const, L: b.x_fin - b.x_inicio };
+  }).sort((p, q) => (p.b.cara === q.b.cara ? ORDEN.indexOf(p.lado) - ORDEN.indexOf(q.lado) : p.b.cara === "sup" ? -1 : 1));
+}

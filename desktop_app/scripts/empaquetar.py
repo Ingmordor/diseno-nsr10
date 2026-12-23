@@ -36,9 +36,7 @@ SALIDA = APP / "release"
 # Librerías que importa el motor (requirements.txt sin matplotlib: solo lo usa el CLI antiguo)
 LIBRERIAS = ["numpy", "scipy", "shapely", "ezdxf", "comtypes", "pywin32"]
 
-# Motor: fuera cimentación y albañilería. De cimentación quedan solo las piezas comunes que usan losas y escaleras:
-# el armado de barras (cimentacion/armado.py) y el dibujante de hojas (cad/autocad_cimentacion_engine.py).
-# Motor: los módulos apagados en src/lib/funciones.ts no van. De cimentación apagada quedan solo las piezas comunes:
+# Motor: van los módulos de src/lib/funciones.ts. De cimentación, siempre las piezas comunes:
 # el armado de barras (losas, escaleras), el peso del concreto (albañilería) y el dibujante de hojas
 # (cad/autocad_cimentacion_engine.py, que usan losas, escaleras y albañilería).
 MOTOR_LEGADO = ["etabs/oapi/visualizador.py", "graficos", "diseno_viga.py", "main.py", "reportes"]   # no los usa la app
@@ -106,7 +104,7 @@ def copiar_python() -> None:
             if "tests" in ruta.parts[1:] or ("testing" in ruta.parts[1:] and n != "numpy"):
                 continue      # numpy.testing sí: lo importa scipy
             if ruta.parts[0] == "comtypes" and len(ruta.parts) > 2 and ruta.parts[1] == "gen" and ruta.name != "__init__.py":
-                continue      # envolturas generadas en esta PC (ETABS, AutoCAD): se regeneran en la del compañero
+                continue      # envolturas generadas en esta PC (ETABS, AutoCAD): se regeneran en la de quien lo instala
             origen = sp_origen / ruta
             if origen.is_file():
                 destino = sp / ruta
@@ -205,7 +203,7 @@ def main() -> None:
     shutil.rmtree(SALIDA, ignore_errors=True)
     copiar_python()
     copiar_motor()
-    compileall.compile_dir(str(STAGE), quiet=1, workers=0, legacy=False)
+    compileall.compile_dir(str(STAGE), quiet=1, workers=0, legacy=False, stripdir=str(STAGE))   # sin rutas de esta PC
     # Prueba: el Python portátil arranca el motor sin el Python del sistema
     f = funciones()
     motores = "".join(f", motor.{m}_engine" for m in ("losas", "escaleras", "albanileria", "cimentacion") if f.get(m, True))
@@ -218,7 +216,7 @@ def main() -> None:
     correr(["npx", "electron-builder", "--win", "nsis", "--x64", "--publish", "never"], APP)
     # Copia para compartir a mano (Drive, WhatsApp), con el nombre del programa; en GitHub va sin espacios porque GitHub
     # los cambia por puntos y el .yml dejaría de encontrar el archivo. Va en la carpeta principal del proyecto
-    # (también si esto corre en la copia de la rama version-compartida)
+    # (también si esto corre en otra copia de trabajo de git)
     comun = git("rev-parse", "--git-common-dir")
     destino = ((RAIZ / comun).resolve().parent if comun else RAIZ) / "instalador"
     destino.mkdir(exist_ok=True)

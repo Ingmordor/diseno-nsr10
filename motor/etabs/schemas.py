@@ -407,6 +407,7 @@ class ConfiguracionColumnas:
     criterio_dc: str = "RADIAL"          # nombre de columnas.config.CriterioDC
     norma_diagrama: str = "E060"         # nombre de columnas.config.Norma (ACI318: criterio ACI, aún no disponible)
     mpr_por_fy: bool = False             # criterio ACI: Mpr con 1.25·fy (E.060: Mpr = 1.25·Mn)
+    magnificar_momentos: bool = False    # δ y M2,mín por esbeltez (E.060 10.11 a 10.13); False: Mu del análisis
     empalme: bool = False
     paso_estribos: float = 2.5     # cm, redondeo hacia abajo de So y S
     confinar_toda: bool = False

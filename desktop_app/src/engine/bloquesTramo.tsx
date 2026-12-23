@@ -3,10 +3,11 @@
 
 import { torsionCompatibilidad } from "./torsion";
 import type { ReactNode } from "react";
-import { asMin, asMinExigido, limitesConfinamiento, permite43, rhoMax } from "../lib/norma";
+import { asMin, asMinExigido, asRequerido, limitesConfinamiento, permite43, rhoMax } from "../lib/norma";
 import { sistemaTramo } from "../lib/sistemaViga";
 import type { Cara, EdicionEstribo, PayloadDiseno, SistemaEstructural, TramoRender } from "../types/beamDTO";
 import { areaBarra, diamBarra } from "./aceros";
+import { textoBastones } from "./bastones";
 import { analizarSeccionDoble, finConfinamiento, peralteEfectivo, separacionEstribo, phiMnExacto, seccionesDePayload, verificarGanchos, type AnalisisSeccionDoble, type Recalculo, type SeccionTramo } from "./capacidad";
 import { disenoTorsion } from "./torsion";
 
@@ -115,7 +116,7 @@ function datosFlexionTramo(
   rec: Recalculo,
   hayEdicionBarras: boolean,
   sistema: SistemaEstructural,
-): { cols: ColFlexion[]; filas: ReactNode[][]; tsv: string[][] } {
+): { cols: ColFlexion[]; filas: ReactNode[][]; tsv: string[][]; /** cm²: As superior − requerido en el centro. */ excSupCentro: number } {
   const det = p.detallado!;
   const cfg = p.viga.config;
   const t = det.tramos[k];
@@ -129,9 +130,6 @@ function datosFlexionTramo(
   const b = sec.b;
   const h = sec.h;
 
-  const baston = (nudo: { piezas: { lados: string[]; seleccion: string }[] }, lado: string) =>
-    nudo.piezas.filter((q) => q.lados.includes(lado)).map((q) => q.seleccion).join(" + ") || "-";
-
   const d1Sup = peralteEfectivo(cfg, sec, diamBarra(det.corridas.sup.diametro) || 1.588, 1);
   const dcSupBase = Math.max(3, h - d1Sup);
 
@@ -141,10 +139,14 @@ function datosFlexionTramo(
     const capas = bs.length ? Math.max(1, ...bs.map((q) => q.capa)) : 1;
     const db = bs.length ? Math.max(...bs.map((q) => diamBarra(q.diametro))) : 1.588;
     const corrBs = bs.filter((q) => q.tipo.startsWith("CORRIDA"));
-    const basBs = bs.filter((q) => !q.tipo.startsWith("CORRIDA"));
     const fmt = (arr: typeof bs) => (arr.length ? arr.map((q) => `${q.cantidad}Ø${q.diametro}`).join(" + ") : "-");
-    return { As, d: peralteEfectivo(cfg, sec, db, capas), corr: fmt(corrBs), bas: fmt(basBs) };
+    return { As, d: peralteEfectivo(cfg, sec, db, capas), corr: fmt(corrBs), bas: textoBastones(bs) };
   };
+
+  // Bastones de cada sección: las mismas barras que suman su As, del motor (un diseño guardado antes no los trae: por su
+  // posición en el despiece)
+  const enTramo = (f: number) => (tr ? tr.x_inicio + 0.005 + f * (tr.x_fin - tr.x_inicio - 0.01) : 0);
+  const baston = (texto: string | undefined, f: number, cara: Cara): string => texto ?? aceroEnX(enTramo(f), cara).bas;
 
   let rawCols: Omit<ColFlexion, "doble" | "phiDiseno" | "asReq">[];
   if (hayEdicionBarras && tr) {
@@ -173,7 +175,7 @@ function datosFlexionTramo(
         As_c: cap.izq.As_inf,
         d_c: Math.max(3, h - cap.izq.d_inf),
         corr: det.corridas.sup.texto,
-        bas: baston(nSup[ai], "der"),
+        bas: baston(cap.izq.bastones_sup, 0, "sup"),
       },
       {
         etiqueta: "Bastón sup. der.",
@@ -184,7 +186,7 @@ function datosFlexionTramo(
         As_c: cap.der.As_inf,
         d_c: Math.max(3, h - cap.der.d_inf),
         corr: det.corridas.sup.texto,
-        bas: baston(nSup[ad], "izq"),
+        bas: baston(cap.der.bastones_sup, 1, "sup"),
       },
       {
         etiqueta: "Bastón inf. izq.",
@@ -195,7 +197,7 @@ function datosFlexionTramo(
         As_c: cap.izq.As_sup,
         d_c: dcSupBase,
         corr: det.corridas.inf.texto,
-        bas: baston(nInf[ai], "der"),
+        bas: baston(cap.izq.bastones_inf, 0, "inf"),
       },
       {
         etiqueta: "Centro inf.",
@@ -206,7 +208,7 @@ function datosFlexionTramo(
         As_c: det.corridas.sup.area,
         d_c: dcSupBase,
         corr: det.corridas.inf.texto,
-        bas: t.balancin.requiere ? t.balancin.seleccion : "-",
+        bas: baston(cap.centro.bastones_inf, 0.5, "inf"),
       },
       {
         etiqueta: "Bastón inf. der.",
@@ -217,21 +219,25 @@ function datosFlexionTramo(
         As_c: cap.der.As_sup,
         d_c: dcSupBase,
         corr: det.corridas.inf.texto,
-        bas: baston(nInf[ad], "izq"),
+        bas: baston(cap.der.bastones_inf, 1, "inf"),
       },
     ];
   }
 
   const aciFlex = cfg.criterios_aci !== false;
+  const conMinimo = (As: number, d: number): number =>
+    Math.max(As, asMinExigido(As, asMin(fc, fy, b, h, d, aciFlex), permite43(sistema, cfg.regla_4_3 !== false)));
   const cols: ColFlexion[] = rawCols.map((c) => {
     const doble = analizarSeccionDoble(c.Mu, c.As, c.d, c.As_c, c.d_c, sec, cfg.considerar_as_compresion, rhoMax(fc, fy, sistema),
       sistema === "porticos" ? 0.025 : Infinity);
     // ϕMn solo con el acero en tracción, como el motor; con A' solo donde la sección lo exige (As > ρmáx·b·d)
     const phiDiseno = cfg.considerar_as_compresion && c.As > doble.As_max_base + 1e-6 ? doble.phiMn_con_As : doble.phiMn_sin_As;
     // Si el análisis pide menos que el mínimo: 4/3·As donde la norma lo admite (permite43); si no, siempre el mínimo
-    const asReq = Math.max(doble.As_req, asMinExigido(doble.As_req, asMin(fc, fy, b, h, c.d, aciFlex), permite43(sistema, cfg.regla_4_3 !== false)));
-    return { ...c, doble, phiDiseno, asReq };
+    return { ...c, doble, phiDiseno, asReq: conMinimo(doble.As_req, c.d) };
   });
+  // Arriba al centro (no va en la tabla): lo que sobra ahí también cubre torsión
+  const supC = hayEdicionBarras && tr ? aceroEnX((tr.x_inicio + tr.x_fin) / 2, "sup") : { As: cap.centro.As_sup ?? 0, d: cap.centro.d_sup ?? d1Sup };
+  const excSupCentro = supC.As - conMinimo(asRequerido(cap.centro.Mu_neg ?? 0, b, supC.d, fc, fy), supC.d);
 
   const asMinCol = (c: ColFlexion) => asMin(fc, fy, b, h, c.d, aciFlex);
   const asRequeridoCol = (c: ColFlexion) => c.asReq;
@@ -269,7 +275,7 @@ function datosFlexionTramo(
   ];
 
   return {
-    cols,
+    cols, excSupCentro,
     filas: def.map(([n, u, fn]) => [n, u, ...cols.map(fn)]),
     tsv: def.map(([n, u, , fnT]) => [n, u, ...cols.map(fnT)]),
   };
@@ -581,7 +587,9 @@ export function calcularBloquesTramo(
       ["Vg = 1.25·V(CM + CV) en la cara", "tonf", f2(visoDer), f2(visoIzq)],
       [`(a) Ve = Vg + (${etq},i + ${etq},d) / L`, "tonf", f2(veDer), f2(veIzq)],
     ];
-    const filasCorteIzq: [string, string, ReactNode, ReactNode][] = [
+    // Cada fila se arma con el sismo izq. → der. y luego el der. → izq.; la tabla los muestra al revés (Luis): primero el
+    // der. → izq., que da el Vu del extremo izquierdo, y a su derecha el del extremo derecho
+    const filasCorteIzq = ([
       ...filasCapacidad,
       // El sismo × 2.5 es de muros o dual I (E.060 21.4.3 b); en pórticos o dual II no aplica
       ...(comoMuros ? [[`(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}, 0.9CM ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}`, "tonf", f2(sismo25Der), f2(sismo25Izq)] as [string, string, ReactNode, ReactNode]] : []),
@@ -595,14 +603,14 @@ export function calcularBloquesTramo(
       ["Estribo", "-", `Ø${nomEst} · ${nRamas} ramas`, `Ø${nomEst} · ${nRamas} ramas`],
       ["Av", "cm²", f2(Av), f2(Av)],
       ["s por cálculo = Av·fy·d/Vs", "cm", sTxt(dS.sCalc), sTxt(iS.sCalc)],
-      ["s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)", "cm", dS.usaAvMin ? f1(sAvMin) : "—", iS.usaAvMin ? f1(sAvMin) : "—"],
+      ["s máx. por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)", "cm", dS.usaAvMin ? f1(sAvMin) : "—", iS.usaAvMin ? f1(sAvMin) : "—"],
       ["Criterio de s", "-", dS.criterio, iS.criterio],
       ["s requerido", "cm", dS.sReq === null ? "No se puede diseñar" : f1(dS.sReq), iS.sReq === null ? "No se puede diseñar" : f1(iS.sReq)],
       ["s máx. en confinamiento", "cm", f1(sMaxConfCm), f1(sMaxConfCm)],
       ["s colocado (zona de confinamiento)", "cm", f1(sCm), f1(sCm)],
       ["ϕVn = ϕ(Vc + Vs)", "tonf", f2(phiVnCol), f2(phiVnCol)],
       ["ϕVn ≥ Vu", "-", <Estado ok={phiVnCol >= vuDisDer - 1e-3} />, <Estado ok={phiVnCol >= vuDisIzq - 1e-3} />],
-    ];
+    ] as [string, string, ReactNode, ReactNode][]).map(([c, u, id, di]): [string, string, ReactNode, ReactNode] => [c, u, di, id]);
 
     // Verificaciones normativas de corte y confinamiento (incluye E.060 7.11.1 para A's en compresión)
     const artConf = cfg.norma_e060 === "2019" ? "2019" : sis === "porticos" ? "21.5.3.2" : "21.4.4.4";
@@ -645,7 +653,7 @@ export function calcularBloquesTramo(
       ["Vu al terminar el confinamiento", "tonf", f2(vuFuera)],
       ["Vs = (Vu − ϕVc)/ϕ", "tonf", f2(fS.Vs)],
       ["s por cálculo = Av·fy·d/Vs", "cm", sTxt(fS.sCalc)],
-      ...(fS.usaAvMin ? [["s por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)", "cm", f1(sAvMin)] as [string, string, string]] : []),
+      ...(fS.usaAvMin ? [["s máx. por Av mín = Av·fy/(máx(0.2√f'c, 3.5)·b)", "cm", f1(sAvMin)] as [string, string, string]] : []),
       ["s máx. fuera del confinamiento", "cm", f1(limFuera)],
       ["s requerido", "cm", fS.sReq === null ? "No se puede diseñar" : f1(Math.min(fS.sReq, limFuera))],
       // Lo colocado donde termina el confinamiento: la transición, si la hay, y luego el resto
@@ -747,8 +755,8 @@ export function calcularBloquesTramo(
         ];
 
     // Torsión: en las caras y en el centro del tramo; el excedente de flexión es lo colocado por encima de lo requerido
+    const sobra = (j: number) => flex.cols[j].As - flex.cols[j].asReq;
     const tuAbs = curva?.Tu_max && curva.Tu_min ? curva.Tu_max.map((v, i) => Math.max(Math.abs(v), Math.abs(curva.Tu_min![i]))) : null;
-    const cols = flex.cols;
     // Fuera del confinamiento, el máximo de ese subtramo: el mayor Tu entre Lo y Ln − Lo y el Vu donde termina Lo
     const lo = Math.min(desde, Ln / 2);
     const tuCaras = tuAbs ? Math.max(tuAbs[0], tuAbs[tuAbs.length - 1]) : 0;
@@ -760,8 +768,7 @@ export function calcularBloquesTramo(
       fc: sec.fc, fy: sec.fy, b, h, recLibre: sec.rec_libre, dbEst, areaEst: areaBarra(nomEst), nRamas, d: dCorte,
       Tu: tuCaras, TuCentro: tuFuera,
       Vu: vuDisMax, Vs: Math.max(vsReqDer, vsReqIzq), VsCentro: Math.max(0, (vuA(lo) - phiVc) / 0.85),
-      excedenteSup: Math.min(cols[0].As - cols[0].asReq, cols[1].As - cols[1].asReq) || 0,
-      excedenteInf: cols[3].As - cols[3].asReq || 0, compatibilidad: torsionCompatibilidad(cfg, k),
+      excedentes: [{ sup: sobra(0), inf: sobra(2) }, { sup: flex.excSupCentro, inf: sobra(3) }, { sup: sobra(1), inf: sobra(4) }], compatibilidad: torsionCompatibilidad(cfg, k),
       sEstribo: Math.max(sCm, sncCm), dbLong: dbLongMax,
     }) : null;
     // Torsión en el resumen de la memoria con los mismos valores de su párrafo (Tu de las caras y de fuera de Lo, umbral,
@@ -793,7 +800,8 @@ export function calcularBloquesTramo(
       filasCorteIzq,
       tsvCorteIzq,
       filasFuera,
-      gobierna: vuDisDer >= vuDisIzq ? 2 : 3,
+      /** Columna de filasCorteIzq con el mayor Vu: 2, sismo der. → izq.; 3, sismo izq. → der. */
+      gobierna: vuDisDer >= vuDisIzq ? 3 : 2,
       corte: { phiVn: phiVnCol, vuDer: vuDisDer, vuIzq: vuDisIzq },
       conf: {
         vigaChata: !!est.viga_chata, artConf, artFuera, s1MaxCm, s1Cm, dCorte, dbLongMin, multDbLong, dbEst, topeConfCm,
