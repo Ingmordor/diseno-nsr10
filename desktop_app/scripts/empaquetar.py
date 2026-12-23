@@ -8,7 +8,7 @@
 2. Arma resources/backend: un Python portátil copiado del Python del entorno (.venv si existe), solo con las librerías
    que el motor usa (sin matplotlib), y la carpeta motor con los módulos encendidos en src/lib/funciones.ts.
    Todo precompilado.
-3. electron-builder arma el instalador NSIS de un clic (por usuario, sin permisos de administrador) y su latest.yml.
+3. electron-builder arma el instalador NSIS de un clic (por usuario, sin permisos de administrador) y el .yml de su canal de actualización.
 4. Deja el instalador en la carpeta «instalador» del proyecto; con --publicar, crea la Release con gh.
 
 Para quien lo instala: doble clic en el instalador y listo; no necesita Python, Node ni librerías.
@@ -136,6 +136,15 @@ def version_actual() -> str:
     return json.loads((APP / "package.json").read_text(encoding="utf-8"))["version"]
 
 
+def paquete() -> Dict:
+    """Bloque «build» de package.json: nombre del programa y canal de actualización."""
+    return json.loads((APP / "package.json").read_text(encoding="utf-8"))["build"]
+
+
+def canal() -> str:
+    return f"{paquete()['publish'][0].get('channel', 'latest')}.yml"
+
+
 def fijar_version(v: str) -> None:
     if not re.fullmatch(r"\d+\.\d+\.\d+", v):
         sys.exit(f"Versión inválida: {v} (use el formato 0.2.0).")
@@ -170,8 +179,8 @@ def revisar_publicacion(v: str) -> None:
 
 
 def publicar(v: str, notas: str) -> None:
-    """Release v<versión> en GitHub con el instalador, su blockmap y latest.yml: lo que lee la actualización automática."""
-    archivos = [str(f) for f in SALIDA.glob("*.exe")] + [str(f) for f in SALIDA.glob("*.exe.blockmap")] + [str(SALIDA / "latest.yml")]
+    """Release v<versión> en GitHub con el instalador, su blockmap y el .yml de su canal: lo que lee la actualización automática."""
+    archivos = [str(f) for f in SALIDA.glob("*.exe")] + [str(f) for f in SALIDA.glob("*.exe.blockmap")] + [str(SALIDA / canal())]
     rama = git("rev-parse", "--abbrev-ref", "HEAD")
     destino = ["--target", rama] if rama and git("ls-remote", "--heads", "origin", rama) else []
     correr(["gh", "release", "create", f"v{v}", *archivos, "--repo", repositorio(), "--title", f"STRUCTURAL DESIGN {v}",
@@ -208,15 +217,16 @@ def main() -> None:
         sys.exit("El Python portátil no pudo cargar el motor.")
     correr(["npx", "electron-builder", "--win", "nsis", "--x64", "--publish", "never"], APP)
     # Copia para compartir a mano (Drive, WhatsApp), con el nombre del programa; en GitHub va sin espacios porque GitHub
-    # los cambia por puntos y latest.yml dejaría de encontrar el archivo. Va en la carpeta principal del proyecto
+    # los cambia por puntos y el .yml dejaría de encontrar el archivo. Va en la carpeta principal del proyecto
     # (también si esto corre en la copia de la rama version-compartida)
     comun = git("rev-parse", "--git-common-dir")
     destino = ((RAIZ / comun).resolve().parent if comun else RAIZ) / "instalador"
     destino.mkdir(exist_ok=True)
-    for viejo in destino.glob("STRUCTURAL DESIGN * - instalador.exe"):
+    producto = paquete()["productName"]
+    for viejo in destino.glob(f"{producto} * - instalador.exe"):
         viejo.unlink()
     for f in SALIDA.glob("*.exe"):
-        copia = destino / f"STRUCTURAL DESIGN {v} - instalador.exe"
+        copia = destino / f"{producto} {v} - instalador.exe"
         shutil.copy2(f, copia)
         print(f"Instalador: {copia}  ({f.stat().st_size / 2**20:.0f} MB)")
     if a.publicar:

@@ -2,18 +2,26 @@
 
 Programa para diseñar **vigas y escaleras** de concreto armado según la norma peruana **E.060**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero, genera la memoria de cálculo y dibuja los planos en **AutoCAD**.
 
-Funciona en **Windows 10 u 11**.
+Funciona en **Windows 10 u 11**. Hay dos formas de tenerlo: **con el instalador** o **desde el código**. Las dos hacen lo mismo.
 
 ---
 
-## Instalar
+## 1. Con el instalador
+
+1. Descárgalo de **[Releases → la última versión](https://github.com/LuisMaldonado-py/structural-design/releases/latest)**: el archivo `STRUCTURAL-DESIGN-Vigas-y-escaleras-…-instalador.exe`.
+2. Dale doble clic. Si Windows muestra «Windows protegió su PC», haz clic en **Más información → Ejecutar de todas formas** (sale porque el programa no tiene firma digital).
+3. Se instala en segundos y deja un acceso directo en el escritorio. No necesitas Python, Node.js ni nada más.
+
+**Actualizaciones:** al abrir, el programa revisa si hay una versión nueva y te pregunta si quieres descargarla. También puedes buscarla en **Ayuda → Buscar actualizaciones…**
+
+## 2. Desde el código, sin instalador
 
 1. Descarga el código: botón verde **Code → Download ZIP** (y descomprímelo), o mejor un **Fork** si usas GitHub, para recibir después las mejoras con **Sync fork**.
-2. Doble clic en **`Preparar-entorno.bat`**. Revisa lo que ya tienes y solo instala lo que falta:
+2. Doble clic en **`Preparar-entorno.bat`**, solo la primera vez. Revisa lo que ya tienes y solo instala lo que falta:
    - **Python 3.12**: si ya lo tienes, lo usa; si no, lo instala solo para tu usuario. Tus otros Python no se tocan.
    - **Librerías del motor**: van dentro de la carpeta del proyecto (`.venv`), con las versiones probadas, así no chocan con las de otros programas.
    - **Node.js** (si falta), las librerías de la interfaz, la compilación y una prueba de que el programa calcula.
-3. Abre el programa con doble clic en **`Abrir-STRUCTURAL-DESIGN.vbs`**.
+3. Desde entonces, abre el programa con doble clic en **`Abrir-STRUCTURAL-DESIGN.vbs`**.
 
 Después de cambiar el código de la interfaz (`desktop_app/src`), vuelve a ejecutar `Preparar-entorno.bat` para compilarla; los cambios del motor (`motor/`) se ven al volver a abrir el programa.
 
