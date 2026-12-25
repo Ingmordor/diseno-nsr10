@@ -1,6 +1,6 @@
 # STRUCTURAL DESIGN
 
-Programa para diseñar **vigas y escaleras** de concreto armado según la norma peruana **E.060**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero, genera la memoria de cálculo y dibuja los planos en **AutoCAD**.
+Programa para diseñar **vigas y escaleras** de concreto armado según la norma Colombiana **NSR-10**, con criterios del ACI 318. Lee tu modelo de **ETABS**, calcula el acero, genera la memoria de cálculo y dibuja los planos en **AutoCAD**.
 
 Funciona en **Windows 10 u 11**. Para importar el modelo necesitas ETABS y para los planos, AutoCAD, los dos instalados en la misma PC. Hay dos formas de tenerlo: **con el instalador** o **desde el código**. Las dos hacen lo mismo.
 
