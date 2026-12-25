@@ -11,8 +11,9 @@ import type { CargaMuro, PanelMuro, SeccionMuro } from "../types/muroDTO";
 /** Cada paño en la subsección: si entra y, en un ala, su ancho efectivo desde la cara del alma (cm; null = completo). */
 export interface TramoSubseccion { incluido: boolean; ala: number | null }
 /** Norma del ancho de ala efectivo y su fracción de la altura total del muro. */
-export type CriterioAla = "E060" | "ACI";
+export type CriterioAla = "NSR10" | "E060" | "ACI";
 export const CRITERIOS_ALA: Record<CriterioAla, { k: number; nombre: string; ref: string }> = {
+  NSR10: { k: 0.25, nombre: "NSR-10", ref: "NSR-10 C.21.9.5.2" },
   E060: { k: 0.10, nombre: "E.060", ref: "E.060 21.9.6.3" },
   ACI: { k: 0.25, nombre: "ACI 318", ref: "ACI 318-19 18.10.5.2" },
 };
@@ -75,7 +76,7 @@ function cadenaAlma(paneles: PanelMuro[], w: PanelMuro): PanelMuro[] {
 
 /** Alas de la sección respecto del alma `alma`, con el ancho efectivo de la norma para una altura total hw (cm). El alma
  *  es todo el muro en su recta (los paños alineados que la prolongan); cada ala llega a cualquiera de ellos. */
-export function alasEfectivas(sec: SeccionMuro, alma: string, hw: number, criterio: CriterioAla = "E060"): AlaPanel[] {
+export function alasEfectivas(sec: SeccionMuro, alma: string, hw: number, criterio: CriterioAla = "NSR10"): AlaPanel[] {
   const w = sec.paneles.find((p) => p.id === alma) ?? sec.paneles[0];
   const cadena = cadenaAlma(sec.paneles, w);
   return sec.paneles.map((q) => {
@@ -102,7 +103,7 @@ export function alasEfectivas(sec: SeccionMuro, alma: string, hw: number, criter
 }
 
 /** Subsección del alma `alma` según la norma: sus prolongaciones completas y cada ala con su ancho efectivo. */
-export function subseccionNorma(sec: SeccionMuro, hw: number, alma: string, criterio: CriterioAla = "E060", id = "S1", cargas: CargaMuro[] = []): SubseccionDiseno {
+export function subseccionNorma(sec: SeccionMuro, hw: number, alma: string, criterio: CriterioAla = "NSR10", id = "S1", cargas: CargaMuro[] = []): SubseccionDiseno {
   const tramos: Record<string, TramoSubseccion> = {};
   alasEfectivas(sec, alma, hw, criterio).forEach((x) => { tramos[x.panel] = { incluido: x.conectado, ala: x.alaNorma }; });
   return { id, alma, criterio, tramos, cargas };
@@ -110,7 +111,7 @@ export function subseccionNorma(sec: SeccionMuro, hw: number, alma: string, crit
 
 /** Las subsecciones de la sección: una por alma (cada paño, del más largo al más corto; los paños en una misma recta
  *  forman una sola alma). Una sección de un solo paño no tiene. */
-export function subseccionesNorma(sec: SeccionMuro, hw: number, criterio: CriterioAla = "E060"): SubseccionDiseno[] {
+export function subseccionesNorma(sec: SeccionMuro, hw: number, criterio: CriterioAla = "NSR10"): SubseccionDiseno[] {
   const almas: PanelMuro[] = [];
   [...sec.paneles].sort((p, q) => largo(q) - largo(p)).forEach((p) => {
     const sigue = almas.some((w) => paralelos(p, w) && extremos(p).some(([x, y]) => extremos(w).some(([u, v]) => Math.hypot(x - u, y - v) < 1)));
@@ -124,7 +125,7 @@ export function subseccionesNorma(sec: SeccionMuro, hw: number, criterio: Criter
 export function subseccionesDe(valor: unknown): SubseccionDiseno[] {
   if (Array.isArray(valor)) return valor as SubseccionDiseno[];
   const v = valor as Partial<SubseccionDiseno> | undefined;
-  return v?.alma && v.tramos ? [{ id: "S1", alma: v.alma, criterio: "E060", tramos: v.tramos, cargas: [] }] : [];
+  return v?.alma && v.tramos ? [{ id: "S1", alma: v.alma, criterio: "NSR10", tramos: v.tramos, cargas: [] }] : [];
 }
 
 /** Paño recortado a su parte en la subsección (null si no entra). */

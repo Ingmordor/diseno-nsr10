@@ -57,8 +57,9 @@ function fallasEditadas(p: PayloadDiseno, rec: Recalculo, c: ContextoEdicion): F
     const noCumple = [...bl.verFlex.tsv, ...bl.tsvVerCorte].filter((f) => f[5] === "NO" && !f[0].includes("ldh"));
     // Los límites de separación dicen lo mismo: basta el que manda
     const manda = noCumple.filter((f) => f[0].startsWith("s ≤ ")).reduce<string[] | null>((m, f) => (!m || Number(f[3]) < Number(m[3]) ? f : m), null);
+    const prefNorma = p.viga.config?.norma_e060 === "nsr10" ? "NSR-10" : "E.060";
     noCumple.filter((f) => !f[0].startsWith("s ≤ ") || f === manda).forEach((f) => {
-      out.push({ tramoIdx: bl.k, apoyoIdx: null, ...conId(explicarFalla(`Tramo ${bl.k + 1}`, f[0], f[4], f[3], `E.060 ${f[1]}`), bl.k, null) });
+      out.push({ tramoIdx: bl.k, apoyoIdx: null, ...conId(explicarFalla(`Tramo ${bl.k + 1}`, f[0], f[4], f[3], `${prefNorma} ${f[1]}`), bl.k, null) });
     });
     const vu = Math.max(bl.corte.vuDer, bl.corte.vuIzq);
     if (bl.corte.phiVn < vu - 1e-3) {

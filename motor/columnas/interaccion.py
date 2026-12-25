@@ -366,7 +366,7 @@ class MotorInteraccion:
 
     def _phi(self, Pn: np.ndarray, et: np.ndarray, Pnb: float) -> np.ndarray:
         pc, pb = self.phi_c, self.phi_b
-        if self.norma == Norma.ACI318:
+        if self.norma in (Norma.ACI318, Norma.NSR10):
             ey = self.mat.eps_y
             phi = np.clip(pc + (pb - pc) * (et - ey) / 0.003, pc, pb)
             p10 = 0.1 * self.mat.fc * self.Ag

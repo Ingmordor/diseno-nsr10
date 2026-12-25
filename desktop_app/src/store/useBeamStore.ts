@@ -9,6 +9,7 @@ import { PALETA_INICIAL, type ElementoColor, type NumeroPaleta, type TablaColore
 import { VISUALIZACION_INICIAL, type Visualizacion } from "../lib/anotaciones";
 import { lineasFuerzas } from "../lib/geometria";
 import { FUNCIONES, modoDisponible } from "../lib/funciones";
+import type { SistemaUnidades } from "../lib/unidades";
 import { diametrosVigaPorSistema, modoDelSistema, rDireccion, sistemasColumna, usaAlbanileria } from "../lib/sistemaProyecto";
 import { payloadPlanoViga } from "../lib/payloadPlano";
 import { estadoColumna, textoNoCumple, useColumnStore } from "./useColumnStore";
@@ -174,8 +175,8 @@ export const filtroDe = (v: Visibilidad): FiltroElementos => ({ vigas: v.vigas, 
 const CONFIG_INICIAL: ConfiguracionArmado = {
   sistema_estructural: "porticos", diametros_corridas: ['1/2"', '5/8"', '3/4"'], diametros_bastones: ['1/2"', '5/8"', '3/4"'],
   diametros_estribos: ['3/8"'], n_ramas_estribo: 2,
-  norma_e060: "2009", criterios_aci: true, regla_4_3: true, vc_cero_confinamiento: false, factor_07_gancho: true,metodo_peralte_d: "practico", d_practico_1capa: 6, d_practico_2capas: 8,
-  rec_libre: 4, formula_vc: "simplificada", factor_servicio_vg: 1.25, criterio_corte: "envolvente_exacta", coef_baston_sup: 3,
+  norma_e060: "nsr10", criterios_aci: true, regla_4_3: false, vc_cero_confinamiento: true, factor_07_gancho: true, metodo_peralte_d: "practico", d_practico_1capa: 6, d_practico_2capas: 8,
+  rec_libre: 4, formula_vc: "simplificada", factor_servicio_vg: 1.2, criterio_corte: "envolvente_exacta", coef_baston_sup: 3,
   coef_baston_inf_continuo: 5, coef_baston_inf_apoyado: 7, distancia_minima_extender_gancho: 0.3, distancia_unir_barras: 0.5, max_escalones: 2,
   ahorro_minimo_escalon: 0.15, h_gancho_sup: 0.2, h_gancho_inf: 0.15, viga_chata_sin_vc_estribos: true, h_max_viga_chata: 25,
   s_estribo_montaje: 0.25, considerar_as_compresion: false, considerar_4_3: true, verificar_pandeo_estribos_16db: true, torsion_compatibilidad: false,
@@ -188,6 +189,14 @@ const leerTema = (): Tema => {
     return (localStorage.getItem("sb-tema") as Tema) || "claro";
   } catch {
     return "claro";
+  }
+};
+
+const leerUnidades = (): SistemaUnidades => {
+  try {
+    return (localStorage.getItem("sb-unidades") as SistemaUnidades) === "MKS" ? "MKS" : "SI";
+  } catch {
+    return "SI";
   }
 };
 
@@ -216,6 +225,7 @@ const guardarColores = (paleta: NumeroPaleta, personal: Partial<TablaColores>) =
 
 interface EstadoBeam {
   tema: Tema;
+  unidades: SistemaUnidades;
   /** Tamaño de las anotaciones de planta y elevación y su tamaño mínimo en pantalla (los de siempre). */
   visualizacion: Visualizacion;
   colorArea: ColorArea;
@@ -314,6 +324,7 @@ interface EstadoBeam {
   temaAyuda: TemaAyuda | null;
 
   setTema: (t: Tema) => void;
+  setUnidades: (u: SistemaUnidades) => void;
   setColorArea: (c: ColorArea) => void;
   setPaletaColores: (p: NumeroPaleta) => void;
   setColorElemento: (k: ElementoColor, color: string) => void;
@@ -703,6 +714,7 @@ export const useBeamStore = create<EstadoBeam>((set, get) => {
 
   return {
     tema: leerTema(),
+    unidades: leerUnidades(),
     colorArea: leerColorArea(),
     ...leerColores(),
     modo: modoBackend(),
@@ -825,6 +837,10 @@ export const useBeamStore = create<EstadoBeam>((set, get) => {
     setTema: (tema) => {
       try { localStorage.setItem("sb-tema", tema); } catch { /* sin almacenamiento */ }
       set({ tema });
+    },
+    setUnidades: (unidades) => {
+      try { localStorage.setItem("sb-unidades", unidades); } catch { /* sin almacenamiento */ }
+      set({ unidades });
     },
     visualizacion: VISUALIZACION_INICIAL,
     setColorArea: (colorArea) => {

@@ -2,7 +2,9 @@
 
 import { TABLA_ACEROS } from "./aceros";
 
-const PHI_T = 0.85;
+const PHI_T_E060 = 0.85;
+const PHI_T_NSR10 = 0.75;
+const phiT = (norma?: string) => (norma === "nsr10" ? PHI_T_NSR10 : PHI_T_E060);
 /** Diámetros para el acero longitudinal por torsión en las caras laterales. */
 const DIAMETROS_AL = ['3/8"', '1/2"', '5/8"', '3/4"'];
 
@@ -18,6 +20,8 @@ export interface DatosTorsion {
   compatibilidad?: boolean;
   /** cm: mayor separación de estribos (db ≥ 0.042·s) y diámetro de las barras longitudinales de las esquinas. */
   sEstribo?: number; dbLong?: number;
+  /** Norma de diseño ("nsr10" usa ϕt = 0.75; E.060 usa 0.85). */
+  norma?: string;
 }
 
 export interface ResultadoTorsion {
@@ -63,7 +67,8 @@ function distribucionAl(AlNeto: number, h: number, recLibre: number, dbEst: numb
  * ϕTcr de fisuración, y ϕTn que dan los estribos cerrados colocados (11.6.3.6, θ = 45°) con una rama de área `areaRama`
  * cada `s` cm.
  */
-export function propiedadesTorsion(fc: number, fy: number, b: number, h: number, recLibre: number, dbEst: number) {
+export function propiedadesTorsion(fc: number, fy: number, b: number, h: number, recLibre: number, dbEst: number, norma?: string) {
+  const PHI_T = phiT(norma);
   const raiz = Math.sqrt(fc);
   const Acp = b * h, Pcp = 2 * (b + h);
   const c = recLibre + dbEst / 2, bo = Math.max(0, b - 2 * c), ho = Math.max(0, h - 2 * c);
@@ -77,8 +82,9 @@ export function propiedadesTorsion(fc: number, fy: number, b: number, h: number,
 }
 
 export function disenoTorsion(q: DatosTorsion): ResultadoTorsion {
+  const PHI_T = phiT(q.norma);
   const { fc, fy, b, d } = q;
-  const { raiz, Acp, Pcp, Aoh, Ph, Ao, umbral, phiTcr } = propiedadesTorsion(fc, fy, b, q.h, q.recLibre, q.dbEst);
+  const { raiz, Acp, Pcp, Aoh, Ph, Ao, umbral, phiTcr } = propiedadesTorsion(fc, fy, b, q.h, q.recLibre, q.dbEst, q.norma);
   const compatibilidad = !!q.compatibilidad;
   const Tu = compatibilidad ? Math.min(q.Tu, phiTcr) : q.Tu, TuCentro = compatibilidad ? Math.min(q.TuCentro, phiTcr) : q.TuCentro;
   const requiere = Math.max(Tu, TuCentro) > umbral;

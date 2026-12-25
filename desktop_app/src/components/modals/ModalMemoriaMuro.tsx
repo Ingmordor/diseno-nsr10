@@ -113,7 +113,10 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
   const fc = Number(r.materiales.concreto.fc ?? 210), fy = Number(r.materiales.acero.fy ?? 4200), Es = Number(r.materiales.acero.Es ?? 2e6);
   const hm = Number(op.hm ?? 0), R = Number(op.R ?? 6), ampMin = Number(op.amplificacion_min ?? 1.5);
   const phiV = Number(op.phi_corte ?? 0.85), k = Number(r.bordes.factor ?? op.factor_desplazamiento ?? 1);
-  const aci = String(op.norma_diagrama ?? "E.060").startsWith("ACI");
+  const normaStr = String(op.norma_diagrama ?? "NSR-10");
+  const nsr = normaStr.startsWith("NSR");
+  const aci = nsr || normaStr.startsWith("ACI");
+  const N = nsr ? "NSR-10" : "E.060";
   const phiC = aci ? 0.65 : 0.7;
   const filas = r.flexocompresion.filas;
   const gob = filas.reduce((m, f, i) => (f.dc > filas[m].dc ? i : m), 0);
@@ -166,7 +169,7 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
       <H2>2. Flexocompresión</H2>
       <P>Superficie de interacción por compatibilidad de deformaciones (<TexT f={"\\varepsilon_{cu} = 0.003"} />, bloque de Whitney, acero elastoplástico, descontando el concreto desplazado) en 72 orientaciones del eje neutro. <TexT f="P > 0" /> en compresión; M3 y M2 en los ejes locales.</P>
       {/* Las fórmulas que no caben en el ancho de la hoja van en dos renglones (gathered / aligned), nunca fuera del papel */}
-      <Ec f={`\\begin{gathered} P_o = 0.85\\,f'_c\\,(A_g - A_{st}) + f_y\\,A_{st} = ${n2(sup.Po)}\\ \\text{tonf} \\\\ \\phi P_{n,\\text{máx}} = ${phiC.toFixed(2)}\\,(0.80\\,P_o) = ${n2(sup.phiPn_max)}\\ \\text{tonf} \\end{gathered}`} ref_="E.060 10.3.6 y 9.3.2.2" />
+      <Ec f={`\\begin{gathered} P_o = 0.85\\,f'_c\\,(A_g - A_{st}) + f_y\\,A_{st} = ${n2(sup.Po)}\\ \\text{tonf} \\\\ \\phi P_{n,\\text{máx}} = ${phiC.toFixed(2)}\\,(0.80\\,P_o) = ${n2(sup.phiPn_max)}\\ \\text{tonf} \\end{gathered}`} ref_={nsr ? "NSR-10 C.10.3.6 y C.9.3.2.2" : "E.060 10.3.6 y 9.3.2.2"} />
       {aci
         ? <Ec f={"\\phi = 0.65 + 0.25\\,\\frac{\\varepsilon_t - \\varepsilon_y}{0.003},\\qquad 0.65 \\le \\phi \\le 0.90"} ref_="ACI 318-19 21.2.2" />
         : <Ec f={"\\phi = 0.90 - 0.20\\,\\frac{\\phi P_n}{P_0},\\qquad 0.70 \\le \\phi \\le 0.90,\\qquad P_0 = \\min\\!\\left(0.1\\,f'_c A_g,\\ 0.70\\,P_b\\right)"} ref_="E.060 9.3.2.2" />}
@@ -201,9 +204,9 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
       <H2>3. Elementos de borde</H2>
       {/* El mínimo 0.005 y el factor del ACI ya se leen en la fórmula: la nota solo cita las cláusulas */}
       <Ec f={`\\begin{gathered} \\eta_u = \\max\\!\\left(\\frac{\\delta_u}{h_m},\\ 0.005\\right) \\qquad ${porDir.map((pl) => `\\eta_{u,${pl.direccion}} = ${(pl.delta_hm ?? r.bordes.delta_hm).toFixed(4)}`).join("\\qquad ")} \\\\ c \\ge c_{\\text{lím}} = \\frac{l_m}{600\\,${k !== 1 ? `(${k})\\,` : ""}\\eta_u} \\;\\Rightarrow\\; \\text{confinar} \\end{gathered}`}
-          ref_={k !== 1 ? `E.060 21.9.7.4(a); factor ${k} del ACI 318-19 18.10.6.2(a)` : "E.060 21.9.7.4(a)"} />
+          ref_={nsr ? (k !== 1 ? `NSR-10 C.21.9.6.2(a); factor ${k}` : "NSR-10 C.21.9.6.2(a)") : (k !== 1 ? `E.060 21.9.7.4(a); factor ${k} del ACI 318-19 18.10.6.2(a)` : "E.060 21.9.7.4(a)")} />
       <Ec f={"l_c = \\max\\!\\left(c - 0.1\\,l_m,\\ \\frac{c}{2},\\ t_{ala} + 30\\right) \\quad\\ h_{conf} = \\max\\!\\left(l_m,\\ \\frac{|M_u|}{4\\,|V_u|}\\right) \\quad\\ \\sigma = \\frac{P_u}{A_g} + \\frac{M_u\\,y}{I}"}
-          ref_="E.060 21.9.7.6, 21.9.7.4(b) y 21.9.7.5" />
+          ref_={nsr ? "NSR-10 C.21.9.6.4, C.21.9.6.2(b) y C.21.9.6.3" : "E.060 21.9.7.6, 21.9.7.4(b) y 21.9.7.5"} />
       {/* c y εs se definen una vez aquí; cada caso solo dice qué combinación gobierna */}
       <P><TexT f="c" />: profundidad del eje neutro con <TexT f={"\\varepsilon_c = 0.003"} /> en la fibra extrema comprimida, del diagrama momento-curvatura (concreto de Mander, acero con endurecimiento) a la carga axial de cada combinación sísmica, en los cuatro sentidos de compresión; <TexT f={"\\varepsilon_s"} />: deformación de la barra más traccionada.</P>
       {!planos.length && <P>No hay combinaciones sísmicas con momento en los ejes de la placa: no se evalúan elementos de borde.</P>}
@@ -264,7 +267,7 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
       })}
       {r.friccion && Object.keys(r.friccion).length > 0 && (<>
         <H3>4.{ejesCorte.length + 1}. Corte por fricción en la junta</H3>
-        <Ec f={"\\phi V_n = 0.85\\,\\mu\\left(N_u + A_v f_y\\right),\\quad \\mu = 0.6,\\quad N_u = 0.9\\,P_{CM}"} ref_="E.060 21.9.8; Av: malla vertical del alma" />
+        <Ec f={`\\phi V_n = ${phiV.toFixed(2)}\\,\\mu\\left(N_u + A_v f_y\\right),\\quad \\mu = 0.6,\\quad N_u = 0.9\\,P_{CM}`} ref_={`${N} ${nsr ? "C.11.6.4" : "21.9.8"}; Av: malla vertical del alma`} />
         <TablaMem titulo={T("Corte por fricción (tonf)")} cab={["Dirección", "Combinación", "Extremo", <Sub b="N" s="u" />, "Vu", "ϕVn", "D/C", "Estado"]}
                   filas={Object.entries(r.friccion).map(([eje, q]) => { const f = q.filas.reduce((m, x) => (x.dc > m.dc ? x : m), q.filas[0]);
                     return [`V${eje}`, f.combo, extremo(f.ubicacion), n2(f.Nu), n2(f.Vu), n2(f.phiVn), n3(f.dc), <Estado ok={f.dc <= 1} />]; })} />
@@ -288,7 +291,7 @@ function MemoriaMuro({ r, id, fuente }: { r: ResultadoMuro; id: string; fuente?:
 
       {/* 5 ------------------------------------------------------------------------------------------------ */}
       <H2>5. Cuantías del alma</H2>
-      <Ec f={"\\begin{gathered} \\rho_h \\ge 0.0025 \\qquad \\rho_v \\ge 0.0025 + 0.5\\left(2.5 - \\frac{h_m}{l_m}\\right)(\\rho_h - 0.0025) \\ge 0.0025 \\\\ s \\le \\min(3t,\\ 40\\ \\text{cm}) \\end{gathered}"} ref_="E.060 11.10.7 y 11.10.10" />
+      <Ec f={`\\begin{gathered} \\rho_h \\ge 0.0025 \\qquad \\rho_v \\ge 0.0025 + 0.5\\left(2.5 - \\frac{h_m}{l_m}\\right)(\\rho_h - 0.0025) \\ge 0.0025 \\\\ s \\le \\min(3t,\\ ${nsr ? 45 : 40}\\ \\text{cm}) \\end{gathered}`} ref_={nsr ? "NSR-10 C.21.9.2.1" : "E.060 11.10.7 y 11.10.10"} />
       {/* Antes un párrafo con las reglas en palabras; ahora fórmulas, con la cláusula al pie (en 21.9.4.3, Acv = t·lm) */}
       <Ec f={"\\rho_v \\ge \\rho_h\\ \\ \\text{si}\\ \\frac{h_m}{l_m} \\le 2 \\qquad t \\ge \\max\\!\\left(\\frac{h_u}{25},\\ 15\\ \\text{cm}\\right)"} ref_="E.060 21.9.5.2 y 21.9.3.2" />
       <Ec f={"\\text{dos capas si}\\ \\ t \\ge 20\\ \\text{cm}\\ \\ \\text{o}\\ \\ V_u > 0.53\\sqrt{f'_c}\\,t\\,l_m"} ref_="E.060 21.9.4.3" />

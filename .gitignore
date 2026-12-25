@@ -35,3 +35,4 @@ __pycache__/
 # Datos del modo navegador (se generan con «npm run snapshot»): fuera; solo el ícono
 /desktop_app/public/*
 !/desktop_app/public/icono.svg
+!/desktop_app/public/icono.png

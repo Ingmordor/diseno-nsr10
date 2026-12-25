@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatoCota, seccionTxt } from "../../lib/geometria";
 import { diamBarra } from "../../engine/aceros";
 import { bastonesDelTramo } from "../../engine/bastones";
@@ -146,6 +146,7 @@ const FORMULAS: Record<string, string> = {
   "(Mpr,i + Mpr,d) / L": "\\dfrac{M_{pr,i} + M_{pr,d}}{L}",
   "(Mn,i + Mn,d) / L": "\\dfrac{M_{n,i} + M_{n,d}}{L}",
   "Vg = 1.25·V(CM + CV) en la cara": "V_g = 1.25\\,V_{CM+CV}\\ \\text{(en la cara)}",
+  "Vg = 1.2·V(CM) + 1.0·V(CV) en la cara": "V_g = 1.2\\,V_{CM} + 1.0\\,V_{CV}\\ \\text{(en la cara)}",
   "(a) Ve = Vg + (Mpr,i + Mpr,d) / L": "(a)\\;\\; V_e = V_g + \\dfrac{M_{pr,i} + M_{pr,d}}{L}",
   "(a) Ve = Vg + (Mn,i + Mn,d) / L": "(a)\\;\\; V_e = V_g + \\dfrac{M_{n,i} + M_{n,d}}{L}",
   "(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS, 0.9CM ± 2.5CS": "(b)\\;\\; 1.25\\,(CM + CV) \\pm 2.5\\,S,\\;\\; 0.9\\,CM \\pm 2.5\\,S",
@@ -176,9 +177,11 @@ const PREFIJO: Record<string, string> = {
   "s máx. por torsión = mín(Ph/8, 30)": "Por torsión: ",
   "s máx. por estribo mínimo = 2Ab·fy/(máx(0.2√f'c, 3.5)·b)": "Por estribo mínimo: ",
   "Vg = 1.25·V(CM + CV) en la cara": "",
+  "Vg = 1.2·V(CM) + 1.0·V(CV) en la cara": "",
   "Requiere A's": "Requiere ",
   "Criterio de s": "Criterio de ",
   "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)": "En 2h: ",
+  "ϕVc en confinamiento (Vc = 0, NSR-10 C.21.5.4.2)": "En 2h: ",
 };
 /** Texto después del símbolo («A_s» + « del análisis»). */
 const SUFIJO: Record<string, string> = {
@@ -281,11 +284,10 @@ function TablasTramo({ bloque, sistema, parte, conD = true, estribos, n }: {
   );
 }
 
-const CAB_VERIF = ["Verificación", "E.060", "Unidad", "Requerido", "Colocado", "Estado"];
-
 /** Resumen de verificaciones de un tramo: una línea por regla, sin repetir el cálculo de las tablas de diseño. */
-function TablaVerificaciones({ lineas, n }: { lineas: LineaVerif[]; n: number }) {
-  return <TablaMem titulo={`Tabla ${n}. Resumen de verificaciones`} cab={CAB_VERIF}
+function TablaVerificaciones({ lineas, n, esNSR = true }: { lineas: LineaVerif[]; n: number; esNSR?: boolean }) {
+  const cab = ["Verificación", esNSR ? "NSR-10" : "E.060", "Unidad", "Requerido", "Colocado", "Estado"];
+  return <TablaMem titulo={`Tabla ${n}. Resumen de verificaciones`} cab={cab}
                    filas={lineas.map((l) => [textoLinea(l), l.norma, l.unidad, l.lim, l.col, estadoLinea(l)])} />;
 }
 
@@ -313,13 +315,13 @@ function ordenarReglas(listas: LineaVerif[][]): LineaVerif[] {
 }
 
 /** Resumen de verificaciones de todos los tramos: una línea por regla y una columna por tramo con su estado. */
-function MatrizVerificaciones({ bloques }: { bloques: Bloque[] }) {
+function MatrizVerificaciones({ bloques, esNSR = true }: { bloques: Bloque[]; esNSR?: boolean }) {
   const clave = claveLinea;
   const reglas = ordenarReglas(bloques.map((bl) => bl.resumen));
   const cab = (
     <>
       <tr><th className={TH} /><th className={TH} /><th colSpan={bloques.length} className={`${TH} pt-1 text-center`}>Tramo</th></tr>
-      <tr>{["Verificación", "E.060", ...bloques.map((bl) => String(bl.k + 1))].map((c, i) =>
+      <tr>{["Verificación", esNSR ? "NSR-10" : "E.060", ...bloques.map((bl) => String(bl.k + 1))].map((c, i) =>
         <th key={i} className={`${TH} pb-1 ${i ? "text-center" : "text-left"}`}>{c}</th>)}</tr>
     </>
   );
@@ -517,7 +519,7 @@ function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion, fisuracion }: {
       <P>Empalmes por traslape fuera de la zona de confinamiento, clase A o B (E.060 12.15).</P>
 
       <H2>{++nSec}. Verificaciones</H2>
-      <TablaVerificaciones lineas={bloque.resumen} n={tabla()} />
+      <TablaVerificaciones lineas={bloque.resumen} n={tabla()} esNSR={p.viga.config?.norma_e060 === "nsr10"} />
 
       <H2>{++nSec}. Figuras</H2>
       <FiguraTresSecciones p={p} k={k} n={++nFig}
@@ -537,7 +539,7 @@ function MemoriaTramo({ p, viga, k, sistema, bloque, deflexion, fisuracion }: {
  * (los que cambian de un tramo a otro, con sus valores), las tablas de diseño de cada tramo y al final el resumen de
  * verificaciones, una línea por regla. La usan la memoria de todos los tramos y cada viga de la de todas las vigas.
  */
-function CuerpoViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[] }) {
+function CuerpoViga({ p, viga, sistema, bloques, incluirFiguras = true }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[]; incluirFiguras?: boolean }) {
   const secs = seccionesDePayload(p);
   const valores = (f: (s: (typeof secs)[number]) => string) => [...new Set(secs.map(f))];
   const varios = (v: string[], desc: string) => (v.length > 1 ? `${desc}, según el tramo` : desc);
@@ -546,6 +548,7 @@ function CuerpoViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: Vig
   // El peralte efectivo va en los datos si es el mismo en toda la viga; si no, en la tabla de flexión de cada tramo
   const ds = bloques.map(dComun);
   const d = ds.length && ds.every((q) => q !== null && Math.abs(q - ds[0]!) < 0.05) ? ds[0] : null;
+  let nFig = 0;
   return (
     <>
       <H3>Materiales y geometría</H3>
@@ -559,18 +562,35 @@ function CuerpoViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: Vig
         ["", sistemaCorto(sistema, null), `Sistema estructural, dirección ${viga.direccion}${sistema === "albanileria" && p.viga.config?.amplificar_albanileria !== false ? "; momentos × 1.25" : ""}`],
       ]} />
       {p.grupo && p.grupo.length > 1 && <P>Diseño típico: envolvente de {p.grupo.length} pórticos.</P>}
-      {bloques.map((bl) => <TramoCompleto key={bl.k} p={p} bloque={bl} sistema={sistemaTramo(p.tramos_render[bl.k], sistema)} estribos={estribosDe(p, bl.k)} conD={d === null} />)}
+      {bloques.map((bl) => {
+        const er = p.estribos_render[bl.k];
+        return (
+          <div key={bl.k}>
+            <TramoCompleto p={p} bloque={bl} sistema={sistemaTramo(p.tramos_render[bl.k], sistema)} estribos={estribosDe(p, bl.k)} conD={d === null} />
+            {incluirFiguras && (
+              <>
+                <FiguraTresSecciones p={p} k={bl.k} n={++nFig}
+                                     estribo={(pos) => (er ? `Ø${er.diametro}@${formatoCota(pos === "centro" ? er.Snc : separacionEstribo(er, er.s1))}` : "")} />
+                <FiguraMomento p={p} k={bl.k} n={++nFig} />
+                {bl.torsion?.requiere && <FiguraTorsor p={p} k={bl.k} n={++nFig} umbral={bl.torsion.umbral} />}
+                <FiguraDespiece p={p} k={bl.k} n={++nFig} />
+              </>
+            )}
+          </div>
+        );
+      })}
       <H3>Resumen de verificaciones</H3>
-      <MatrizVerificaciones bloques={bloques} />
+      <MatrizVerificaciones bloques={bloques} esNSR={p.viga.config?.norma_e060 === "nsr10"} />
     </>
   );
 }
 
-function MemoriaViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[] }) {
+function MemoriaViga({ p, viga, sistema, bloques, incluirFiguras = true }: { p: PayloadDiseno; viga: VigaEdificio; sistema: SistemaEstructural; bloques: Bloque[]; incluirFiguras?: boolean }) {
+  const esNSR = p.viga.config?.norma_e060 === "nsr10";
   return (
     <>
-      <Encabezado elemento={ELEMENTO} detalle={idVigaSec(viga, p)} />
-      <CuerpoViga p={p} viga={viga} sistema={sistema} bloques={bloques} />
+      <Encabezado elemento={ELEMENTO} detalle={idVigaSec(viga, p)} norma={esNSR ? "Según la NSR-10 (Título C)" : "Según la NTE E.060"} />
+      <CuerpoViga p={p} viga={viga} sistema={sistema} bloques={bloques} incluirFiguras={incluirFiguras} />
     </>
   );
 }
@@ -578,7 +598,7 @@ function MemoriaViga({ p, viga, sistema, bloques }: { p: PayloadDiseno; viga: Vi
 // ---------------------------------------------------------------------------
 // Modo 3 · Diseño de todas las vigas
 // ---------------------------------------------------------------------------
-function MemoriaTodas() {
+function MemoriaTodas({ incluirFiguras = true }: { incluirFiguras?: boolean }) {
   const s = useBeamStore();
   const vigas = s.edificio?.vigas ?? [];
   const datos = useMemo(() => vigas.map((v) => {
@@ -598,7 +618,7 @@ function MemoriaTodas() {
       {datos.map((d, idx) => (
         <section key={d.v.id_viga} style={idx > 0 ? { breakBefore: "page" } : undefined} className={idx > 0 ? "mt-10 border-t border-dashed border-gray-400 pt-8" : "mt-8"}>
           <h2 className="border-b border-black pb-0.5 text-[18px] font-bold">{idVigaSec(d.v, d.p)}</h2>
-          {!d.bloques ? <P><i>Diseñando…</i></P> : <CuerpoViga p={d.p!} viga={d.v} sistema={d.sistema!} bloques={d.bloques} />}
+          {!d.bloques ? <P><i>Diseñando…</i></P> : <CuerpoViga p={d.p!} viga={d.v} sistema={d.sistema!} bloques={d.bloques} incluirFiguras={incluirFiguras} />}
         </section>
       ))}
     </>
@@ -611,6 +631,7 @@ export function ModalReporteCalculo() {
   const s = useBeamStore();
   const hoja = useRef<HTMLDivElement>(null);
   const zm = useZoomMemoria(ANCHO_HOJA), { zoom, visor } = zm;
+  const [incluirFiguras, setIncluirFiguras] = useState(true);
   const destino = s.memoria;
   const id = s.vigaActiva;
   const pBase = id ? s.disenos[id] : undefined;
@@ -645,6 +666,12 @@ export function ModalReporteCalculo() {
         {viga && p && p.tramos_render.map((_, k) => <option key={k} value={`tramo:${k}`}>{idTramo(viga, k)}</option>)}
         <option value="todas">Todas las vigas</option>
       </select>
+      {destino.tipo !== "tramo" && (
+        <label className="ml-2 flex cursor-pointer items-center gap-1 whitespace-nowrap text-[10.5px] text-[var(--sb-text)]">
+          <input type="checkbox" className="sb-check" checked={incluirFiguras} onChange={(e) => setIncluirFiguras(e.target.checked)} />
+          Incluir figuras
+        </label>
+      )}
     </BarraMemoria>
   );
 
@@ -662,11 +689,11 @@ export function ModalReporteCalculo() {
       <div ref={visor} className="min-h-full w-fit min-w-full bg-[#e5e7eb] p-4 dark:bg-[#2a2f36]">
         <div ref={hoja} className="sb-imprimible mx-auto select-text bg-white px-14 py-12 font-serif text-[13px] leading-[1.45] text-black shadow-md"
              style={{ zoom, width: ANCHO_HOJA }}>
-          {destino.tipo === "viga" && p && viga && <MemoriaViga p={p} viga={viga} sistema={sistema} bloques={bloques} />}
+          {destino.tipo === "viga" && p && viga && <MemoriaViga p={p} viga={viga} sistema={sistema} bloques={bloques} incluirFiguras={incluirFiguras} />}
           {destino.tipo === "tramo" && p && viga && bloques[destino.tramoIdx] &&
             <MemoriaTramo p={p} viga={viga} k={destino.tramoIdx} sistema={sistemaTramo(p.tramos_render[destino.tramoIdx], sistema)} bloque={bloques[destino.tramoIdx]} deflexion={deflexiones?.tramos[destino.tramoIdx]}
                           fisuracion={fisuraciones?.tramos[destino.tramoIdx]} />}
-          {destino.tipo === "todas" && <MemoriaTodas />}
+          {destino.tipo === "todas" && <MemoriaTodas incluirFiguras={incluirFiguras} />}
         </div>
       </div>
     </VentanaModal>

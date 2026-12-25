@@ -9,7 +9,7 @@ import { conApoyosValidos, conForma, nuevaEscalera, nuevoPar, sincronizar, param
 import { AJUSTES_CAD_INICIALES } from "../lib/planoCad";
 import type { PlanoCadAjustes, PlanoCadDatos } from "../types/losaDTO";
 import {
-  CONFIG_ESCALERAS_DEFECTO, CV_USO, type ApoyoEscalera, type ArmadoFijoEscalera, type ConfiguracionEscaleras, type Escalera,
+  CONFIG_ESCALERAS_DEFECTO, CV_USO, CV_USO_NSR10, type ApoyoEscalera, type ArmadoFijoEscalera, type ConfiguracionEscaleras, type Escalera,
   type ResultadoEscalera, type ResultadoEscaleras,
 } from "../types/escaleraDTO";
 
@@ -67,7 +67,10 @@ export function escaleraActiva(s: Pick<Estado, "escaleras" | "config" | "resulta
   return { e, r: e ? resultadoVigente(s)?.escaleras[e.id] ?? null : null };
 }
 
-const cvUso = (c: ConfiguracionEscaleras): number => CV_USO[c.uso ?? "vivienda"]?.cv ?? CV_USO.vivienda.cv;
+const cvUso = (c: ConfiguracionEscaleras): number => {
+  const tabla = c.norma_e060 === "2009" ? CV_USO : CV_USO_NSR10;
+  return tabla[c.uso ?? "vivienda"]?.cv ?? tabla.vivienda.cv;
+};
 const siguiente = (es: Escalera[]): number => Math.max(0, ...es.map((q) => Number(q.id.replace(/\D/g, "")) || 0)) + 1;
 const inicial = () => ({ escaleras: [nuevaEscalera("arranque", 1)], config: CONFIG_ESCALERAS_DEFECTO, activa: "E-1", resultado: null, firma: null,
   plano: null as PlanoCadAjustes | null, planoCad: null as PlanoCadDatos | null, verCad: false });

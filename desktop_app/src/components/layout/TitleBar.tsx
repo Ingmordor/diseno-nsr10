@@ -1,13 +1,9 @@
 import { Minus, Moon, Square, Sun, X } from "lucide-react";
 import { useBeamStore } from "../../store/useBeamStore";
 
-export function IconoApp({ size = 12 }: { size?: number }) {
+export function IconoApp({ size = 16 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden>
-      <rect x="1" y="1" width="14" height="14" rx="3" fill="#2f5d9c" stroke="#fff" strokeWidth="1" />
-      <rect x="3.5" y="5.5" width="9" height="5" fill="none" stroke="#fff" strokeWidth="1.4" />
-      <path d="M3.5 8h9" stroke="#fff" strokeWidth="0.9" />
-    </svg>
+    <img src="./icono.png" width={size} height={size} alt="" aria-hidden className="shrink-0 rounded-[2px] object-contain" />
   );
 }
 
@@ -15,6 +11,8 @@ export function IconoApp({ size = 12 }: { size?: number }) {
 export function TitleBar() {
   const tema = useBeamStore((s) => s.tema);
   const setTema = useBeamStore((s) => s.setTema);
+  const unidades = useBeamStore((s) => s.unidades);
+  const setUnidades = useBeamStore((s) => s.setUnidades);
   const ed = useBeamStore((s) => s.edificio);
   const proyecto = useBeamStore((s) => s.proyecto);
   const win = window.structuralBeam?.window;
@@ -22,12 +20,20 @@ export function TitleBar() {
   return (
     <div className="drag-region flex h-[var(--sb-alto-titulo)] shrink-0 items-center bg-[var(--sb-titlebar)] pl-1.5 text-[11px] text-[var(--sb-titlebar-text)]"
          onDoubleClick={() => win?.toggleMaximize()}>
-      <IconoApp />
+      <IconoApp size={16} />
       <span className="ml-1.5 font-semibold tracking-tight">STRUCTURAL DESIGN</span>
       <span className="ml-3 truncate text-[10px] text-[var(--sb-titlebar-dim)]">
         {proyecto.nombre ? `${proyecto.nombre}${proyecto.cambios ? " — cambios sin guardar" : ""}` : ed ? `${ed.nombre}${ed.fuente === "etabs" ? " (ETABS)" : ""} — sin guardar` : "sin guardar"}
       </span>
       <div className="flex-1" />
+      <div className="no-drag mr-3 flex items-center gap-1">
+        <button type="button"
+                title={unidades === "SI" ? "Unidades: Sistema Internacional (kN, kN·m, MPa). Clic para cambiar a MKS (tonf, kgf/cm²)." : "Unidades: MKS (tonf, tonf·m, kgf/cm²). Clic para cambiar a SI (kN, MPa)."}
+                onClick={() => setUnidades(unidades === "SI" ? "MKS" : "SI")}
+                className="rounded border border-white/30 bg-white/10 px-1.5 py-[1px] text-[9.5px] font-semibold tracking-tight hover:bg-white/20">
+          {unidades === "SI" ? "SI (kN, MPa)" : "MKS (tonf, kg/cm²)"}
+        </button>
+      </div>
       <div className="no-drag mr-4 flex items-center gap-1.5">
         <Sun size={12} strokeWidth={1.6} className={oscuro ? "opacity-50" : ""} />
         <button type="button" title={oscuro ? "Tema claro" : "Tema oscuro"} onClick={() => setTema(oscuro ? "claro" : "oscuro")}

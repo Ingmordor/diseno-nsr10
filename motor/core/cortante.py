@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .constantes import PHI_CORTE, PHI_FLEXION, TABLA_ACEROS
 from .materiales import Materiales
+from .normas import es_nsr10, phi_corte
 from .seccion import GeometriaSeccion
 
 class DisenoCortante:
@@ -24,7 +25,7 @@ class DisenoCortante:
         self.sistema = sistema_estructural.lower().strip()
         self.factor_vg = float(factor_servicio_vg)
         self.formula_vc = formula_vc.lower().strip()
-        self.phi_v = PHI_CORTE
+        self.phi_v = phi_corte(norma_e060)
         self.norma_e060 = norma_e060
         self.criterios_aci = criterios_aci
         self.vc_cero_confinamiento = vc_cero_confinamiento
@@ -172,12 +173,17 @@ class DisenoCortante:
         Lo_cm = 2.0 * self.sec.h if self.sistema != "no_sismica" else 0.0
 
         n2019 = self.norma_e060 == "2019"
+        nsr = es_nsr10(self.norma_e060)
         if self.sistema == "muros":
-            # E.060 2009 21.4.4.4: d/4 (no es necesario menor de 15 cm), 10 db, 24 de, 30 cm; 2019: d/4, 8 db, 24 de, 30 cm
-            lim_d4 = d_corte / 4.0 if n2019 else max(d_corte / 4.0, 15.0)
-            So_limite = min(lim_d4, (8.0 if n2019 else 10.0) * db_min_long, 24.0 * dest_cm, 30.0)
+            if nsr:
+                # NSR-10 DMO (C.21.3.4.2): Lo = 2h, So ≤ mín(d/4, 8 db, 24 de, 30 cm)
+                So_limite = min(d_corte / 4.0, 8.0 * db_min_long, 24.0 * dest_cm, 30.0)
+            else:
+                # E.060 2009 21.4.4.4: d/4 (no es necesario menor de 15 cm), 10 db, 24 de, 30 cm; 2019: d/4, 8 db, 24 de, 30 cm
+                lim_d4 = d_corte / 4.0 if n2019 else max(d_corte / 4.0, 15.0)
+                So_limite = min(lim_d4, (8.0 if n2019 else 10.0) * db_min_long, 24.0 * dest_cm, 30.0)
         elif self.sistema == "porticos":
-            # E.060 2009 21.5.3.2: d/4, 8 db, 24 de, 30 cm; 2019: d/4, 6 db, 15 cm
+            # NSR-10 DES (C.21.5.3.2) / E.060 2009 (21.5.3.2): d/4, 8 db, 24 de, 30 cm; 2019: d/4, 6 db, 15 cm
             if n2019:
                 So_limite = min(d_corte / 4.0, 6.0 * db_min_long, 15.0)
             else:

@@ -129,6 +129,7 @@ function crearVentana() {
   const win = new BrowserWindow({
     width: 1600, height: 950, minWidth: 1100, minHeight: 700, frame: false, backgroundColor: "#ffffff",
     title: "STRUCTURAL DESIGN",
+    icon: path.join(__dirname, "..", "scripts", "icono.ico"),
     webPreferences: { preload: path.join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, zoomFactor: ZOOM_INTERFAZ },
   });
   // Cambios sin guardar: el renderer detiene el cierre y aquí se pregunta (salir o seguir en la app)

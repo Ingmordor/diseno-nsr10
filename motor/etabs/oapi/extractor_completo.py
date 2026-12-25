@@ -429,14 +429,54 @@ class ExtractorEtabsCompleto:
     def _extraer_secciones_frame(self) -> List[SeccionFrameModelo]:
         secciones: List[SeccionFrameModelo] = []
         try:
-            pf = self.m.PropFrame.GetNameList(0, [])
-            nombres = list(pf[1]) if pf[0] > 0 else []
+            nombres: List[str] = []
+            props_all: Dict[str, Tuple[int, float, float, float, float]] = {}
+            try:
+                pf = self.m.PropFrame.GetNameList(0, [])
+                if pf and pf[0] > 0:
+                    nombres = list(pf[1])
+            except Exception:
+                pass
+
+            # En ETABS 20+, GetNameList puede devolver [0, ()] aunque existan secciones:
+            # GetAllFrameProperties_2() sí devuelve nombres, tipos y dimensiones (t3, t2, tf, tw).
+            try:
+                all_p = self.m.PropFrame.GetAllFrameProperties_2()
+            except Exception:
+                try:
+                    all_p = self.m.PropFrame.GetAllFrameProperties()
+                except Exception:
+                    all_p = None
+
+            if all_p and len(all_p) >= 5 and all_p[0] > 0:
+                cnt = int(all_p[0])
+                p_names = list(all_p[1])
+                p_types = list(all_p[2])
+                p_t3 = list(all_p[3])
+                p_t2 = list(all_p[4])
+                p_tf = list(all_p[5]) if len(all_p) > 5 else [0.0] * cnt
+                p_tw = list(all_p[6]) if len(all_p) > 6 else [0.0] * cnt
+                for i in range(cnt):
+                    nm = str(p_names[i])
+                    props_all[nm] = (
+                        int(p_types[i]) if i < len(p_types) else 0,
+                        round(float(p_t3[i]), 4) if i < len(p_t3) else 0.0,
+                        round(float(p_t2[i]), 4) if i < len(p_t2) else 0.0,
+                        round(float(p_tf[i]), 4) if i < len(p_tf) else 0.0,
+                        round(float(p_tw[i]), 4) if i < len(p_tw) else 0.0,
+                    )
+                    if nm not in nombres:
+                        nombres.append(nm)
+
             for n in nombres:
+                info_all = props_all.get(n)
                 tipo_oapi = 0
                 try:
                     tipo_oapi = self.m.PropFrame.GetTypeOAPI(n, 0)[0]
                 except Exception:
                     pass
+                if tipo_oapi == 0 and info_all:
+                    tipo_oapi = info_all[0]
 
                 t3 = 0.0
                 t2 = 0.0
@@ -469,6 +509,11 @@ class ExtractorEtabsCompleto:
                         mat_name = str(self.m.PropFrame.GetMaterial(n, "")[0])
                     except Exception:
                         pass
+
+                # Respaldo de dimensiones desde GetAllFrameProperties_2 si faltan t3 o t2
+                if info_all and (t3 <= 0.0 or t2 <= 0.0):
+                    t3 = info_all[1] if t3 <= 0.0 else t3
+                    t2 = info_all[2] if t2 <= 0.0 else t2
 
                 # Modificadores y propiedades
                 mods = [1.0] * 8

@@ -23,8 +23,10 @@ PATRON_SISMO = 5
 CASO_ESPECTRO = 4
 CASO_MODAL = 3
 NOMBRE_ENVOLVENTE_PROPIA = "Envolvente propia (E.060)"
-# (factor CM, factor CV, factor sismo): 1.4CM+1.7CV; 1.25(CM+CV)±S; 0.9CM±S
+# (factor CM, factor CV, factor sismo): E.060 1.4CM+1.7CV; 1.25(CM+CV)±S; 0.9CM±S
 COMBINACIONES_E060 = ((1.4, 1.7, 0.0), (1.25, 1.25, 1.0), (0.9, 0.0, 1.0))
+# NSR-10 B.2.4.2: 1.4D; 1.2D+1.6L; 1.2D+1.0L±E; 0.9D±E
+COMBINACIONES_NSR10 = ((1.4, 0.0, 0.0), (1.2, 1.6, 0.0), (1.2, 1.0, 1.0), (0.9, 0.0, 1.0))
 
 PATRON_OTRO = 8
 _PALABRAS_CV = ("LIVE", "VIVA", "SOBRECARGA", "S/C")
@@ -199,7 +201,8 @@ def series_memoria(n: int, clasificados: Dict[str, List[str]], lector_gravedad: 
 
 
 def envolvente_de_campo(clasificados: Dict[str, List[str]], leer_gravedad: LectorCampo,
-                        leer_sismo: LectorCampo) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+                        leer_sismo: LectorCampo,
+                        combinaciones: Tuple[Tuple[float, float, float], ...] = COMBINACIONES_NSR10) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """
     (máximo, mínimo) de una fuerza con las combinaciones E.060, armadas con CM, CV y el sismo de cada dirección
     por separado. CM y CV suman sus nombres; el sismo vale ± su mayor valor absoluto. Con sismo vertical asignado (SZ),
@@ -222,7 +225,7 @@ def envolvente_de_campo(clasificados: Dict[str, List[str]], leer_gravedad: Lecto
     verticales = [v for v in (leer_sismo(n) for n in clasificados.get("SZ", [])) if v is not None]
     sz = np.max([np.maximum(np.abs(hi), np.abs(lo)) for hi, lo in verticales], axis=0) if verticales else 0.0
     altos, bajos = [], []
-    for f_cm, f_cv, f_s in COMBINACIONES_E060:
+    for f_cm, f_cv, f_s in combinaciones:
         for s in (sismos if f_s and sismos else [np.zeros_like(cm[0])]):
             s = f_s * s + (sz if f_s else 0.0)
             altos.append(f_cm * cm[0] + f_cv * cv[0] + s)

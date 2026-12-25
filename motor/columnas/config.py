@@ -17,6 +17,7 @@ class Norma(str, Enum):
     """Norma con la que se calculan los factores Ø (diagrama y cortante)."""
     E060 = "E.060"
     ACI318 = "ACI 318-25"
+    NSR10 = "NSR-10"
 
 
 class Sistema(str, Enum):
@@ -92,9 +93,11 @@ ACEROS: dict[str, Diametro] = {d.nombre: d for d in (
     Diametro('Ø1/2"', 1.290, 1.270),
     Diametro('Ø5/8"', 1.990, 1.588),
     Diametro('Ø3/4"', 2.840, 1.905),
+    Diametro('Ø7/8"', 3.870, 2.222),
     Diametro('Ø1"', 5.100, 2.540),
     Diametro('Ø1 3/8"', 10.060, 3.581),
     Diametro('#5', 1.990, 1.588),
+    Diametro('#7', 3.870, 2.222),
     Diametro('6mm', 0.280, 0.600),
     Diametro('8mm', 0.500, 0.800),
 )}
@@ -121,6 +124,7 @@ class FactoresPhi:
 FACTORES_PHI: dict[Norma, FactoresPhi] = {
     Norma.E060: FactoresPhi(flexion=0.90, comp_estribos=0.70, comp_espiral=0.75, cortante=0.85),
     Norma.ACI318: FactoresPhi(flexion=0.90, comp_estribos=0.65, comp_espiral=0.75, cortante=0.75),
+    Norma.NSR10: FactoresPhi(flexion=0.90, comp_estribos=0.65, comp_espiral=0.75, cortante=0.75),
 }
 
 
@@ -145,8 +149,8 @@ class ParametrosMotor:
 # ----------------------------------------------------------------------------
 @dataclass
 class OpcionesDiseno:
-    norma_diagrama: Norma = Norma.E060      # Ø de la E.060 (9.3.2.2); ACI 318 solo como criterio ACI
-    norma_cortante: Norma = Norma.E060      # Ø de cortante y todo lo demás: E.060
+    norma_diagrama: Norma = Norma.NSR10     # Ø de la NSR-10 (C.9.3.2.2) / E.060 (9.3.2.2) / ACI 318
+    norma_cortante: Norma = Norma.NSR10     # Ø de cortante: 0.75 (NSR-10 C.9.3.2.3) / 0.85 (E.060)
     sistema: Sistema = Sistema.PORTICOS     # dirección X-X (y la Y-Y si sistema_y es None)
     sistema_y: Sistema | None = None        # dirección Y-Y (E.060: el sistema puede diferir por dirección)
     transversal: Transversal = Transversal.ESTRIBOS
@@ -218,5 +222,14 @@ COMBINACIONES_E060: list[tuple[str, float, float, float]] = [
     ("0.9CM + CS", 0.90, 0.0, 1.0),
     ("0.9CM - CS", 0.90, 0.0, -1.0),
 ]
-FACTOR_AMPLIFICACION_SISMO = 2.5    # V2.5·S (Art. 21.4.3)
+COMBINACIONES_NSR10: list[tuple[str, float, float, float]] = [
+    ("1.4CM", 1.40, 0.0, 0.0),
+    ("1.2CM + 1.6CV", 1.20, 1.60, 0.0),
+    ("1.2CM + 1.0CV + CS", 1.20, 1.00, 1.0),
+    ("1.2CM + 1.0CV - CS", 1.20, 1.00, -1.0),
+    ("0.9CM + CS", 0.90, 0.0, 1.0),
+    ("0.9CM - CS", 0.90, 0.0, -1.0),
+]
+FACTOR_AMPLIFICACION_SISMO = 2.5    # V2.5·S (E.060 Art. 21.4.3)
+FACTOR_AMPLIFICACION_SISMO_NSR10 = 2.0  # 2.0·E (NSR-10 DMO C.21.3.3)
 S_MINIMO_CONSTRUIBLE = 5.0          # cm: bajo esta separación los estribos no se pueden armar y vaciar en la práctica

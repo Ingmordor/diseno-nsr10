@@ -44,9 +44,11 @@ export const sistemasColumna = (c: Sistemas): { sistema_x: SistemaColumna; siste
 export const nombreSistemaColumna = (s: SistemaColumna | "" | undefined): string =>
   s === "SPE" ? "pórticos" : s === "Dual tipo II" ? "dual tipo II" : s === "Dual tipo I" ? "dual tipo I" : s === "SME" ? "muros" : "";
 
-/** R₀ de la E.030 por sistema («Muros o dual tipo I» con el de muros); con irregularidades se escribe R = R₀·Ia·Ip. */
+/** R₀ de la E.030 (o NSR-10 Tabla A.3) por sistema; con irregularidades se escribe R = R₀·Ia·Ip. */
 const R0_SISTEMA: Record<SistemaEstructural, number> = { porticos: 8, muros: 6, albanileria: 3, no_sismica: 8 };
-export const rAutomatico = (s: SistemaEstructural): number => R0_SISTEMA[s] ?? 6;
+const R0_SISTEMA_NSR10: Record<SistemaEstructural, number> = { porticos: 7, muros: 5, albanileria: 3, no_sismica: 2.5 };
+export const rAutomatico = (s: SistemaEstructural, norma?: string): number =>
+  (norma === "nsr10" ? R0_SISTEMA_NSR10[s] : R0_SISTEMA[s]) ?? 5;
 
 /** R de la dirección: el escrito en Parámetros de diseño o el R₀ de su sistema. */
 export const rDireccion = (c: Sistemas & { R_x?: number | null; R_y?: number | null }, d: "X" | "Y"): number =>

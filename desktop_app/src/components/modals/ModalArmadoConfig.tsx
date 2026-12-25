@@ -1,6 +1,10 @@
 import { Info } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
 import { useBeamStore } from "../../store/useBeamStore";
+import { useColumnStore } from "../../store/useColumnStore";
+import { useEscaleraStore } from "../../store/useEscaleraStore";
+import { useMuroStore } from "../../store/useMuroStore";
+import { etiquetaBarra } from "../../engine/aceros";
 import { FUNCIONES } from "../../lib/funciones";
 import { amplificaAlbanileria, diametrosVigaPorSistema, rAutomatico, sistemaMixto } from "../../lib/sistemaProyecto";
 import { sistemasEspeciales } from "../../lib/sistemaViga";
@@ -41,14 +45,14 @@ function Num({ valor, onCambio, ancho = 70, deshabilitado = false, paso = 1 }: {
   );
 }
 
-function Checks({ opciones, valores, onCambio }: { opciones: string[]; valores: string[]; onCambio: (v: string[]) => void }) {
+function Checks({ opciones, valores, onCambio, norma }: { opciones: string[]; valores: string[]; onCambio: (v: string[]) => void; norma?: string }) {
   return (
-    <div className="flex items-center gap-4">
+    <div className="flex flex-wrap items-center gap-3">
       {opciones.map((d) => (
         <label key={d} className="flex w-[44px] items-center gap-1.5 text-[11px]">
           <input type="checkbox" className="sb-check" checked={valores.includes(d)}
                  onChange={(e) => onCambio(e.target.checked ? [...valores, d] : valores.filter((x) => x !== d))} />
-          {d}
+          {etiquetaBarra(d, norma)}
         </label>
       ))}
     </div>
@@ -97,19 +101,35 @@ export function ModalArmadoConfig() {
                       if (c.sistema_x !== config.sistema_x || c.sistema_y !== config.sistema_y) {
                         setColorArea(c.sistema_x === "albanileria" || c.sistema_y === "albanileria" ? "albanileria" : "concreto");
                       }
+                      // Sincronizar la norma global con columnas, muros y escaleras cuando cambia
+                      if (c.armado.norma_e060 !== config.armado.norma_e060) {
+                        const nsr = c.armado.norma_e060 === "nsr10";
+                        const colSt = useColumnStore.getState();
+                        void colSt.aplicarConfig({ ...colSt.config, norma_diagrama: nsr ? "NSR10" : "E060" });
+                        useMuroStore.getState().setOpciones({ norma_diagrama: nsr ? "NSR-10" : "E.060", phi_corte: nsr ? 0.75 : 0.85 });
+                        useEscaleraStore.getState().setConfig({ norma_e060: nsr ? "nsr10" : "2009" });
+                      }
                       void aplicar(c);
                     }}>OK</button></>}>
       <div className="grid grid-cols-2 gap-6 px-3 pb-2 pt-3">
         <div>
           <Seccion titulo="Norma de diseño">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <OpcionNorma etiqueta="NSR-10 (Colombia)" marcada={a.norma_e060 === "nsr10"} onCambio={() => setA({ norma_e060: "nsr10", factor_servicio_vg: 1.2, vc_cero_confinamiento: true, regla_4_3: false })} lineas={[
+                "Norma colombiana NSR-10 (Títulos B y C):",
+                "• ϕ flexión = 0.90 (εt ≥ 0.005), ϕ compresión = 0.65 (estribos), ϕ cortante/torsión = 0.75.",
+                "• Combinaciones B.2.4.2: 1.4D, 1.2D+1.6L, 1.2D+1.0L±E, 0.9D±E.",
+                "• As mín (C.10.5.1): máx(0.80√f'c/fy, 14/fy)·b·d; ρmáx controlado por εt ≥ 0.004.",
+                "• DES (C.21.5): Mpr, Vc = 0 en Lo si Ve ≥ 0.5Vu, so ≤ mín(d/4, 8db, 24de, 30 cm).",
+                "• DMO (C.21.3): Mn o 2·E, so ≤ mín(d/4, 8db, 24de, 30 cm).",
+              ]} />
               {/* La E.060 se elige una sola: marcar una desmarca la otra y no se puede quedar sin ninguna */}
-              <OpcionNorma etiqueta="E.060 (2009)" marcada={a.norma_e060 === "2009"} onCambio={() => setA({ norma_e060: "2009" })} lineas={[
-                "Norma vigente. Separación de estribos en la zona de confinamiento de vigas:",
+              <OpcionNorma etiqueta="E.060 (2009)" marcada={a.norma_e060 === "2009"} onCambio={() => setA({ norma_e060: "2009", factor_servicio_vg: 1.25, regla_4_3: true })} lineas={[
+                "Norma peruana vigente. Separación de estribos en la zona de confinamiento de vigas:",
                 "• Muros o dual I (21.4.4.4): d/4, sin necesidad de bajar de 15 cm; 10 db; 24 de; 30 cm.",
                 "• Pórticos o dual II (21.5.3.2): d/4; 8 db; 24 de; 30 cm.",
               ]} />
-              <OpcionNorma etiqueta="Proyecto E.060 (2026)" marcada={a.norma_e060 === "2019"} onCambio={() => setA({ norma_e060: "2019" })} deshabilitada={!FUNCIONES.proyectoE060} lineas={[
+              <OpcionNorma etiqueta="Proyecto E.060 (2026)" marcada={a.norma_e060 === "2019"} onCambio={() => setA({ norma_e060: "2019", factor_servicio_vg: 1.25 })} deshabilitada={!FUNCIONES.proyectoE060} lineas={[
                 "Proyecto de actualización, no oficial. ld y ganchos con las constantes del ACI 318 (6.6/5.3 y 17.2).",
                 "Separación de estribos en la zona de confinamiento de vigas:",
                 "• Muros o dual I: d/4; 8 db; 24 de; 30 cm.",
@@ -127,15 +147,15 @@ export function ModalArmadoConfig() {
           <Seccion titulo="Sistema estructural (también define el color de los muros)">
             <Fila etiqueta="Dirección X">
               <select className="sb-input w-[200px]" value={c.sistema_x} onChange={(e) => setSistema({ sistema_x: e.target.value as SistemaEstructural })}>
-                {SISTEMAS.map((s) => <option key={s.valor} value={s.valor}>{s.texto}</option>)}
+                {SISTEMAS.map((s) => <option key={s.valor} value={s.valor}>{a.norma_e060 === "nsr10" ? (s.valor === "porticos" ? "DES (Pórticos)" : s.valor === "muros" ? "DMO (Muros / Dual)" : s.texto) : s.texto}</option>)}
               </select>
-              <CampoR valor={c.R_x} auto={rAutomatico(c.sistema_x)} onCambio={(v) => setC({ ...c, R_x: v })} />
+              <CampoR valor={c.R_x} auto={rAutomatico(c.sistema_x, a.norma_e060)} onCambio={(v) => setC({ ...c, R_x: v })} />
             </Fila>
             <Fila etiqueta="Dirección Y">
               <select className="sb-input w-[200px]" value={c.sistema_y} onChange={(e) => setSistema({ sistema_y: e.target.value as SistemaEstructural })}>
-                {SISTEMAS.map((s) => <option key={s.valor} value={s.valor}>{s.texto}</option>)}
+                {SISTEMAS.map((s) => <option key={s.valor} value={s.valor}>{a.norma_e060 === "nsr10" ? (s.valor === "porticos" ? "DES (Pórticos)" : s.valor === "muros" ? "DMO (Muros / Dual)" : s.texto) : s.texto}</option>)}
               </select>
-              <CampoR valor={c.R_y} auto={rAutomatico(c.sistema_y)} onCambio={(v) => setC({ ...c, R_y: v })} />
+              <CampoR valor={c.R_y} auto={rAutomatico(c.sistema_y, a.norma_e060)} onCambio={(v) => setC({ ...c, R_y: v })} />
             </Fila>
             <label className="mb-1.5 flex items-center gap-1.5 text-[11px]">
               <input type="checkbox" className="sb-check" checked={c.irregular === true} onChange={(e) => setC({ ...c, irregular: e.target.checked })} />
@@ -171,9 +191,9 @@ export function ModalArmadoConfig() {
           </Seccion>
 
           <Seccion titulo="Diámetros">
-            <Fila etiqueta="Corridas"><Checks opciones={['1/2"', '5/8"', '3/4"', '1"']} valores={a.diametros_corridas} onCambio={(v) => setA({ diametros_corridas: v })} /></Fila>
-            <Fila etiqueta="Bastones"><Checks opciones={['1/2"', '5/8"', '3/4"', '1"']} valores={a.diametros_bastones} onCambio={(v) => setA({ diametros_bastones: v })} /></Fila>
-            <Fila etiqueta="Estribos"><Checks opciones={["8mm", '3/8"', '1/2"']} valores={a.diametros_estribos} onCambio={(v) => setA({ diametros_estribos: v })} /></Fila>
+            <Fila etiqueta="Corridas"><Checks opciones={['1/2"', '5/8"', '3/4"', '7/8"', '1"']} valores={a.diametros_corridas} onCambio={(v) => setA({ diametros_corridas: v })} norma={a.norma_e060} /></Fila>
+            <Fila etiqueta="Bastones"><Checks opciones={['1/2"', '5/8"', '3/4"', '7/8"', '1"']} valores={a.diametros_bastones} onCambio={(v) => setA({ diametros_bastones: v })} norma={a.norma_e060} /></Fila>
+            <Fila etiqueta="Estribos"><Checks opciones={["8mm", '3/8"', '1/2"']} valores={a.diametros_estribos} onCambio={(v) => setA({ diametros_estribos: v })} norma={a.norma_e060} /></Fila>
           </Seccion>
 
         </div>

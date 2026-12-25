@@ -31,8 +31,8 @@ KGCM_TM = 1e-5
 @dataclass
 class OpcionesInteraccion:
     n_angulos: int = 24              # como SAP (una curva cada 15°)
-    norma: str = "E.060"             # "E.060" | "ACI 318-19"
-    phi_c: float = 0.70              # E.060 estribos (ACI: 0.65)
+    norma: str = "NSR-10"            # "NSR-10" | "E.060" | "ACI 318-19"
+    phi_c: float = 0.65              # NSR-10/ACI: 0.65; E.060 estribos: 0.70
     phi_b: float = 0.90
     alfa_pmax: float = 0.80          # Pn,máx = alfa·Po en la curva reducida
     recortar_nominal: bool = True    # SAP «No phi» recorta la nominal en 0.80·Po (verificado en SAP v24)
@@ -63,7 +63,7 @@ class SuperficieInteraccion:
     def __init__(self, sec: SeccionMuro, mat: MaterialesMuro, op: OpcionesInteraccion | None = None) -> None:
         self.sec, self.mat = sec, mat
         self.op = op or OpcionesInteraccion()
-        if self.op.norma.startswith("ACI") and self.op.phi_c == 0.70:
+        if self.op.norma.startswith(("ACI", "NSR")) and self.op.phi_c == 0.70:
             self.op.phi_c = 0.65
         self.bx, self.by, self.As = sec.arrays_barras()
         self.Ag = sec.area
@@ -175,7 +175,7 @@ class SuperficieInteraccion:
 
     def _phi(self, Pn: np.ndarray, et: np.ndarray, Pnb: float) -> np.ndarray:
         pc, pb = self.op.phi_c, self.op.phi_b
-        if self.op.norma.startswith("ACI"):
+        if self.op.norma.startswith(("ACI", "NSR")):
             ey = self.mat.acero.eps_y
             return np.clip(pc + (pb - pc) * (et - ey) / 0.003, pc, pb)
         # 9.3.2.2 con la recta en ØPn (C-07), la misma función de las columnas

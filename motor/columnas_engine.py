@@ -37,7 +37,7 @@ import numpy as np
 
 from .columnas.armado import sugerir_armado
 from .columnas.cargas import CargasServicio, Fuerzas
-from .columnas.config import CriterioDC, Norma, OpcionesDiseno, ParametrosMotor, Sistema
+from .columnas.config import COMBINACIONES_E060, COMBINACIONES_NSR10, CriterioDC, Norma, OpcionesDiseno, ParametrosMotor, Sistema
 from .columnas.detallado import discretizar
 from .columnas.config import S_MINIMO_CONSTRUIBLE
 from .columnas.diseno import Columna, ResultadoDiseno, disenar
@@ -101,8 +101,10 @@ def opciones_de(config: ConfiguracionColumnas, angulo: float = 0.0, empalme: Opt
     sx, sy = Sistema(config.sistema_x), Sistema(config.sistema_y)
     if not _ejes_alineados(angulo):
         sx, sy = sy, sx
+    norma = Norma[config.norma_diagrama] if config.norma_diagrama in Norma.__members__ else Norma.NSR10
     return OpcionesDiseno(sistema=sx, sistema_y=sy, criterio_dc=CriterioDC[config.criterio_dc],
-                          norma_diagrama=Norma[config.norma_diagrama], empalme=config.empalme if empalme is None else empalme,
+                          norma_diagrama=norma, norma_cortante=norma,
+                          empalme=config.empalme if empalme is None else empalme,
                           confinar_toda=config.confinar_toda, paso_espaciamiento=config.paso_estribos,
                           magnificar_momentos=config.magnificar_momentos)
 
@@ -229,10 +231,12 @@ def columna_motor(col: ColumnaDTO, edificio: Optional[EdificioDTO], config: Conf
     mat = Materiales(fc=col.fc or config.fc, fy=col.fy or config.fy, Ec=col.Ec or None)
     elem = [ElementoTransversal(**{k: v for k, v in e.items() if k not in ("ai", "aj")}) for e in (adicionales or [])]
     firmados = sismos_firmados(edificio.info) if edificio is not None else []
+    op = opciones_de(config, col.angulo, lleva_empalme(col, edificio, config))
+    tabla_c = list(COMBINACIONES_NSR10) if op.norma_diagrama == Norma.NSR10 else list(COMBINACIONES_E060)
     return Columna(sec, mat, hn=hn, cargas=cargas_extremo(col, extremo, firmados),
-                   opciones=opciones_de(config, col.angulo, lleva_empalme(col, edificio, config)),
+                   opciones=op,
                    params=ParametrosMotor(mpr_por_fy=config.mpr_por_fy), adicionales=elem, nombre=col.label, descripcion=col.id, nivel=col.nivel or "", h_viga=h_viga, estribos=estribos,
-                   nudo_confinado=nudo_confinado(col, edificio))
+                   nudo_confinado=nudo_confinado(col, edificio), tabla_combinaciones=tabla_c)
 
 
 def clave_seccion(col: ColumnaDTO) -> str:

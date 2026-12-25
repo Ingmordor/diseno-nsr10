@@ -26,7 +26,8 @@ export const NOMBRES_SISTEMA: Record<string, string> = {
  * |V| (tonf) a x (m) de la cara izquierda con el sismo del pórtico × 2.5 (E.060 21.4.3 b): el mayor de
  * 1.25(CM+CV) ± 2.5 CS y 0.9 CM ± 2.5 CS, como TramoContinuo.cortante_sismo_25. null si el modelo no trae fuerzas por caso.
  */
-export function cortanteSismo25(tr: TramoRender | undefined, x: number): number | null {
+import { phiCorte } from "../lib/norma";
+export function cortanteSismo25(tr: TramoRender | undefined, x: number, norma?: string): number | null {
   const casos = tr?.casos, xs = tr?.x_casos;
   if (!casos?.CM || !casos.CV || !xs) return null;
   const elegido = tr?.caso_sismo === "SX" || tr?.caso_sismo === "SY" ? casos[tr.caso_sismo] : undefined;
@@ -34,12 +35,14 @@ export function cortanteSismo25(tr: TramoRender | undefined, x: number): number 
   if (!sismos.length) return null;
   const vs = Math.max(...sismos.map((q) => Math.max(Math.abs(interpEn(xs, q.V_max, x)), Math.abs(interpEn(xs, q.V_min, x)))));
   const vcm = interpEn(xs, casos.CM.V_max, x), vcv = interpEn(xs, casos.CV.V_max, x);
-  return Math.max(Math.abs(1.25 * (vcm + vcv)), Math.abs(0.9 * vcm)) + 2.5 * vs + verticalEn(tr, x);
+  const nsr = norma === "nsr10";
+  const g1 = nsr ? 1.2 * vcm + 1.0 * vcv : 1.25 * (vcm + vcv);
+  const fS = nsr ? 2.0 : 2.5;
+  return Math.max(Math.abs(g1), Math.abs(0.9 * vcm)) + fS * vs + verticalEn(tr, x);
 }
 
-/** Cortante con 2.5·sismo con su signo (sismo → y ←) en la abscisa local x: el mayor positivo y el menor negativo de
- *  1.25(CM + CV) + 2.5·CS y 0.9CM + 2.5·CS, con CS en cada sentido (V_max y V_min del caso). null sin casos. */
-export function cortanteSismo25ConSigno(tr: TramoRender | undefined, x: number): { pos: number; neg: number } | null {
+/** Cortante con 2.5·sismo (o 2.0·E en NSR-10 DMO) con su signo (sismo → y ←) en la abscisa local x. null sin casos. */
+export function cortanteSismo25ConSigno(tr: TramoRender | undefined, x: number, norma?: string): { pos: number; neg: number } | null {
   const casos = tr?.casos, xs = tr?.x_casos;
   if (!casos?.CM || !casos.CV || !xs) return null;
   const elegido = tr?.caso_sismo === "SX" || tr?.caso_sismo === "SY" ? casos[tr.caso_sismo] : undefined;
@@ -47,8 +50,10 @@ export function cortanteSismo25ConSigno(tr: TramoRender | undefined, x: number):
   if (!sismos.length) return null;
   const vsMax = Math.max(...sismos.map((q) => interpEn(xs, q.V_max, x))), vsMin = Math.min(...sismos.map((q) => interpEn(xs, q.V_min, x)));
   const vcm = interpEn(xs, casos.CM.V_max, x), vcv = interpEn(xs, casos.CV.V_max, x);
-  const grav = [1.25 * (vcm + vcv), 0.9 * vcm], vsz = verticalEn(tr, x);
-  return { pos: Math.max(...grav.map((g) => g + 2.5 * vsMax + vsz)), neg: Math.min(...grav.map((g) => g + 2.5 * vsMin - vsz)) };
+  const nsr = norma === "nsr10";
+  const fS = nsr ? 2.0 : 2.5;
+  const grav = [nsr ? 1.2 * vcm + 1.0 * vcv : 1.25 * (vcm + vcv), 0.9 * vcm], vsz = verticalEn(tr, x);
+  return { pos: Math.max(...grav.map((g) => g + fS * vsMax + vsz)), neg: Math.min(...grav.map((g) => g + fS * vsMin - vsz)) };
 }
 
 /** |V| del sismo vertical (SZ) asignado, sin amplificar: se suma y se resta como en columnas. 0 si no hay. */
@@ -225,10 +230,11 @@ function datosFlexionTramo(
   }
 
   const aciFlex = cfg.criterios_aci !== false;
+  const normaCfg = det.config?.norma_e060 ?? cfg.norma_e060;
   const conMinimo = (As: number, d: number): number =>
-    Math.max(As, asMinExigido(As, asMin(fc, fy, b, h, d, aciFlex), permite43(sistema, cfg.regla_4_3 !== false)));
+    Math.max(As, asMinExigido(As, asMin(fc, fy, b, h, d, aciFlex, normaCfg), permite43(sistema, cfg.regla_4_3 !== false)));
   const cols: ColFlexion[] = rawCols.map((c) => {
-    const doble = analizarSeccionDoble(c.Mu, c.As, c.d, c.As_c, c.d_c, sec, cfg.considerar_as_compresion, rhoMax(fc, fy, sistema),
+    const doble = analizarSeccionDoble(c.Mu, c.As, c.d, c.As_c, c.d_c, sec, cfg.considerar_as_compresion, rhoMax(fc, fy, sistema, normaCfg),
       sistema === "porticos" ? 0.025 : Infinity);
     // ϕMn solo con el acero en tracción, como el motor; con A' solo donde la sección lo exige (As > ρmáx·b·d)
     const phiDiseno = cfg.considerar_as_compresion && c.As > doble.As_max_base + 1e-6 ? doble.phiMn_con_As : doble.phiMn_sin_As;
@@ -239,7 +245,7 @@ function datosFlexionTramo(
   const supC = hayEdicionBarras && tr ? aceroEnX((tr.x_inicio + tr.x_fin) / 2, "sup") : { As: cap.centro.As_sup ?? 0, d: cap.centro.d_sup ?? d1Sup };
   const excSupCentro = supC.As - conMinimo(asRequerido(cap.centro.Mu_neg ?? 0, b, supC.d, fc, fy), supC.d);
 
-  const asMinCol = (c: ColFlexion) => asMin(fc, fy, b, h, c.d, aciFlex);
+  const asMinCol = (c: ColFlexion) => asMin(fc, fy, b, h, c.d, aciFlex, normaCfg);
   const asRequeridoCol = (c: ColFlexion) => c.asReq;
   const def: [string, string, (c: ColFlexion) => string | ReactNode, (c: ColFlexion) => string][] = [
     ["Mu", "tonf·m", (c) => f2(c.Mu), (c) => f2(c.Mu)],
@@ -305,9 +311,10 @@ function filasVerifFlexion(
   const dSup1 = peralteEfectivo(cfg, sec, diamBarra(det.corridas.sup.diametro) || 1.588, 1);
   const dInf1 = peralteEfectivo(cfg, sec, diamBarra(det.corridas.inf.diametro) || 1.588, 1);
   const aci = cfg.criterios_aci !== false;
-  const asMinSup = asMin(fc, fy, b, sec.h, dSup1, aci);
-  const asMinInf = asMin(fc, fy, b, sec.h, dInf1, aci);
-  const minTxt = aci ? "máx(0.7√f'c, 14.06)·b·d/fy" : "máx(0.7√f'c/fy·b·d, As de 1.2Mcr de b·h)";
+  const normaCfg = det.config?.norma_e060 ?? cfg.norma_e060;
+  const asMinSup = asMin(fc, fy, b, sec.h, dSup1, aci, normaCfg);
+  const asMinInf = asMin(fc, fy, b, sec.h, dInf1, aci, normaCfg);
+  const minTxt = normaCfg === "nsr10" ? "máx(0.80√f'c, 14)·b·d/fy" : aci ? "máx(0.7√f'c, 14.06)·b·d/fy" : "máx(0.7√f'c/fy·b·d, As de 1.2Mcr de b·h)";
 
   const limAsMax = (c: ColFlexion) => c.doble.As_max;
   const gob = cols.reduce((best, c) => (c.As / Math.max(1e-3, limAsMax(c)) > best.As / Math.max(1e-3, limAsMax(best)) ? c : best), cols[0]);
@@ -321,7 +328,7 @@ function filasVerifFlexion(
   const k2 = Number(det.tramos?.[k]?.curvas?.k2 ?? 0.25);
   const k2Txt = Math.abs(k2 - 0.25) < 1e-6 ? "1/4" : k2.toFixed(2);
 
-  const rMb = rhoMax(fc, fy, sistema) * b;
+  const rMb = rhoMax(fc, fy, sistema, normaCfg) * b;
   const phiCorrSup = phiMnExacto(areaCorrSup, dSup1, areaCorrInf, Math.max(3, sec.h - dInf1), sec, cfg.considerar_as_compresion, rMb * dSup1);
   const phiCorrInf = phiMnExacto(areaCorrInf, dInf1, areaCorrSup, Math.max(3, sec.h - dSup1), sec, cfg.considerar_as_compresion, rMb * dInf1);
 
@@ -459,24 +466,42 @@ export function calcularBloquesTramo(
     // Momentos en las caras para el cortante por capacidad, de los ϕMn de la tabla de flexión (solo acero en tracción):
     // Mn = ϕMn/0.9; en pórticos Mpr = 1.25·Mn (E.060 21.5.4.1), también con «Criterios ACI». Cruzados: con el sismo de
     // izquierda a derecha, M+ en la cara izquierda y M− en la derecha; al revés, M− izquierda y M+ derecha
+    const normaCfg = det.config?.norma_e060 ?? cfg.norma_e060;
+    const esNSR = normaCfg === "nsr10";
+    const phiV = phiCorte(normaCfg);
     const aci = cfg.criterios_aci !== false;
     const fMpr = sis === "porticos" ? 1.25 : 1;
-    const mn = (c: ColFlexion) => (fMpr * Math.abs(c.phiDiseno)) / 0.9;
-    const sismoID = { i: mn(flex.cols[2]), d: mn(flex.cols[1]) }; // izq. → der.: M+ izq., M− der.
-    const sismoDI = { i: mn(flex.cols[0]), d: mn(flex.cols[4]) }; // der. → izq.: M− izq., M+ der.
+    const mprCol = (c: ColFlexion) => {
+      if (esNSR && sis === "porticos") {
+        // NSR-10 C.21.5.4.1: fs = 1.25·fy, ϕ = 1.0, recalculando el bloque a
+        const fs = 1.25 * sec.fy;
+        const a = (c.As * fs) / (0.85 * sec.fc * b);
+        return (c.As * fs * (c.d - a / 2)) / 1e5;
+      }
+      return (fMpr * Math.abs(c.phiDiseno)) / 0.9;
+    };
+    const sismoID = { i: mprCol(flex.cols[2]), d: mprCol(flex.cols[1]) }; // izq. → der.: M+ izq., M− der.
+    const sismoDI = { i: mprCol(flex.cols[0]), d: mprCol(flex.cols[4]) }; // der. → izq.: M− izq., M+ der.
     // Luz del reparto: la del elemento en el modelo (o la libre, según Parámetros de diseño), la misma del motor
     const Lcap = Number(est.L_cortante ?? t.L_modelo ?? Ln) || Ln;
     const vCapID = Lcap > 1e-6 ? (sismoID.i + sismoID.d) / Lcap : 0;
     const vCapDI = Lcap > 1e-6 ? (sismoDI.i + sismoDI.d) / Lcap : 0;
 
-    // Viso = 1.25(CM+CV)·Ln/2 en cada extremo
+    // Vg en la cara: NSR-10 = 1.2·V_CM + 1.0·V_CV (o factor·V_serv); E.060 = 1.25·(V_CM + V_CV)
     const dtoTramo = det.viga?.tramos?.[k];
-    const visoDer = dtoTramo?.V_servicio_der != null
-      ? Math.abs(dtoTramo.V_servicio_der) * cfg.factor_servicio_vg
-      : Math.max(0, (est.Ve_der as number) - vCapID);
-    const visoIzq = dtoTramo?.V_servicio_izq != null
-      ? Math.abs(dtoTramo.V_servicio_izq) * cfg.factor_servicio_vg
-      : Math.max(0, (est.Ve_izq as number) - vCapDI);
+    const fVg = esNSR ? 1.2 : cfg.factor_servicio_vg;
+    const vgDesdeCasos = (x: number): number | null => {
+      if (!esNSR || !tr?.casos?.CM || !tr?.casos?.CV || !tr?.x_casos) return null;
+      const vcm = Math.abs(interpEn(tr.x_casos, tr.casos.CM.V_max, x));
+      const vcv = Math.abs(interpEn(tr.x_casos, tr.casos.CV.V_max, x));
+      return 1.2 * vcm + 1.0 * vcv;
+    };
+    const visoDer = vgDesdeCasos(Ln) ?? (dtoTramo?.V_servicio_der != null
+      ? Math.abs(dtoTramo.V_servicio_der) * fVg
+      : Math.max(0, (est.Ve_der as number) - vCapID));
+    const visoIzq = vgDesdeCasos(0) ?? (dtoTramo?.V_servicio_izq != null
+      ? Math.abs(dtoTramo.V_servicio_izq) * fVg
+      : Math.max(0, (est.Ve_izq as number) - vCapDI));
 
     // (a) en cada cara, con su propia gravedad y los dos sentidos del sismo (como el motor, vuA y el diagrama):
     //   sismo izq. → der. (M+ izq., M− der.): V = Vg + vCapID en la cara derecha y |Vg − vCapID| en la izquierda;
@@ -496,8 +521,9 @@ export function calcularBloquesTramo(
     const ampSismoIzq = curva?.Vu_max?.length && curva?.Vu_min?.length
       ? Math.abs(curva.Vu_max[0] - curva.Vu_min[0]) / 2
       : Math.max(0, (est.Vu_izq_analisis as number) - visoIzq);
-    const sismo25Der = cortanteSismo25(tr, Ln) ?? visoDer + 2.5 * ampSismoDer;
-    const sismo25Izq = cortanteSismo25(tr, 0) ?? visoIzq + 2.5 * ampSismoIzq;
+    const fSismoAmp = esNSR ? 2.0 : 2.5;
+    const sismo25Der = cortanteSismo25(tr, Ln, normaCfg) ?? visoDer + fSismoAmp * ampSismoDer;
+    const sismo25Izq = cortanteSismo25(tr, 0, normaCfg) ?? visoIzq + fSismoAmp * ampSismoIzq;
 
     // La albañilería sigue el criterio de muros, como sistema_flexion del motor
     const comoMuros = sis === "muros" || sis === "albanileria";
@@ -514,12 +540,12 @@ export function calcularBloquesTramo(
     const vuDisMax = Math.max(vuDisDer, vuDisIzq);
 
     const phiVc = est.phi_Vc as number;
-    // ACI 318 18.6.5.2 (opción aparte): Vc = 0 en la zona de confinamiento de pórticos si el cortante sísmico es ≥ 50 % de Vu
-    const vcCero = cfg.vc_cero_confinamiento === true && sis === "porticos" && !est.viga_chata && vuDisMax > 0 && Math.max(vCapID, vCapDI) >= 0.5 * vuDisMax;
+    // NSR-10 C.21.5.4.2 / ACI 318 18.6.5.2: Vc = 0 en la zona de confinamiento de pórticos DES si el cortante sísmico ≥ 50 % de Vu
+    const vcCero = ((esNSR && cfg.vc_cero_confinamiento !== false) || cfg.vc_cero_confinamiento === true) && sis === "porticos" && !est.viga_chata && vuDisMax > 0 && Math.max(vCapID, vCapDI) >= 0.5 * vuDisMax;
     const phiVcConf = vcCero ? 0 : phiVc;
     const vsMax = est.Vs_max as number;
-    const vsReqDer = Math.max(0, (vuDisDer - phiVcConf) / 0.85);
-    const vsReqIzq = Math.max(0, (vuDisIzq - phiVcConf) / 0.85);
+    const vsReqDer = Math.max(0, (vuDisDer - phiVcConf) / phiV);
+    const vsReqIzq = Math.max(0, (vuDisIzq - phiVcConf) / phiV);
 
     const Av = nRamas * areaBarra(nomEst);
 
@@ -552,15 +578,14 @@ export function calcularBloquesTramo(
       : Math.min(d4, multDbLong * dbLongMin, lim.usa24de ? 24 * dbEst : Infinity, topeConfCm);
 
     const vsCol = sCm > 1e-6 ? Math.min(vsMax, (Av * sec.fy * dCorte) / (sCm * 1000)) : 0;
-    const phiVnCol = est.viga_chata && cfg.viga_chata_sin_vc_estribos ? phiVc : phiVcConf + 0.85 * vsCol;
-    const phiVnMax = phiVcConf + 0.85 * vsMax;
+    const phiVnCol = est.viga_chata && cfg.viga_chata_sin_vc_estribos ? phiVc : phiVcConf + phiV * vsCol;
+    const phiVnMax = phiVcConf + phiV * vsMax;
 
-    // Separación por corte paso a paso (E.060 11.5), con el Av del estribo elegido: s por cálculo, s por Av mín
-    // (11.5.6.3, si Vu > ϕVc/2) y el límite según Vs (11.5.5). s requerido = el menor
+    // Separación por corte paso a paso (E.060 11.5 / NSR-10 C.11.4), con el Av del estribo elegido
     const raizVs = (Math.sqrt(sec.fc) * b * dCorte) / 1000;
     const sAvMin = (Av * sec.fy) / (Math.max(0.2 * Math.sqrt(sec.fc), 3.5) * b);
     const detalleS = (Vu: number, phiVcU: number) => {
-      const Vs = Math.max(0, (Vu - phiVcU) / 0.85);
+      const Vs = Math.max(0, (Vu - phiVcU) / phiV);
       const sCalc = Vs > 1e-6 ? (Av * sec.fy * dCorte) / (Vs * 1000) : null;
       const usaAvMin = Vu > phiVcU / 2;
       const chico = aci && Vu <= phiVcU / 2;
@@ -584,7 +609,7 @@ export function calcularBloquesTramo(
       [`${etq},d (cara derecha)`, "tonf·m", `${f2(sismoID.d)} (M−)`, `${f2(sismoDI.d)} (M+)`],
       [luzEtq, "m", f2(Lcap), f2(Lcap)],
       [`(${etq},i + ${etq},d) / L`, "tonf", f2(vCapID), f2(vCapDI)],
-      ["Vg = 1.25·V(CM + CV) en la cara", "tonf", f2(visoDer), f2(visoIzq)],
+      [esNSR ? "Vg = 1.2·V(CM) + 1.0·V(CV) en la cara" : "Vg = 1.25·V(CM + CV) en la cara", "tonf", f2(visoDer), f2(visoIzq)],
       [`(a) Ve = Vg + (${etq},i + ${etq},d) / L`, "tonf", f2(veDer), f2(veIzq)],
     ];
     // Cada fila se arma con el sismo izq. → der. y luego el der. → izq.; la tabla los muestra al revés (Luis): primero el
@@ -592,11 +617,11 @@ export function calcularBloquesTramo(
     const filasCorteIzq = ([
       ...filasCapacidad,
       // El sismo × 2.5 es de muros o dual I (E.060 21.4.3 b); en pórticos o dual II no aplica
-      ...(comoMuros ? [[`(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}, 0.9CM ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}`, "tonf", f2(sismo25Der), f2(sismo25Izq)] as [string, string, ReactNode, ReactNode]] : []),
+      ...(comoMuros ? [[esNSR ? `(b) V con sismo × 2.0: 1.2CM + 1.0CV ± 2.0E${tr?.casos?.SZ ? " ± CSV" : ""}, 0.9CM ± 2.0E${tr?.casos?.SZ ? " ± CSV" : ""}` : `(b) V con sismo × 2.5: 1.25(CM + CV) ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}, 0.9CM ± 2.5CS${tr?.casos?.SZ ? " ± CSV" : ""}`, "tonf", f2(sismo25Der), f2(sismo25Izq)] as [string, string, ReactNode, ReactNode]] : []),
       ["Vu del análisis (en la cara)", "tonf", f2(vuD_der), f2(vuD_izq)],
       [etqVuDis, "tonf", f2(vuDisDer), f2(vuDisIzq)],
       [
-        vcCero ? "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)" : est.formula_vc === "detallada" ? "ϕVc (fórmula detallada 11.3.2)" : "ϕVc = ϕ·0.53√f'c·b·d",
+        vcCero ? (esNSR ? "ϕVc en confinamiento (Vc = 0, NSR-10 C.21.5.4.2)" : "ϕVc en confinamiento (Vc = 0, ACI 318 18.6.5.2)") : est.formula_vc === "detallada" ? "ϕVc (fórmula detallada 11.3.2)" : "ϕVc = ϕ·0.53√f'c·b·d",
         "tonf", f2(phiVcConf), f2(phiVcConf),
       ],
       ["Vs = (Vu − ϕVc)/ϕ", "tonf", f2(dS.Vs), f2(iS.Vs)],
@@ -613,8 +638,8 @@ export function calcularBloquesTramo(
     ] as [string, string, ReactNode, ReactNode][]).map(([c, u, id, di]): [string, string, ReactNode, ReactNode] => [c, u, di, id]);
 
     // Verificaciones normativas de corte y confinamiento (incluye E.060 7.11.1 para A's en compresión)
-    const artConf = cfg.norma_e060 === "2019" ? "2019" : sis === "porticos" ? "21.5.3.2" : "21.4.4.4";
-    const artFuera = cfg.norma_e060 === "2019" ? "2019" : sis === "porticos" ? "21.5.3.4" : "21.4.4.5";
+    const artConf = cfg.norma_e060 === "nsr10" ? (sis === "porticos" ? "C.21.5.3.2" : "C.21.3.4.2") : cfg.norma_e060 === "2019" ? "2019" : sis === "porticos" ? "21.5.3.2" : "21.4.4.4";
+    const artFuera = cfg.norma_e060 === "nsr10" ? (sis === "porticos" ? "C.21.5.3.4" : "C.21.3.4.3") : cfg.norma_e060 === "2019" ? "2019" : sis === "porticos" ? "21.5.3.4" : "21.4.4.5";
     const s1MaxCm = 5;
     // Cortante de diseño a una distancia de la cara: Ve lineal y envolvente del análisis, con el criterio de la cara (E.060 11.5)
     const vuA = (dx: number): number => (curva ? Math.max(...([["izq", visoIzq, vCapDI, vCapID], ["der", visoDer, vCapID, vCapDI]] as const).map(([lado, viso, va, vb]) => {
@@ -622,17 +647,17 @@ export function calcularBloquesTramo(
       const vg = viso * Math.max(0, 1 - (2 * dx) / Ln);
       const ve = Math.max(vg + va, Math.abs(vg - vb));
       const an = Math.max(Math.abs(interpEn(curva.x_global, curva.Vu_max, x)), Math.abs(interpEn(curva.x_global, curva.Vu_min, x)));
-      const v25 = cortanteSismo25(tr, lado === "izq" ? dx : Ln - dx) ?? vg + (2.5 * Math.abs(interpEn(curva.x_global, curva.Vu_max, x) - interpEn(curva.x_global, curva.Vu_min, x))) / 2;
+      const v25 = cortanteSismo25(tr, lado === "izq" ? dx : Ln - dx, normaCfg) ?? vg + (fSismoAmp * Math.abs(interpEn(curva.x_global, curva.Vu_max, x) - interpEn(curva.x_global, curva.Vu_min, x))) / 2;
       return comoMuros ? Math.max(an, Math.min(ve, v25)) : sis === "porticos" ? Math.max(an, ve) : an;
     })) : vuDisMax);
     // Punto más exigido fuera del confinamiento, con la separación que realmente hay en cada punto (transición o resto)
     const phiVnEn = (dx: number) => {
       const sM = er ? separacionEstribo(er, dx) : sncCm / 100;
-      return phiVc + 0.85 * (sM > 1e-6 ? Math.min(vsMax, (Av * sec.fy * dCorte) / (sM * 100 * 1000)) : 0);
+      return phiVc + phiV * (sM > 1e-6 ? Math.min(vsMax, (Av * sec.fy * dCorte) / (sM * 100 * 1000)) : 0);
     };
     let vuEnLo = 0, phiVnResto = phiVnEn(Ln / 2);
     // En el confinamiento, So (con su piso de 5 cm) frente al Vu de la cara, como el motor (11.1.1)
-    const phiVnConf = phiVc + 0.85 * (sCm > 1e-6 ? Math.min(vsMax, (Av * sec.fy * dCorte) / (sCm * 1000)) : 0);
+    const phiVnConf = phiVc + phiV * (sCm > 1e-6 ? Math.min(vsMax, (Av * sec.fy * dCorte) / (sCm * 1000)) : 0);
     // Solo gravedad: no hay zona confinada que cubra los extremos; se revisa desde la cara del apoyo
     const desde = er ? finConfinamiento(er) : sis === "no_sismica" ? 0 : Math.min((2 * h) / 100, Ln / 2);
     for (let dx = desde; dx <= Ln / 2 + 1e-9; dx += 0.05) {
@@ -640,7 +665,7 @@ export function calcularBloquesTramo(
       if (vu - phi > vuEnLo - phiVnResto) { vuEnLo = vu; phiVnResto = phi; }
     }
     const vuCentro = vuA(Ln / 2);
-    const vsReqResto = Math.max(0, vuCentro / 0.85 - phiVc / 0.85);
+    const vsReqResto = Math.max(0, vuCentro / phiV - phiVc / phiV);
     // Vu ≤ ϕVc/2: s = mín(16 db, 48 de, b), criterio ACI 318
     const limFuera = aci && vuCentro <= phiVc / 2 ? Math.min(16 * dbLongMin, 48 * dbEst, b)
       : vsReqResto <= (1.1 * Math.sqrt(sec.fc) * b * dCorte) / 1000 ? Math.min(dCorte / 2, 60) : Math.min(dCorte / 4, 30);
@@ -767,9 +792,10 @@ export function calcularBloquesTramo(
     const torsion = tuAbs ? disenoTorsion({
       fc: sec.fc, fy: sec.fy, b, h, recLibre: sec.rec_libre, dbEst, areaEst: areaBarra(nomEst), nRamas, d: dCorte,
       Tu: tuCaras, TuCentro: tuFuera,
-      Vu: vuDisMax, Vs: Math.max(vsReqDer, vsReqIzq), VsCentro: Math.max(0, (vuA(lo) - phiVc) / 0.85),
+      Vu: vuDisMax, Vs: Math.max(vsReqDer, vsReqIzq), VsCentro: Math.max(0, (vuA(lo) - phiVc) / (sec.norma === "nsr10" ? 0.75 : 0.85)),
       excedentes: [{ sup: sobra(0), inf: sobra(2) }, { sup: flex.excSupCentro, inf: sobra(3) }, { sup: sobra(1), inf: sobra(4) }], compatibilidad: torsionCompatibilidad(cfg, k),
       sEstribo: Math.max(sCm, sncCm), dbLong: dbLongMax,
+      norma: sec.norma,
     }) : null;
     // Torsión en el resumen de la memoria con los mismos valores de su párrafo (Tu de las caras y de fuera de Lo, umbral,
     // D/C y si se diseña, de la app); sin el torsor en el modelo, los del motor. La tabla de diseño y los avisos siguen

@@ -30,7 +30,7 @@ METODOS_PERALTE = ("practico", "automatico_exacto")
 FORMULAS_VC = ("simplificada", "detallada")
 CRITERIOS_CORTE = ("envolvente_exacta", "coeficientes", "critico")
 ANCLAJES_PLACA = ("anclado_ld", "corrido")
-NORMAS_E060 = ("2009", "2019")
+NORMAS_E060 = ("2009", "2019", "nsr10")
 
 
 @dataclass
@@ -38,14 +38,13 @@ class ConfiguracionArmado:
     """Panel de configuración normativa del armado (equivalente al modal 'Armado' de la app)."""
 
     sistema_estructural: str = "porticos"
-    # Norma de diseño: versión de la E.060 y, adicionalmente, los criterios del ACI 318 adoptados en el proyecto
-    norma_e060: str = "2009"
+    # Norma de diseño: "nsr10" (NSR-10 Colombia, defecto), "2009" (E.060-2009) o "2019" (Proyecto E.060)
+    norma_e060: str = "nsr10"
     criterios_aci: bool = True
-    # E.060 10.5.3 (4/3·As requerido en lugar del mínimo) también en vigas sísmicas: la E.060 lo excluye (21.4.4.1 y
-    # 21.5.2.1), pero se deja como opción del proyecto, activada por defecto (Luis, 2026-12-21, R2-VIG-03)
-    regla_4_3: bool = True
-    # ACI 318 18.6.5.2 (aparte de los demás criterios ACI): Vc = 0 en Lo de pórticos si el cortante sísmico ≥ 50 % de Vu
-    vc_cero_confinamiento: bool = False
+    # NSR-10 C.21.5.2.1 prohíbe reducir As mín con 4/3 en vigas DES; E.060 lo dejaba como opción
+    regla_4_3: bool = False
+    # ACI 318 18.6.5.2 / NSR-10 C.21.5.4.2: Vc = 0 en Lo de pórticos DES si el cortante sísmico ≥ 50 % de Vu
+    vc_cero_confinamiento: bool = True
     # E.060 12.5.3(a): ldg × 0.7 en el gancho del nudo si el recubrimiento lateral es ≥ 6.5 cm (cola: 5 cm del apoyo)
     factor_07_gancho: bool = True
     diametros_corridas: List[str] = field(default_factory=lambda: ['5/8"', '3/4"'])
@@ -61,7 +60,7 @@ class ConfiguracionArmado:
 
     # Cortante del concreto
     formula_vc: str = "simplificada"
-    factor_servicio_vg: float = 1.25
+    factor_servicio_vg: float = 1.2
 
     # Corte de bastones
     criterio_corte: str = "envolvente_exacta"
@@ -405,7 +404,7 @@ class ConfiguracionColumnas:
     estribo: str = 'Ø3/8"'
     rho_inicial: float = 0.01            # armado automático: cuantía mínima, uniforme y simétrico
     criterio_dc: str = "RADIAL"          # nombre de columnas.config.CriterioDC
-    norma_diagrama: str = "E060"         # nombre de columnas.config.Norma (ACI318: criterio ACI, aún no disponible)
+    norma_diagrama: str = "NSR10"        # nombre de columnas.config.Norma (NSR10 | E060 | ACI318)
     mpr_por_fy: bool = False             # criterio ACI: Mpr con 1.25·fy (E.060: Mpr = 1.25·Mn)
     magnificar_momentos: bool = False    # δ y M2,mín por esbeltez (E.060 10.11 a 10.13); False: Mu del análisis
     empalme: bool = False
@@ -786,8 +785,9 @@ class ConfiguracionEscaleras:
     qadm: float = 2.0                    # kgf/cm²
     gamma_ciclopeo: float = 2.3          # tonf/m³
     # Uso de la edificación: la app da con él la sobrecarga de los tramos (E.020: vivienda 0.20; oficinas y centros
-    # educativos 0.40 tonf/m²). El motor usa la CV de cada tramo
+    # educativos 0.40 tonf/m²; NSR-10 B.4.2.1-1: escaleras 0.30 tonf/m²). El motor usa la CV de cada tramo
     uso: str = "vivienda"
+    norma_e060: str = "nsr10"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

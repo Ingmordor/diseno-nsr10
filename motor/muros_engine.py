@@ -206,12 +206,12 @@ def cargas_desde_dicts(cargas: List[Dict[str, Any]]) -> List[CargaMuro]:
     return out
 
 
-def combinar_casos(fc: Dict[str, Any], firmados: Optional[set] = None) -> List[Dict[str, Any]]:
-    """Combinaciones de la E.060 (9.2) del pier con sus fuerzas por caso [P, V2, V3, T, M2, M3] en la base del entrepiso
-    (CM, CV, SX, SY y, si se asignó, SZ), como en columnas: 1.4CM + 1.7CV, 1.25(CM + CV) ± CS y 0.9CM ± CS, cada sismo
-    con su dirección (X o Y). Así se sabe qué combinaciones tienen sismo y en qué dirección, sin depender de sus
-    nombres. Convención de ETABS → P con compresión +."""
-    from .columnas.config import COMBINACIONES_E060
+def combinar_casos(fc: Dict[str, Any], firmados: Optional[set] = None, norma: str = "NSR-10") -> List[Dict[str, Any]]:
+    """Combinaciones NSR-10 (B.2.4.2) o E.060 (9.2) del pier con sus fuerzas por caso [P, V2, V3, T, M2, M3] en la base del entrepiso
+    (CM, CV, SX, SY y, si se asignó, SZ). Convención de ETABS → P con compresión +."""
+    from .columnas.config import COMBINACIONES_E060, COMBINACIONES_NSR10
+    from .core.normas import es_nsr10
+    tabla_combos = COMBINACIONES_NSR10 if es_nsr10(norma) else COMBINACIONES_E060
     firmados = firmados or set()
     # El sismo espectral firmado con el modo dominante (para la cimentación) vuelve a como lo da ETABS, todo positivo, y se
     # combina con +S y −S: el flujo de diseño de Luis para placas
@@ -226,7 +226,7 @@ def combinar_casos(fc: Dict[str, Any], firmados: Optional[set] = None) -> List[D
         out.append({"combo": nombre, "P": round(-v[0], 3), "V2": round(v[1], 3), "V3": round(v[2], 3),
                     "M2": round(v[4], 3), "M3": round(v[5], 3), "ubicacion": "Bottom", "sismica": direccion is not None,
                     "direccion": direccion, "P_cm": round(-cm[0], 3)})
-    for nombre, a, b, s in COMBINACIONES_E060:
+    for nombre, a, b, s in tabla_combos:
         if s == 0.0:
             fila(nombre.replace(" ", ""), [a * x + b * y for x, y in zip(cm, cv)], None)
             continue

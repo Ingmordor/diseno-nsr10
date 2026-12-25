@@ -5,6 +5,7 @@ import math
 from typing import Optional, Tuple
 
 from .constantes import ES_MODULO
+from .normas import coef_ec
 
 FC_POR_DEFECTO = 210.0    # kg/cm², solo si ETABS no devuelve el f'c del material
 FY_REFUERZO = 4200.0      # kg/cm², el acero de refuerzo siempre es grado 60
@@ -21,11 +22,13 @@ def normalizar_fc(fc_leido: Optional[float]) -> Tuple[float, bool]:
 class Materiales:
     """Encapsula las propiedades mecánicas del concreto y del acero de refuerzo."""
 
-    def __init__(self, fc: float = 210.0, fy: float = 4200.0, Es: float = ES_MODULO, Ec: Optional[float] = None):
+    def __init__(self, fc: float = 210.0, fy: float = 4200.0, Es: float = ES_MODULO, Ec: Optional[float] = None,
+                 norma: str = "2009"):
         self.fc = float(fc)      # Resistencia a compresión f'c (kg/cm²)
-        self._Ec = float(Ec) if Ec else None   # Ec del material de ETABS (kg/cm²); sin él, 15000·√f'c
+        self._Ec = float(Ec) if Ec else None   # Ec del material de ETABS (kg/cm²); sin él, coef·√f'c según norma
         self.fy = float(fy)      # Esfuerzo de fluencia del acero fy (kg/cm²)
         self.Es = float(Es)      # Módulo de elasticidad del acero Es (kg/cm²)
+        self.norma = norma
 
     @property
     def beta1(self) -> float:
@@ -41,8 +44,8 @@ class Materiales:
 
     @property
     def Ec(self) -> float:
-        """Módulo de elasticidad del concreto (kg/cm²): el del material de ETABS; sin él, 15000·√f'c."""
-        return self._Ec if self._Ec else 15000.0 * math.sqrt(self.fc)
+        """Módulo de elasticidad del concreto (kg/cm²): el de ETABS; sin él, 15100·√f'c (NSR-10) o 15000·√f'c (E.060)."""
+        return self._Ec if self._Ec else coef_ec(self.norma) * math.sqrt(self.fc)
 
     def to_dict(self) -> dict:
         return {

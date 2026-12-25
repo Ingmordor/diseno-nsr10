@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..cimentacion.armado import as_flexion, db_cm, ld_gancho, ld_recto, texto_s
 from ..core.constantes import ES_MODULO, PHI_CORTE, PHI_FLEXION, TABLA_ACEROS
+from ..core.normas import coef_ec, es_nsr10, phi_corte
 from ..etabs.schemas import ConfiguracionEscaleras
 from ..losas.deflexiones import verificar as verificar_deflexion
 
@@ -343,11 +344,14 @@ def metrado(e: Escalera, cfg: ConfiguracionEscaleras) -> Tuple[List[Dict[str, An
         partes.append(("partido_sup", "Descanso partido", corte, x1, g * (e.e2 + e.cp)) if lp2 else (*descanso(False), corte, x1, g * e.e2))
     cargas: Dict[str, Dict[str, Any]] = {}
     zonas: List[Dict[str, Any]] = []
+    nsr = es_nsr10(getattr(cfg, "norma_e060", "nsr10"))
     for clave, nombre, a, b, pp in partes:
         if b - a <= 1e-9:
             continue
-        c = cargas.setdefault(clave, {"clave": clave, "nombre": nombre, "pp": pp, "cm": pp + e.cm, "cv": e.cv,
-                                      "wu": 1.4 * (pp + e.cm) + 1.7 * e.cv, "ws": pp + e.cm + e.cv})
+        cm_t = pp + e.cm
+        wu = max(1.4 * cm_t, 1.2 * cm_t + 1.6 * e.cv) if nsr else (1.4 * cm_t + 1.7 * e.cv)
+        c = cargas.setdefault(clave, {"clave": clave, "nombre": nombre, "pp": pp, "cm": cm_t, "cv": e.cv,
+                                      "wu": wu, "ws": cm_t + e.cv})
         zonas.append({"x0": a, "x1": b, "tipo": clave, "wu": c["wu"], "ws": c["ws"]})
     return list(cargas.values()), zonas
 
@@ -359,6 +363,10 @@ def disenar_escalera(e: Escalera, cfg: ConfiguracionEscaleras, impuesto: Optiona
     if error:
         return {"id": e.id, "error": error, "cumple": False, "dc": 99.0, "fallas": [error]}
     fc, fy, t, cos = cfg.fc, cfg.fy, e.t, e.cos
+    norma = getattr(cfg, "norma_e060", "nsr10")
+    nsr = es_nsr10(norma)
+    phi_v = phi_corte(norma)
+    etq_norma = "NSR-10" if nsr else "E.060"
     theta = math.acos(cos)
     hip = math.hypot(e.Lr, e.H)
     xi, xs = e.ejes()
@@ -392,15 +400,16 @@ def disenar_escalera(e: Escalera, cfg: ConfiguracionEscaleras, impuesto: Optiona
         fallas.append("El voladizo del descanso levanta el otro apoyo: acerque el tabique a la junta.")
     b_cm, t_cm = 100.0, t * 100
     as_min = 0.0018 * b_cm * t_cm
-    s_norma = min(3 * t, 0.40)
+    s_norma = min(3 * t, 0.45 if nsr else 0.40)
     s_lim = min(cfg.s_max, s_norma)
     beta1 = 0.85 if fc <= 280 else max(0.65, 0.85 - 0.05 * (fc - 280) / 70)
     rho_b = 0.85 * beta1 * fc / fy * 6000 / (6000 + fy)
+    rho_max_esc = 0.85 * beta1 * (fc / fy) * (0.003 / (0.003 + 0.004)) if nsr else (0.75 * rho_b)
 
     def capa(nombre: str, mu: float, d_min: str, clausula_min: str, holgura: float = 1.0, esp: float = t) -> Dict[str, Any]:
         """Una capa longitudinal: As requerido, malla (la fijada a mano, la del tramo más exigido o la elegida, esta con
         su reserva sobre el As calculado) y su resistencia."""
-        as_min, s_norma = 0.0018 * b_cm * esp * 100, min(3 * esp, 0.40)
+        as_min, s_norma = 0.0018 * b_cm * esp * 100, min(3 * esp, 0.45 if nsr else 0.40)
         d_de = lambda dn: esp - (cfg.recubrimiento + db_cm(dn) / 2) / 100                  # m
         con = lambda dn, k: (lambda a: None if a is None else max(k * a, as_min))(as_flexion(mu, 1.0, d_de(dn), fc, fy))
         req_de = lambda dn: con(dn, 1.0)
@@ -416,22 +425,22 @@ def disenar_escalera(e: Escalera, cfg: ConfiguracionEscaleras, impuesto: Optiona
         dn = m.d if m else d_min
         d = d_de(dn)
         as_calc = as_flexion(mu, 1.0, d, fc, fy)
-        as_max = 0.75 * rho_b * b_cm * d * 100
+        as_max = rho_max_esc * b_cm * d * 100
         r: Dict[str, Any] = {"mu": mu, "d": d, "as_calc": as_calc, "as_min": as_min, "as_req": req, "as_max": as_max, "s_max": s_norma,
                              "holgura": max(holgura, 1.0)}
         if m is None or req is None:
-            fallas.append(f"Acero {nombre}: el espesor t = {esp:.2f} m no alcanza para Mu = {mu:.2f} tonf·m/m (E.060 10.3.4).")
+            fallas.append(f"Acero {nombre}: el espesor t = {esp:.2f} m no alcanza para Mu = {mu:.2f} tonf·m/m ({etq_norma} {'C.10.3.5' if nsr else '10.3.4'}).")
             return {**r, "malla": None, "phi_mn": 0.0, "dc": 99.0}
         a = m.as_col * fy / (0.85 * fc * b_cm)
         phi_mn = PHI_FLEXION * m.as_col * fy * (d * 100 - a / 2) / 1e5
         dc = max(mu / phi_mn if phi_mn > 0 else 99.0, req / m.as_col)
         if m.as_col < req - 1e-6:
-            fallas.append(f"Acero {nombre} {m.texto}: As = {m.as_col:.2f} < {req:.2f} cm²/m requerido (E.060 {'10.2' if (as_calc or 0) > as_min else clausula_min}).")
+            fallas.append(f"Acero {nombre} {m.texto}: As = {m.as_col:.2f} < {req:.2f} cm²/m requerido ({etq_norma} {'C.10.2' if nsr and (as_calc or 0) > as_min else ('10.2' if (as_calc or 0) > as_min else clausula_min)}).")
         if m.as_col > as_max + 1e-6:
-            fallas.append(f"Acero {nombre} {m.texto}: As = {m.as_col:.2f} > 0.75·Asb = {as_max:.2f} cm²/m (E.060 10.3.4).")
+            fallas.append(f"Acero {nombre} {m.texto}: As = {m.as_col:.2f} > As,máx = {as_max:.2f} cm²/m ({etq_norma} {'C.10.3.5' if nsr else '10.3.4'}).")
             dc = max(dc, m.as_col / as_max)
         if m.s > s_norma + 1e-9:
-            fallas.append(f"Acero {nombre} {m.texto}: s = {m.s:.2f} > {s_norma:.2f} m (E.060 10.5.4).")
+            fallas.append(f"Acero {nombre} {m.texto}: s = {m.s:.2f} > {s_norma:.2f} m ({etq_norma} {'C.10.5.4' if nsr else '10.5.4'}).")
             dc = max(dc, m.s / s_norma)
         return {**r, "malla": asdict(m), "phi_mn": phi_mn, "dc": dc}
 
@@ -489,14 +498,14 @@ def disenar_escalera(e: Escalera, cfg: ConfiguracionEscaleras, impuesto: Optiona
         x = min(max(cara + signo * dd, xi), xs)
         en_rampa = e.sA < x < e.sB
         v = abs(vu.V(x)) * (cos if en_rampa else 1.0)
-        phi_vc = PHI_CORTE * 0.53 * math.sqrt(fc) * b_cm * dd * 100 / 1000
+        phi_vc = phi_v * 0.53 * math.sqrt(fc) * b_cm * dd * 100 / 1000
         return {"x": x, "d": dd, "phi_vc": phi_vc, "vu": v, "en_rampa": en_rampa, "dc": v / phi_vc}
 
     c_inf, c_sup = seccion_corte(ci, esp_i, 1.0), seccion_corte(cs_, esp_s, -1.0)
     peor = max((c_inf, c_sup), key=lambda q: q["dc"])
     corte = {"d": peor["d"], "phi_vc": peor["phi_vc"], "inf": c_inf, "sup": c_sup, "dc": peor["dc"]}
     if corte["dc"] > 1 + 1e-9:
-        fallas.append(f"Corte: Vu = {peor['vu']:.2f} > φVc = {peor['phi_vc']:.2f} tonf/m (E.060 11.3.1.1).")
+        fallas.append(f"Corte: Vu = {peor['vu']:.2f} > φVc = {peor['phi_vc']:.2f} tonf/m ({etq_norma} {'C.11.3.1.1' if nsr else '11.3.1.1'}).")
 
     # Peralte ------------------------------------------------------------------------------------------
     voladizo = max(xi - x_ini, x_fin - xs, 0.0)                                           # Tabla 9.1: voladizo, L/10
@@ -509,7 +518,7 @@ def disenar_escalera(e: Escalera, cfg: ConfiguracionEscaleras, impuesto: Optiona
     # Deflexiones en servicio, con los mismos momentos de diseño (α·Mmáx al centro y su fracción en los apoyos) -----------
     deflexion: Optional[Dict[str, Any]] = None
     if inf["malla"] and sup["malla"] and (desc_sup is None or desc_sup["malla"]) and m_max > 0:
-        ec, ig = 15000 * math.sqrt(fc), b_cm * t_cm ** 3 / 12
+        ec, ig = coef_ec(norma) * math.sqrt(fc), b_cm * t_cm ** 3 / 12
 
         def inercia(q: Dict[str, Any]) -> float:
             """Inercia de la sección agrietada transformada (cm⁴)."""

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .config import COMBINACIONES_E060, FACTOR_AMPLIFICACION_SISMO
+from .config import COMBINACIONES_E060, COMBINACIONES_NSR10, FACTOR_AMPLIFICACION_SISMO, FACTOR_AMPLIFICACION_SISMO_NSR10
 
 
 @dataclass
@@ -82,12 +82,13 @@ class Combinacion:
         return f"{self.nombre} ({self.direccion}-{self.direccion})"
 
 
-def combinaciones(c: CargasServicio, tabla=COMBINACIONES_E060) -> list[Combinacion]:
+def combinaciones(c: CargasServicio, tabla=COMBINACIONES_E060, factor_sismo: float | None = None) -> list[Combinacion]:
     """Combinaciones por dirección: primero las de X-X, luego las de Y-Y.
 
     Con sismo vertical, cada combinación con sismo se desdobla: el vertical se suma y se resta.
-    En la combinación con 2.5·S solo se amplifica el sismo horizontal.
+    En la combinación amplificada solo se amplifica el sismo horizontal (2.0·E en NSR-10 DMO, 2.5·S en E.060).
     """
+    fs = (FACTOR_AMPLIFICACION_SISMO_NSR10 if tabla == COMBINACIONES_NSR10 else FACTOR_AMPLIFICACION_SISMO) if factor_sismo is None else factor_sismo
     out = []
     for direccion, S in (("X", c.SX), ("Y", c.SY)):
         for nombre, fcm, fcv, fcs in tabla:
@@ -95,5 +96,5 @@ def combinaciones(c: CargasServicio, tabla=COMBINACIONES_E060) -> list[Combinaci
             variantes = [(f"{nombre} + CSV", c.SZ), (f"{nombre} - CSV", -1.0 * c.SZ)] if fcs and c.SZ else [(nombre, Fuerzas())]
             for nom, sz in variantes:
                 out.append(Combinacion(nom, direccion, base + fcs * S + sz,
-                                       base + (FACTOR_AMPLIFICACION_SISMO * fcs) * S + sz, fcs != 0))
+                                       base + (fs * fcs) * S + sz, fcs != 0))
     return out

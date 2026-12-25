@@ -11,7 +11,7 @@ export type HerramientaSeccion = "seleccion" | "estribo" | "grapa" | "rombo";
 
 const CONFIG_INICIAL: ConfiguracionColumnas = {
   sistema_x: "SPE", sistema_y: "SPE", fc: 210, fy: 4200, recubrimiento: 4, estribo: 'Ø3/8"', rho_inicial: 0.01,
-  criterio_dc: "RADIAL", norma_diagrama: "E060", mpr_por_fy: false, magnificar_momentos: false, empalme: false, confinar_toda: false, compartir_armado: "no",
+  criterio_dc: "RADIAL", norma_diagrama: "NSR10", mpr_por_fy: false, magnificar_momentos: false, empalme: false, confinar_toda: false, compartir_armado: "no",
   tramos_pisos: [], pisos_tipicos: {}, secciones_uniformes: [], pisos_tipicos_columna: {}, h_viga_defecto: 0.5, paso_estribos: 2.5,
   rho_max_recomendada: 0.04,
 };
@@ -26,7 +26,7 @@ const CRITERIOS_FIJOS_COLUMNAS = { rho_inicial: 0.01, criterio_dc: "RADIAL", pas
 /** Configuración que se usa: con los criterios fijos y sin el diagrama ACI mientras no esté disponible. */
 export const configColumnasVigente = (c: ConfiguracionColumnas): ConfiguracionColumnas => {
   const f = { ...c, ...CRITERIOS_FIJOS_COLUMNAS, rho_max_recomendada: c.rho_max_recomendada ?? 0.04 };
-  return CRITERIOS_ACI_COLUMNAS ? f : { ...f, norma_diagrama: "E060" };
+  return CRITERIOS_ACI_COLUMNAS ? f : { ...f, norma_diagrama: f.norma_diagrama === "ACI318" ? "NSR10" : f.norma_diagrama };
 };
 
 /** Estado a mostrar: la falta de refuerzo transversal va aparte de una falla de resistencia a flexocompresión. */

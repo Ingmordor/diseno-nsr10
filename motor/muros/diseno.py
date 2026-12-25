@@ -262,7 +262,7 @@ class OpcionesDisenoMuro:
     chi_base: Optional[Dict[str, Dict[str, float]]] = None   # {eje: {combinación: χ}} de la base
     h_critica: Optional[Dict[str, float]] = None             # {eje: h (m)} de la base
     amplificacion_min: float = 1.5   # mínimo de Mn/Mua (1.0 = sin mínimo)
-    phi_corte: float = 0.85
+    phi_corte: float = 0.75          # NSR-10 C.9.3.2.3 (0.75); E.060 (0.85)
     # Refuerzo horizontal del alma: cada paño usa su malla (d_malla_h, s_malla_h). Si se dan, estos dos valores la
     # reemplazan en TODOS los paños
     d_horizontal: Optional[str] = None
@@ -270,7 +270,7 @@ class OpcionesDisenoMuro:
     d_estribo: str = '3/8"'          # transversal del borde (informativo)
     rec_libre: float = 2.5
     factor_db: float = 8.0           # s ≤ factor·db (E.060: 10; ACI: 6)
-    norma_diagrama: str = "E.060"
+    norma_diagrama: str = "NSR-10"
     # Factor sobre δu/hm en el límite de c de los bordes: 1.0 = E.060-2009 21.9.7.4; 1.5 = ACI 318-19 18.10.6.2(a)
     # (criterio de la propuesta de actualización de la E.060). El mínimo 0.005 se aplica antes del factor.
     factor_desplazamiento: float = 1.0

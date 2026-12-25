@@ -25,7 +25,7 @@ export function Ec({ f, ref_ }: { f: string; ref_?: ReactNode }) {
 /** Encabezado de todas las memorias, en este orden: «Memoria de cálculo», el elemento estructural («Vigas de concreto
  *  armado», «Muros de albañilería confinada»…), su identificación y medidas, y la norma (una sola vez). `titulo` solo
  *  para algo que no es un elemento (p. ej. un control de deflexiones). */
-export function Encabezado({ elemento, detalle, norma = "Según la NTE E.060", titulo = "Memoria de cálculo" }: {
+export function Encabezado({ elemento, detalle, norma = "Según la NSR-10 (Título C)", titulo = "Memoria de cálculo" }: {
   elemento?: ReactNode; detalle?: ReactNode; norma?: string; titulo?: ReactNode;
 }) {
   return (

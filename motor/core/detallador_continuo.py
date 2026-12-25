@@ -28,6 +28,7 @@ from .constantes import (DX_GANCHO_CONCENTRICO, HOLGURA_ANCLAJE_CORTO, HOLGURA_P
 from .cortante import DisenoCortante
 from .cortes_teoricos import CalculadorCortesTeoricos
 from .flexion import DisenoFlexion
+from .normas import es_nsr10, nombre_norma, phi_corte
 from .nudo_apoyo import MODO_ANCLADO_GANCHO, MODO_ANCLADO_LD, MODO_GANCHO_90, MODO_PASANTE, NudoApoyo
 from .torsion import DisenoTorsion
 from .tramo_continuo import TramoContinuo, curvas_tramo
@@ -344,7 +345,8 @@ class DetalladorContinuo:
                                  considerar_4_3=self._permite_4_3(t),
                                  # E.060 10.5.3; en sistemas sísmicos no (21.4.4.1 y 21.5.2.1)
                                  considerar_compresion=cfg.considerar_as_compresion,
-                                 minimo_14_fy=cfg.criterios_aci)
+                                 minimo_14_fy=cfg.criterios_aci,
+                                 norma_e060=cfg.norma_e060)
             calc = CalculadorCortesTeoricos(t.materiales, t.seccion, t.L_n, cfg.norma_e060)
             selector = SelectorVarillas(t.b, t.seccion.rec_libre, db_est0)
             curvas = t.curvas_diseno(*curvas_tramo(cfg, t))
@@ -1617,12 +1619,20 @@ class DetalladorContinuo:
                                   norma_e060=cfg.norma_e060, criterios_aci=cfg.criterios_aci,
                                   vc_cero_confinamiento=cfg.vc_cero_confinamiento,
                                   L_capacidad=self._luz_capacidad(t))
+        mpr_tuple = None
+        if es_nsr10(cfg.norma_e060) and sistema_v == "porticos":
+            mpr_tuple = (
+                cortante.momento_probable(caras["izq"]["As_sup"], caras["izq"]["d_sup"]),
+                cortante.momento_probable(caras["der"]["As_inf"], caras["der"]["d_inf"]),
+                cortante.momento_probable(caras["izq"]["As_inf"], caras["izq"]["d_inf"]),
+                cortante.momento_probable(caras["der"]["As_sup"], caras["der"]["d_sup"]),
+            )
         res_v = cortante.calcular_cortante_capacidad(
             caras["izq"]["phiMn_sup"], caras["der"]["phiMn_inf"], caras["izq"]["phiMn_inf"], caras["der"]["phiMn_sup"],
             t.V_servicio_izq, t.V_servicio_der, Vu_izq, Vu_der,
             Mu_critico=Mu_crit if cfg.formula_vc == "detallada" else None,
             As_traccion=caras[lado_gob]["As_sup"] if cfg.formula_vc == "detallada" else None,
-            # Mpr = 1.25·Mn (E.060 21.5.4.1), también con «Criterios ACI»: el Mpr con 1.25·fy del ACI no se usa
+            momentos_probables=mpr_tuple,
             V25_izq=self._v_sismo_25(t, "izq", 0.0), V25_der=self._v_sismo_25(t, "der", 0.0))
         # El «resto» se separa con el cortante del centro; lo que pida más entre él y el confinamiento va en una transición
         Vu_centro = self._vu_diseno_en(t, res_v, 0.5 * t.L_n)
@@ -1680,7 +1690,9 @@ class DetalladorContinuo:
                 if res_est["So_calc"] >= 7.5 - 1.0e-9:
                     break
             Tu_izq, Tu_der = t.torsion_cara("izq"), t.torsion_cara("der")
-            torsion = DisenoTorsion(t.materiales, t.seccion, reducir_compatibilidad=self._torsion_compatibilidad(t))
+            torsion = DisenoTorsion(t.materiales, t.seccion,
+                                    reducir_compatibilidad=self._torsion_compatibilidad(t),
+                                    norma_e060=cfg.norma_e060)
             res_t = torsion.evaluar_torsion(
                 Tu_izq, Tu_der, t.x_local, t.Tmax, t.Tmin, t.L_n, res_v["Vu_max"], res_v["Vs_req"], res_v["Vc"],
                 d_corte, nom_est, n_ramas, res_est["Lo_cm"], res_est["So_adop"], res_est["Snc_adop"],
@@ -1706,7 +1718,8 @@ class DetalladorContinuo:
             piel = self._refuerzo_piel(dt, res_t, nom_est, max(So, Snc), db_long_max)
             # So adoptado (con su piso de 5 cm) frente al Vu de la cara: 11.1.1 también dentro del confinamiento
             Av_conf = n_ramas * TABLA_ACEROS[nom_est]["area"]
-            phiVn_conf = PHI_CORTE * (res_v["Vc"] + min(res_v["Vs_max"], Av_conf * t.materiales.fy * d_corte / So / 1000.0))
+            phi_v = phi_corte(cfg.norma_e060)
+            phiVn_conf = phi_v * (res_v["Vc"] + min(res_v["Vs_max"], Av_conf * t.materiales.fy * d_corte / So / 1000.0))
             res.update({
                 "cumple_cortante": res_v["Vs_req"] <= res_v["Vs_max"] + 1.0e-9, "nom_est": nom_est,
                 "n_ramas": n_ramas, "Lo": Lo, "So": So / 100.0, "Snc": Snc / 100.0, "n_conf": n_conf,
@@ -1745,7 +1758,7 @@ class DetalladorContinuo:
                 "texto": (f"□ Ø{nom_est}: 1@0.05, {n_conf}@{So / 100:.3f}, Rto@{rto} c/ext" if n_conf > 0
                           else f"□ Ø{nom_est}: 1@0.05, Rto@{rto} c/ext"),
                 "Vu_resto": Vu_resto,
-                "phiVn_resto": PHI_CORTE * (res_v["Vc"] + (0.0 if res["viga_chata"] else min(res_v["Vs_max"], Av * t.materiales.fy * d_corte / Snc / 1000.0))),
+                "phiVn_resto": phi_corte(cfg.norma_e060) * (res_v["Vc"] + (0.0 if res["viga_chata"] else min(res_v["Vs_max"], Av * t.materiales.fy * d_corte / Snc / 1000.0))),
             })
         res["x_estribos_local"] = pos
         res["x_estribos_global"] = [round(t.x_inicio_global + x, 4) for x in pos]
@@ -1766,7 +1779,8 @@ class DetalladorContinuo:
         """
         Vc, n_ramas = res_v["Vc"], n_ramas or self.cfg.n_ramas_estribo
         Av = n_ramas * TABLA_ACEROS[nom_est]["area"]
-        phi_vn = lambda s: PHI_CORTE * (Vc + min(res_v["Vs_max"], Av * t.materiales.fy * d / s / 1000.0))  # noqa: E731
+        phi_v = phi_corte(self.cfg.norma_e060)
+        phi_vn = lambda s: phi_v * (Vc + min(res_v["Vs_max"], Av * t.materiales.fy * d / s / 1000.0))  # noqa: E731
         s_pide = lambda x: cortante.separacion_por_corte(self._vu_diseno_en(t, res_v, x), Vc, nom_est, n_ramas, db_long, d)  # noqa: E731
 
         x0 = 0.05 + n_conf * So / 100.0
@@ -1792,18 +1806,26 @@ class DetalladorContinuo:
         return n_conf, S_trans, n_trans, peor_vu, (peor_phi if math.isfinite(peor_phi) else phi_vn(Snc))
 
     def _v_gravedad(self, t: TramoContinuo, lado: str, x: float) -> float:
-        """Cortante isostático amplificado (tonf) a x (m) de la cara indicada, lineal hasta el centro de la luz."""
+        """Cortante isostático amplificado (tonf) a x (m) de la cara indicada, lineal hasta el centro de la luz.
+        En NSR-10 usa 1.2·CM + 1.0·CV si hay casos separados (C.21.5.4.1 / B.2.4-5)."""
+        if es_nsr10(self.cfg.norma_e060) and t.casos and "CM" in t.casos and "CV" in t.casos:
+            xl = np.array([x if lado == "izq" else t.L_n - x])
+            vcm = abs(float(np.interp(xl, t.x_local, t.casos["CM"]["V_max"])[0]))
+            vcv = abs(float(np.interp(xl, t.x_local, t.casos["CV"]["V_max"])[0]))
+            return 1.2 * vcm + 1.0 * vcv
         Vs = t.V_servicio_izq if lado == "izq" else t.V_servicio_der
         return self.cfg.factor_servicio_vg * abs(Vs) * max(0.0, 1.0 - 2.0 * x / t.L_n)
 
     def _v_sismo_25(self, t: TramoContinuo, lado: str, x: float) -> float:
-        """Cortante con el sismo × 2.5 (tonf) a x (m) de la cara; sin fuerzas por caso, gravedad + 2.5·(semiamplitud de la envolvente)."""
-        por_casos = t.cortante_sismo_25(lado, x)
-        if por_casos is not None:
-            return por_casos
+        """Cortante con el sismo amplificado (2.0·E en NSR-10 DMO, 2.5·S en E.060) a x (m) de la cara."""
+        fs = 2.0 if es_nsr10(self.cfg.norma_e060) else 2.5
+        if not es_nsr10(self.cfg.norma_e060):
+            por_casos = t.cortante_sismo_25(lado, x)
+            if por_casos is not None:
+                return por_casos
         xl = np.array([x if lado == "izq" else t.L_n - x])
         amp = abs(float(t.interpolar(xl, "Vmax")[0]) - float(t.interpolar(xl, "Vmin")[0])) / 2.0
-        return self._v_gravedad(t, lado, x) + 2.5 * amp
+        return self._v_gravedad(t, lado, x) + fs * amp
 
     def _vu_diseno_en(self, t: TramoContinuo, res_v: Dict[str, Any], x: float) -> float:
         """Mayor cortante de diseño (tonf) a x (m) de las caras: el mismo criterio de la cara con Ve lineal."""
@@ -1891,7 +1913,10 @@ class DetalladorContinuo:
             amb = t.nombre
             caras = self.caras[t.indice]
             k1, k2 = dt.curvas["k1"], dt.curvas["k2"]
-            art_k = "E.060 21.5.2.2" if self._sistema(t) == "porticos" else "E.060 21.4.4.3"
+            if es_nsr10(cfg.norma_e060):
+                art_k = "NSR-10 C.21.5.2.2" if self._sistema(t) == "porticos" else "NSR-10 C.21.3.4.1"
+            else:
+                art_k = "E.060 21.5.2.2" if self._sistema(t) == "porticos" else "E.060 21.4.4.3"
             for lado in ("izq", "der"):
                 f = caras[lado]
                 self._verif(amb, f"ϕMn- ≥ Mu- cara {lado}", f["phiMn_sup"], f["Mu_neg"],
@@ -2091,15 +2116,16 @@ class DetalladorContinuo:
 
     def _phiVn_en_local(self, t: TramoContinuo, est: Dict[str, Any], xl: float) -> float:
         """ϕVn (tonf) en xl con la separación de los estribos colocados alrededor de ese punto."""
+        phi_v = phi_corte(self.cfg.norma_e060)
         xs = sorted(est.get("x_estribos_local") or [])
         if len(xs) < 2:
-            return PHI_CORTE * est.get("Vc", 0.0)
+            return phi_v * est.get("Vc", 0.0)
         k = max(1, min(len(xs) - 1, int(np.searchsorted(xs, xl))))
         s_cm = max(1.0, (xs[k] - xs[k - 1]) * 100.0)
         Av = int(est.get("n_ramas", self.cfg.n_ramas_estribo)) * TABLA_ACEROS[est["nom_est"]]["area"]
         Vs = min(est.get("Vs_max", math.inf), Av * t.materiales.fy * est.get("d_corte", t.seccion.d_sup) / s_cm / 1000.0)
         en_conf = est.get("Lo", 0.0) > 0.0 and (xl <= est["Lo"] or xl >= t.L_n - est["Lo"])
-        return PHI_CORTE * ((est.get("Vc_conf", est["Vc"]) if en_conf else est["Vc"]) + Vs)
+        return phi_v * ((est.get("Vc_conf", est["Vc"]) if en_conf else est["Vc"]) + Vs)
 
     def _corte_admisible(self, b: BarraDetallada, x: float) -> bool:
         """El extremo de la barra en x (global) cumple E.060 12.10.5: fuera de la zona de tracción de su cara, o

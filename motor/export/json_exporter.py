@@ -24,6 +24,7 @@ from ..core.constantes import (DX_GANCHO_CONCENTRICO, HOLGURA_ANCLAJE_CORTO, HOL
                                SEPARACION_CAPAS, TABLA_ACEROS)
 from ..core.cortes_teoricos import CalculadorCortesTeoricos
 from ..core.flexion import DisenoFlexion
+from ..core.normas import phi_corte
 from ..core.tramo_continuo import TramoContinuo, curvas_tramo
 from ..core.viga_continua import VigaContinua
 
@@ -551,7 +552,7 @@ class ExportadorJSONVigaContinua:
                     s_cm = max(1.0, s_m * 100.0)
                     Vs = min(est["Vs_max"], Av * t.materiales.fy * est["d_corte"] / s_cm / 1000.0)
                 en_conf = est["Lo"] > 0.0 and (xl <= fin_conf or xl >= t.L_n - fin_conf)
-                phi_vn.append(PHI_CORTE * ((est.get("Vc_conf", est["Vc"]) if en_conf else est["Vc"]) + Vs))
+                phi_vn.append(phi_corte(self.viga.config.norma_e060) * ((est.get("Vc_conf", est["Vc"]) if en_conf else est["Vc"]) + Vs))
             Vmax = t.interpolar(x_loc, "Vmax")
             Vmin = t.interpolar(x_loc, "Vmin")
             salida.append({

@@ -58,6 +58,17 @@ export function ModalConfigColumnas() {
       <div className="space-y-3 px-4 py-3 text-[11px]">
         {/* El sistema de cada dirección es el del proyecto (Diseño › Parámetros de diseño): no se elige aquí */}
         <fieldset className="space-y-1.5">
+          <legend className="mb-1 font-semibold">Norma de diseño</legend>
+          <Campo etiqueta="Norma">
+            <select className="sb-input w-[170px]" value={c.norma_diagrama} onChange={(e) => set({ norma_diagrama: e.target.value as ConfiguracionColumnas["norma_diagrama"] })}>
+              <option value="NSR10">NSR-10 (Colombia)</option>
+              <option value="E060">E.060 (Perú)</option>
+              <option value="ACI318">ACI 318</option>
+            </select>
+            <InfoTip texto="NSR-10: ϕc = 0.65 (estribos), ϕb = 0.90, ϕv = 0.75, combinaciones B.2.4.2 y factor 2.0·E en DMO. E.060: ϕc = 0.70, ϕv = 0.85, combinaciones 9.2." />
+          </Campo>
+        </fieldset>
+        <fieldset className="space-y-1.5">
           <legend className="mb-1 font-semibold">Recubrimiento y armado</legend>
           <Campo etiqueta="Recubrimiento al estribo"><CampoNumero className="sb-input w-[90px] text-right" valor={c.recubrimiento} min={0} alCambiar={(v) => set({ recubrimiento: v })} /><span>cm</span></Campo>
           <Campo etiqueta="Estribo"><select className="sb-input w-[90px]" value={c.estribo} onChange={(e) => set({ estribo: e.target.value })}>{DIAMETROS_ESTRIBO.map((d) => <option key={d}>{d}</option>)}</select></Campo>
@@ -66,11 +77,11 @@ export function ModalConfigColumnas() {
                          alCambiar={(v) => set({ rho_max_recomendada: v / 100 })} /><span>%</span>
           </Campo>
           <Campo etiqueta="Mpr del cortante">
-            <select className="sb-input w-[150px]" value={c.mpr_por_fy ? "fy" : "Mn"} onChange={(e) => set({ mpr_por_fy: e.target.value === "fy" })}>
+            <select className="sb-input w-[170px]" value={c.mpr_por_fy ? "fy" : "Mn"} onChange={(e) => set({ mpr_por_fy: e.target.value === "fy" })}>
+              <option value="fy">Con 1.25·fy (NSR-10 / ACI)</option>
               <option value="Mn">1.25·Mn (E.060)</option>
-              <option value="fy">Con 1.25·fy (ACI 318)</option>
             </select>
-            <InfoTip texto="Solo en pórticos y dual II. E.060 21.6.5.1: Mpr = 1.25·Mn. ACI 318: diagrama recalculado con fs = 1.25·fy y ϕ = 1. En muros y dual I se usa Mn." />
+            <InfoTip texto="Solo en pórticos DES y dual II. NSR-10 C.21.6.5 / ACI 318: diagrama recalculado con fs = 1.25·fy y ϕ = 1. E.060 21.6.5.1: Mpr = 1.25·Mn." />
           </Campo>
           <label className="flex items-center gap-2"><input type="checkbox" className="sb-check" checked={c.empalme} onChange={(e) => set({ empalme: e.target.checked })} />Empalme en la mitad central</label>
           <label className="flex items-center gap-2">
@@ -428,9 +439,10 @@ function MemoriaColumna({ r, origen }: { r: ResultadoColumna; origen: string | n
   const aNudo = ashNudo.every(Boolean) ? "Ash" : ashNudo.some(Boolean) ? "A" : "Av";
   const subA = (a: string): ReactNode => (a.length > 1 ? <Sub b="A" s={a.slice(1)} /> : a);     // Ash → A con subíndice sh
   /** Cortante de diseño: por capacidad con Mpr (pórticos y dual II) o el menor de 2Mn/hn y el del análisis con 2.5·S. */
+  const nsrCol = String(ent.opciones?.norma_diagrama ?? "NSR-10").startsWith("NSR");
   const reglaVu = (capacidad: boolean) => (capacidad
-    ? <Ec f={"V_u = \\frac{M_{pr,sup} + M_{pr,inf}}{h_n} = \\frac{2\\,M_{pr}}{h_n} \\ge V_u^{análisis} \\qquad " + (ent.params?.mpr_por_fy ? "(M_{pr}:\\ 1.25 f_y,\\ \\phi = 1)" : "(M_{pr} = 1.25\\,M_n)")} ref_={ent.params?.mpr_por_fy ? "E.060 21.6.5 · Mpr del ACI 318" : "E.060 21.6.5"} />
-    : <Ec f={"V_u = \\min\\left(\\frac{2\\,M_n}{h_n},\\; V_u (2.5\\,S)\\right)"} ref_="E.060 21.4.3" />);
+    ? <Ec f={"V_u = \\frac{M_{pr,sup} + M_{pr,inf}}{h_n} = \\frac{2\\,M_{pr}}{h_n} \\ge V_u^{análisis} \\qquad " + (ent.params?.mpr_por_fy ? "(M_{pr}:\\ 1.25 f_y,\\ \\phi = 1)" : "(M_{pr} = 1.25\\,M_n)")} ref_={nsrCol ? "NSR-10 C.21.6.5" : (ent.params?.mpr_por_fy ? "E.060 21.6.5 · Mpr del ACI 318" : "E.060 21.6.5")} />
+    : <Ec f={nsrCol ? "V_u = \\min\\left(\\frac{2\\,M_n}{h_n},\\; V_u (2.0\\,E)\\right)" : "V_u = \\min\\left(\\frac{2\\,M_n}{h_n},\\; V_u (2.5\\,S)\\right)"} ref_={nsrCol ? "NSR-10 C.21.3.3" : "E.060 21.4.3"} />);
   const de = (o: { nivel: string; label: string }) => `${o.nivel} · ${o.label}`;
   let fig = 0, tab = 0;
   const T = (t: string) => `Tabla ${++tab}. ${t}`;
@@ -460,7 +472,10 @@ function MemoriaColumna({ r, origen }: { r: ResultadoColumna; origen: string | n
       <TablaMem titulo={T("Cargas de servicio en el extremo que controla (tonf, tonf·m; P > 0 en compresión)")} cab={["Caso", "P", "Mx", "My", "Vx", "Vy"]}
                 filas={["CM", "CV", "SX", "SY", ...(cargas.SZ ? ["SZ"] : [])].map((k) => [k, ...(cargas[k] ?? [0, 0, 0, 0, 0]).map(n2)])} />
       {/* La cláusula de las combinaciones, al pie de su fórmula (como en zapatas), no en el título de la tabla */}
-      <Ec f={`\\text{Últimas: } 1.4\\,CM + 1.7\\,CV,\\quad 1.25\\,(CM + CV) \\pm S${cargas.SZ ? " \\pm SZ" : ""},\\quad 0.9\\,CM \\pm S${cargas.SZ ? " \\pm SZ" : ""}`} ref_="E.060 9.2.1 y 9.2.3" />
+      <Ec f={nsrCol
+        ? `\\text{Últimas: } 1.4\\,CM,\\quad 1.2\\,CM + 1.6\\,CV,\\quad 1.2\\,CM + 1.0\\,CV \\pm E${cargas.SZ ? " \\pm SZ" : ""},\\quad 0.9\\,CM \\pm E${cargas.SZ ? " \\pm SZ" : ""}`
+        : `\\text{Últimas: } 1.4\\,CM + 1.7\\,CV,\\quad 1.25\\,(CM + CV) \\pm S${cargas.SZ ? " \\pm SZ" : ""},\\quad 0.9\\,CM \\pm S${cargas.SZ ? " \\pm SZ" : ""}`}
+        ref_={nsrCol ? "NSR-10 B.2.4.2" : "E.060 9.2.1 y 9.2.3"} />
       {/* Las de gravedad vienen en X-X y en Y-Y con la misma etiqueta: una sola fila */}
       <TablaMem titulo={T("Combinaciones de diseño")} cab={["Combinación", "Pu", "Mux", "Muy", "Vux", "Vuy"]}
                 filas={r.combinaciones.filter((k, i, l) => l.findIndex((q) => q.etiqueta === k.etiqueta) === i)

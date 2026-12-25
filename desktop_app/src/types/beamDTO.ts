@@ -8,8 +8,8 @@ export type SistemaEstructural = "porticos" | "muros" | "albanileria" | "no_sism
 
 export interface ConfiguracionArmado {
   sistema_estructural: SistemaEstructural;
-  /** Versión de la E.060 con la que se diseña. */
-  norma_e060: "2009" | "2019";
+  /** Norma de diseño: NSR-10 (Colombia, defecto) o E.060 (2009 / proyecto 2019). */
+  norma_e060: "2009" | "2019" | "nsr10";
   /** Criterios del ACI 318 adoptados: 14.06/fy, Mpr con 1.25 fy y s = mín(16 db, 48 de, b). */
   criterios_aci: boolean;
   /** E.060 10.5.3 (4/3·As requerido) también en vigas sísmicas; por defecto activada. Sin ella, solo en vigas por gravedad. */

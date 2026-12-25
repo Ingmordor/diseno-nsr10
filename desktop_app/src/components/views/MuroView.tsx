@@ -1919,6 +1919,7 @@ const Nota = ({ children }: { children: ReactNode }) => <div className="mb-1 w-0
  *  de una subsección (r.seccion) es recortada, sus paños se filtran y la numeración se correría. */
 function TablasDiseno({ r, sec }: { r: ResultadoMuro; sec: SeccionMuro }) {
   const zv = r.zona_vigas ?? [];
+  const esNSR = (useMuroStore((s) => (s.muroActivo ? s.opciones[s.grupoDe[s.muroActivo] ?? s.muroActivo]?.norma_diagrama : undefined)) ?? "NSR-10").startsWith("NSR");
   return (
     <div className="sb-scroll h-full overflow-auto p-2 text-[10.5px]">
       {/* Un bloque centrado del ancho de la tabla mayor: títulos y tablas alineados a su izquierda */}
@@ -1942,7 +1943,7 @@ function TablasDiseno({ r, sec }: { r: ResultadoMuro; sec: SeccionMuro }) {
               ))}</tbody></table>
           </Seccion>
         ))}
-        <Seccion titulo={`Elementos de borde · δu/hm = ${r.bordes.delta_hm.toFixed(4)} (E.060 21.9.7.4 y 21.9.7.5)`}>
+        <Seccion titulo={`Elementos de borde · δu/hm = ${r.bordes.delta_hm.toFixed(4)} (${esNSR ? "NSR-10 C.21.9.6.2 y C.21.9.6.3" : "E.060 21.9.7.4 y 21.9.7.5"})`}>
           <table className={TABLA}><thead><tr><Th izq>Plano</Th><Th izq>Lado comp.</Th><Th izq>Combinación crítica</Th><Th>Pu</Th><Th>c</Th><Th>c lím</Th><Th izq>Requiere</Th><Th>Lb act.</Th><Th>L conf.</Th><Th>σ</Th><Th>0.2f'c</Th></tr></thead>
             <tbody>{r.bordes.planos.map((p, i) => (
               <tr key={i}><Td izq>M{p.eje === "2" ? "3" : "2"}</Td><Td izq>{p.lado}</Td><Td izq>{nombreCombo(p.critico.combo)}</Td><Td>{fmt2(p.critico.P)}</Td>
@@ -1953,14 +1954,14 @@ function TablasDiseno({ r, sec }: { r: ResultadoMuro; sec: SeccionMuro }) {
             ))}</tbody></table>
           {!r.bordes.planos.length && <div className="text-[var(--sb-text-dim)]">Sin combinaciones sísmicas: no se evalúan bordes.</div>}
         </Seccion>
-        <Seccion titulo="Cuantías y espaciamientos (E.060 11.10)">
+        <Seccion titulo={esNSR ? "Cuantías y espaciamientos (NSR-10 C.11.9 / C.21.9.2)" : "Cuantías y espaciamientos (E.060 11.10)"}>
           <table className={TABLA}><thead><tr><Th izq>Paño</Th><Th>t</Th><Th>ρh</Th><Th>ρv</Th><Th>ρv mín</Th><Th>sv</Th><Th>sh</Th><Th>s máx</Th><Th /></tr></thead>
             <tbody>{r.cuantias.filas.map((f, i) => f.es_borde
               ? <tr key={i}><Td izq>{numeroPano(sec, f.panel)}</Td><Td>{cm1(f.t)}</Td><td colSpan={7} className="border-b border-[var(--sb-border)] px-1.5 py-[2px] text-[var(--sb-text-dim)]">elemento de borde, sin alma</td></tr>
               : <tr key={i}><Td izq>{numeroPano(sec, f.panel)}</Td><Td>{cm1(f.t)}</Td><Td>{(f.rho_h * 100).toFixed(3)} %</Td><Td>{(f.rho_v * 100).toFixed(3)} %</Td><Td>{(f.rho_v_min * 100).toFixed(3)} %</Td>
                   <Td>{cm1(f.s_v)}</Td><Td>{cm1(f.s_h)}</Td><Td>{cm1(f.s_max)}</Td><Td izq><Ok v={f.cumple} /></Td></tr>)}</tbody></table>
         </Seccion>
-        <Seccion titulo="Refuerzo transversal de bordes (E.060 21.9.7.6 / ACI 318 18.10.6.4)">
+        <Seccion titulo={esNSR ? "Refuerzo transversal de bordes (NSR-10 C.21.9.6.4)" : "Refuerzo transversal de bordes (E.060 21.9.7.6 / ACI 318 18.10.6.4)"}>
           <table className={TABLA}><thead><tr><Th izq>Zona</Th><Th>b × L (cm)</Th><Th izq>Colocado</Th><Th>s máx</Th><Th>Ash ⊥L req / prov</Th><Th>Ash ⊥b req / prov</Th><Th>hx / máx</Th><Th /></tr></thead>
             <tbody>{r.transversal_bordes.map((z) => {
               const ash = (n: string) => z.checks.find((c) => c.nombre.startsWith(n));
@@ -1974,7 +1975,7 @@ function TablasDiseno({ r, sec }: { r: ResultadoMuro; sec: SeccionMuro }) {
             })}</tbody></table>
         </Seccion>
         {zv.length > 0 && (
-          <Seccion titulo="Zona bajo vigas (E.060 21.9.3.5)">
+          <Seccion titulo={esNSR ? "Zona bajo vigas (NSR-10 C.21.9.3)" : "Zona bajo vigas (E.060 21.9.3.5)"}>
             <table className={TABLA}><thead><tr><Th izq>Viga</Th><Th izq>Paño</Th><Th>b</Th><Th>Mu</Th><Th>ϕMn</Th><Th>D/C</Th><Th /></tr></thead>
               <tbody>{zv.map((z, i) => (
                 <tr key={i}><Td izq>{z.viga}</Td><Td izq>{numeroPano(sec, z.panel)}</Td><Td>{cm1(z.b)}</Td><Td>{fmt2(z.Mu)}</Td><Td>{fmt2(z.phiMn)}</Td>
@@ -2021,11 +2022,11 @@ function TablaCargas({ id, sub }: { id: string; sub?: SubseccionDiseno }) {
                                       onBlur={(e) => { const v = Number(e.target.value.replace(",", ".")); ms.setOpciones({ [k]: e.target.value.trim() && v > 0 ? v : null }); }} />)}
           </span>;
         })}
-        {op && par("Norma P-M", <select className="sb-input" value={op.norma_diagrama} onChange={(e) => ms.setOpciones({ norma_diagrama: e.target.value })}><option value="E.060">E.060</option><option value="ACI 318-19">ACI 318-19</option></select>)}
+        {op && par("Norma P-M", <select className="sb-input" value={op.norma_diagrama} onChange={(e) => ms.setOpciones({ norma_diagrama: e.target.value, phi_corte: e.target.value.startsWith("NSR") ? 0.75 : 0.85 })}><option value="NSR-10">NSR-10 (ϕc=0.65, ϕv=0.75)</option><option value="E.060">E.060 (ϕc=0.70, ϕv=0.85)</option><option value="ACI 318-19">ACI 318-19</option></select>)}
         {op && par("Bordes: c lím", (
           <select className="sb-input" value={op.factor_desplazamiento ?? 1} title="Límite de c de los elementos de borde: lm / (600·k·δu/hm)"
                   onChange={(e) => ms.setOpciones({ factor_desplazamiento: Number(e.target.value) })}>
-            <option value={1}>E.060-2009 (k = 1)</option><option value={1.5}>ACI 318-19 / propuesta E.060 (k = 1.5)</option>
+            <option value={1}>NSR-10 / E.060-2009 (k = 1)</option><option value={1.5}>ACI 318-19 / propuesta E.060 (k = 1.5)</option>
           </select>
         ))}
         {op && (
@@ -2041,7 +2042,7 @@ function TablaCargas({ id, sub }: { id: string; sub?: SubseccionDiseno }) {
         <span className="font-semibold">{sub ? `Cargas últimas de la subsección ${sub.id} (P compresión +; eje 2 a lo largo de su alma)` : "Cargas últimas (P compresión +, ejes locales de la placa)"}</span>
         {!sub && <span className={fuente === "etabs" || fuente === "modelo" ? "text-[var(--sb-ok)]" : "text-[var(--sb-label-orange)]"}>{fuente === "etabs" ? "ETABS en vivo (base del piso)" : fuente === "modelo" ? "modelo importado (base del piso)" : fuente === "manual" ? "editadas" : "de ejemplo: la placa no trae fuerzas"}</span>}
         <div className="flex-1" />
-        {!sub && <button type="button" className="sb-btn" disabled={ms.ocupado} title="Lee del ETABS abierto las fuerzas de la placa por caso (CM, CV, SX, SY asignados al importar) y arma las combinaciones de la E.060" onClick={() => void ms.leerEtabs()}>Leer de ETABS</button>}
+        {!sub && <button type="button" className="sb-btn" disabled={ms.ocupado} title="Lee del ETABS abierto las fuerzas de la placa por caso (CM, CV, SX, SY asignados al importar) y arma las combinaciones de la norma activa (NSR-10 B.2.4.2 / E.060 9.2)" onClick={() => void ms.leerEtabs()}>Leer de ETABS</button>}
         <button type="button" className="sb-btn" onClick={() => ms.setCargas([...cargas, { combo: `C${cargas.length + 1}`, P: 0, M2: 0, M3: 0, V2: 0, V3: 0, ubicacion: "Bottom", sismica: true }])}>+ Fila</button>
       </div>
       <table className={TABLA}><thead><tr><Th izq>Combinación</Th><Th izq>Extremo</Th><Th>P</Th><Th>M2</Th><Th>M3</Th><Th>V2</Th><Th>V3</Th><Th izq>Sismo</Th><Th /></tr></thead>

@@ -31,7 +31,7 @@ export interface SeccionTramo {
   Ec: number;
   db_estribo: number;
   /** Versión de la E.060 elegida: fija las constantes de ld y ldg. */
-  norma: "2009" | "2019";
+  norma: "2009" | "2019" | "nsr10";
   /** E.060 12.5.3(a) activado en la configuración. */
   factor07: boolean;
   /** ψt = 1.3 (barra superior con 30 cm o más de concreto fresco debajo, Tabla 12.2): h ≥ 30 + d práctico de 1 capa, como
@@ -93,10 +93,10 @@ export function peralteEfectivo(cfg: ConfiguracionArmado, s: SeccionTramo, dbLon
  * Longitud de desarrollo recta en tracción (cm), como CalculadorCortesTeoricos.calcular_ld_e060: E.060-2009 Tabla 12.1 en
  * kgf/cm² (Anexo II), C = 8.2 (db ≤ 3/4") ó 6.6 (db > 3/4"); con el proyecto 2019, las del ACI 318 (6.6 y 5.3). ld ≥ 30 cm.
  */
-export function ldE060(db: number, esSuperior: boolean, fc: number, fy: number, norma: "2009" | "2019" = "2009"): number {
+export function ldE060(db: number, esSuperior: boolean, fc: number, fy: number, norma: "2009" | "2019" | "nsr10" = "2009"): number {
   if (db <= 0) return 0;
   const menor34 = db <= 1.905 + 1e-6;
-  const C = norma === "2019" ? (menor34 ? 6.6 : 5.3) : menor34 ? 8.2 : 6.6;
+  const C = norma === "2019" || norma === "nsr10" ? (menor34 ? 6.6 : 5.3) : menor34 ? 8.2 : 6.6;
   const psi = esSuperior ? 1.3 : 1.0;
   return Math.max(30, (psi * fy * db) / (C * Math.sqrt(fc)));
 }
@@ -111,9 +111,9 @@ export function seccionesDePayload(p: PayloadDiseno): SeccionTramo[] {
     return {
       b: tr.b_cm, h: tr.h_cm, rec_libre: t?.seccion?.rec_libre ?? 4,
       fc: t?.materiales?.fc ?? 210, fy: t?.materiales?.fy ?? 4200, Es: t?.materiales?.Es ?? 2e6,
-      Ec: t?.materiales?.Ec ?? 15000 * Math.sqrt(t?.materiales?.fc ?? 210),
+      Ec: t?.materiales?.Ec ?? (det?.config?.norma_e060 === "nsr10" ? 15100 : 15000) * Math.sqrt(t?.materiales?.fc ?? 210),
       db_estribo: diamBarra(nomEst) || 0.95,
-      norma: det?.config?.norma_e060 === "2019" ? "2019" : "2009",
+      norma: det?.config?.norma_e060 === "nsr10" ? "nsr10" : det?.config?.norma_e060 === "2019" ? "2019" : "2009",
       factor07: det?.config?.factor_07_gancho !== false,
       superior: tr.h_cm >= 30 + (p.viga.config?.d_practico_1capa ?? 6) - 1e-9,
     };
@@ -135,7 +135,7 @@ export const ganchoDe = (cfg: ConfiguracionArmado, cara: Cara, db: number): numb
 /** ldh (cm) del gancho a 90°: E.060 12.5 (0.075·fy·db/√f'c, ×0.7 de 12.5.3a) o fy·db/(17.2·√f'c) del ACI con el proyecto 2019. */
 /** `sismico`: en una viga de apoyo (tramo de gravedad) no rige la expresión sísmica del proyecto 2019. */
 const ldhE060 = (db: number, s: SeccionTramo, f07: number, sismico = true): number =>
-  Math.max(15, 8 * db, sismico && s.norma === "2019" ? (s.fy * db) / (17.2 * Math.sqrt(s.fc)) : (f07 * 0.075 * s.fy * db) / Math.sqrt(s.fc));
+  Math.max(15, 8 * db, sismico && (s.norma === "2019" || s.norma === "nsr10") ? (s.fy * db) / (17.2 * Math.sqrt(s.fc)) : (f07 * 0.075 * s.fy * db) / Math.sqrt(s.fc));
 
 /** ldh (m, al múltiplo de 5 cm) de un gancho dentro de un apoyo: ×0.7 si el recubrimiento lateral es ≥ 6.5 cm (12.5.3a). */
 function ldhEnApoyo(a: PayloadDiseno["apoyos_render"][number], s: SeccionTramo, db: number): number {
@@ -700,14 +700,15 @@ export function recalcularCapacidad(
 
     const Av = er ? er.n_ramas * areaBarra(er.diametro) : 0;
     const dCorte = detEst?.d_corte ?? peralteEfectivo(cfg, s, 1.588, 1);
+    const phiV = s.norma === "nsr10" ? 0.75 : PHI_CORTANTE;
     const phiVc = er?.viga_chata && cfg.viga_chata_sin_vc_estribos
       ? 0
-      : (detEst?.phi_Vc ?? (PHI_CORTANTE * 0.53 * Math.sqrt(s.fc) * s.b * dCorte) / 1000);
+      : (detEst?.phi_Vc ?? (phiV * 0.53 * Math.sqrt(s.fc) * s.b * dCorte) / 1000);
     const vsMax = detEst?.Vs_max ?? (2.1 * Math.sqrt(s.fc) * s.b * dCorte) / 1000;
     const loConf = er ? finConfinamiento(er) : 0;
 
     // A' solo donde la sección lo exige (As > ρmáx·b·d), como el motor
-    const rM = rhoMax(s.fc, s.fy, cfg.sistema_estructural as SistemaEstructural) * s.b;
+    const rM = rhoMax(s.fc, s.fy, cfg.sistema_estructural as SistemaEstructural, s.norma) * s.b;
     /** ϕMn de una cara en x. Una barra de otra capa que recién empieza (con poco desarrollo) baja d de toda la cara; agregar
      *  acero no puede restar resistencia: se toma el mayor ϕMn contando la capa 1, luego hasta la 2 y hasta la 3. */
     const phiCara = (x: number, cara: Cara): number => {

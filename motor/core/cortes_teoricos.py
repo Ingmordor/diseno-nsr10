@@ -175,7 +175,7 @@ class CalculadorCortesTeoricos:
         if db_cm <= 0.0:
             return 0.0
         menor_34 = db_cm <= 1.905 + 1.0e-6
-        if self.norma_e060 == "2019":
+        if self.norma_e060 in ("2019", "nsr10"):
             C_ld = 6.6 if menor_34 else 5.3
         else:
             C_ld = 8.2 if menor_34 else 6.6
@@ -193,7 +193,7 @@ class CalculadorCortesTeoricos:
         """
         if db_cm <= 0.0:
             return 0.0
-        if sismico and self.norma_e060 == "2019":
+        if sismico and self.norma_e060 in ("2019", "nsr10"):
             ldh = self.mat.fy * db_cm / (17.2 * math.sqrt(self.mat.fc))
         else:
             ldh = factor * 0.075 * self.mat.fy * db_cm / math.sqrt(self.mat.fc)   # factor: 0.7 de 12.5.3(a)

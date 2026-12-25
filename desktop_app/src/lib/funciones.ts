@@ -4,8 +4,8 @@ import type { ModoDiseno } from "../types/beamDTO";
 
 /** Qué módulos y opciones están disponibles (vigas, siempre). */
 export const FUNCIONES = {
-  columnas: false,
-  placas: false,
+  columnas: true,
+  placas: true,
   albanileria: false,
   cimentacion: false,
   losas: false,

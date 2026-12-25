@@ -6,6 +6,7 @@ from typing import Any, Dict
 
 from .constantes import PHI_FLEXION, EPSILON_TY, SEPARACION_CAPAS
 from .materiales import Materiales
+from .normas import es_nsr10
 from .seccion import GeometriaSeccion
 
 class DisenoFlexion:
@@ -15,16 +16,18 @@ class DisenoFlexion:
                  sistema_estructural: str = "porticos",
                  considerar_4_3: bool = True,
                  considerar_compresion: bool = False,
-                 minimo_14_fy: bool = True):
+                 minimo_14_fy: bool = True,
+                 norma_e060: str = "2009"):
         self.mat = materiales
         self.sec = seccion
         self.sistema = sistema_estructural.lower().strip()
         self.considerar_4_3 = considerar_4_3
         self.considerar_compresion = considerar_compresion
         self.minimo_14_fy = minimo_14_fy     # criterio ACI 318: As mín también ≥ 14.06·b·d/fy
+        self.norma_e060 = norma_e060
         self.phi_f = PHI_FLEXION
 
-    # Límites de cuantía (E.060 Cap. 10 y 21)
+    # Límites de cuantía (E.060 Cap. 10 y 21 / NSR-10 C.10 y C.21)
     @property
     def rho_balanceada(self) -> float:
         """Cuantía balanceada rho_b (E.060 Art. 10.3.2)."""
@@ -32,8 +35,14 @@ class DisenoFlexion:
 
     @property
     def rho_max(self) -> float:
-        """Cuantía máxima: 0.75·ρb en todo elemento en flexión (E.060 10.3.4) y, en pórticos y dual II, además
-        ≤ 0.025 (21.5.2.1, que solo excluye el 10.5.3, no el 10.3.4)."""
+        """Cuantía máxima:
+          - NSR-10 (C.10.3.5): deformación neta de tracción εt ≥ 0.004 (y ≤ 0.025 en pórticos DES, C.21.5.2.1).
+          - E.060 (10.3.4): 0.75·ρb (y ≤ 0.025 en pórticos y dual II, 21.5.2.1)."""
+        if es_nsr10(self.norma_e060):
+            rho_004 = 0.85 * self.mat.beta1 * (self.mat.fc / self.mat.fy) * (0.003 / (0.003 + 0.004))
+            if self.sistema in ("porticos", "dual2", "especial"):
+                return min(0.025, rho_004)
+            return rho_004
         if self.sistema in ("porticos", "dual2", "especial"):
             return min(0.025, 0.75 * self.rho_balanceada)
         return 0.75 * self.rho_balanceada
@@ -48,6 +57,12 @@ class DisenoFlexion:
 
     def As_min_formula(self, d_val: float) -> tuple:
         """(As mínimo por cuantía, As que da ϕMn = 1.2·Mcr), en cm²."""
+        if es_nsr10(self.norma_e060):
+            # NSR-10 C.10.5.1 (en kgf/cm²): máx(0.80·√f'c/fy, 14.0/fy)·b·d
+            as_min_ec1 = (0.80 * math.sqrt(self.mat.fc) / self.mat.fy) * self.sec.b * d_val
+            as_min_ec2 = (14.0 / self.mat.fy) * self.sec.b * d_val
+            as_min_mcr = max(0.0, self._as_para_momento(1.2 * self.sec.Mcr(self.mat.fr), d_val))
+            return max(as_min_ec1, as_min_ec2), as_min_mcr
         as_min_ec1 = (0.7 * math.sqrt(self.mat.fc) / self.mat.fy) * self.sec.b * d_val
         as_min_ec2 = (14.06 / self.mat.fy) * self.sec.b * d_val
         as_min_mcr = max(0.0, self._as_para_momento(1.2 * self.sec.Mcr(self.mat.fr), d_val))
@@ -136,25 +151,34 @@ class DisenoFlexion:
 
     @property
     def rho_min(self) -> float:
-        """Cuantía mínima 0.7·√f'c / fy (E.060 Art. 10.5.2)."""
-        return 0.7 * math.sqrt(self.mat.fc) / self.mat.fy
+        """Cuantía mínima: 0.80·√f'c/fy (NSR-10 C.10.5.1) o 0.7·√f'c/fy (E.060 10.5.2)."""
+        coef = 0.80 if es_nsr10(self.norma_e060) else 0.7
+        return coef * math.sqrt(self.mat.fc) / self.mat.fy
 
     def As_min(self, d_val: float) -> float:
-        """As mínimo (cm²). ACI 318: máx(0.7√f'c/fy, 14.06/fy)·b·d. E.060: máx(0.7√f'c/fy·b·d, As de 1.2·Mcr)."""
+        """As mínimo (cm²). NSR-10: máx(0.80√f'c/fy, 14/fy)·b·d. ACI 318: máx(0.7√f'c/fy, 14.06/fy)·b·d.
+        E.060 sísmica: máx(0.7√f'c/fy·b·d, As de 1.2·Mcr)."""
         base, mcr = self.As_min_formula(d_val)
-        return base if self.minimo_14_fy else max(base, mcr)
+        return base if (self.minimo_14_fy or es_nsr10(self.norma_e060)) else max(base, mcr)
 
     def As_max(self, d_val: float) -> float:
         """As máximo (cm²) según la cuantía máxima del sistema estructural."""
         return self.rho_max * self.sec.b * d_val
 
     def As_max_doble(self, d_val: float, As_c: float, d_c: float) -> float:
-        """As máximo en tracción con A' en compresión (E.060 10.3.4): 0.75·Asb más la porción de Asb que equilibra A'
-        (sin el 0.75), As'·f's/fy con f's de la falla balanceada; en pórticos y dual II, ≤ 0.025·b·d (21.5.2.1)."""
+        """As máximo en tracción con A' en compresión:
+          - NSR-10 (C.10.3.5): εt ≥ 0.004 (c ≤ 3/7·d) más la contribución de A'; en DES ≤ 0.025·b·d.
+          - E.060 (10.3.4): 0.75·Asb más A'·f's/fy; en pórticos y dual II ≤ 0.025·b·d (21.5.2.1)."""
         b, fy = self.sec.b, self.mat.fy
-        cb = 0.003 / (0.003 + fy / self.mat.Es) * d_val
-        fs_b = min(fy, max(0.0, 0.003 * self.mat.Es * (cb - d_c) / cb)) if cb > 0 else 0.0
-        As_max = 0.75 * self.rho_balanceada * b * d_val + max(0.0, As_c) * fs_b / fy
+        if es_nsr10(self.norma_e060):
+            c_lim = (0.003 / (0.003 + 0.004)) * d_val
+            fs_c = min(fy, max(0.0, 0.003 * self.mat.Es * (c_lim - d_c) / c_lim)) if c_lim > 0 else 0.0
+            rho_004 = 0.85 * self.mat.beta1 * (self.mat.fc / fy) * (0.003 / (0.003 + 0.004))
+            As_max = rho_004 * b * d_val + max(0.0, As_c) * fs_c / fy
+        else:
+            cb = 0.003 / (0.003 + fy / self.mat.Es) * d_val
+            fs_b = min(fy, max(0.0, 0.003 * self.mat.Es * (cb - d_c) / cb)) if cb > 0 else 0.0
+            As_max = 0.75 * self.rho_balanceada * b * d_val + max(0.0, As_c) * fs_b / fy
         if self.sistema in ("porticos", "dual2", "especial"):
             As_max = min(As_max, 0.025 * b * d_val)
         return As_max

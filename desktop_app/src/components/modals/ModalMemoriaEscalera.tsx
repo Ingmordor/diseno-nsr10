@@ -76,11 +76,11 @@ function MemoriaEscalera({ e, r, cfg, nombres, ctx }: { e: Escalera; r: Resultad
         ["Piso terminado", ...c.map(() => n2(e.cm))],
         ["CM", ...c.map((q) => n2(q.cm))],
         ["CV", ...c.map((q) => n2(q.cv))],
-        [<TexT key="wu" f={"w_u = 1.4\\,CM + 1.7\\,CV"} />, ...c.map((q) => n2(q.wu))],
+        [<TexT key="wu" f={(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "w_u = \\max(1.4\\,CM,\\ 1.2\\,CM + 1.6\\,CV)" : "w_u = 1.4\\,CM + 1.7\\,CV"} />, ...c.map((q) => n2(q.wu))],
       ]} />
 
       <H2>3. Análisis</H2>
-      <P>Losa en una dirección, simplemente apoyada entre los ejes de sus apoyos (<TexT f={`L = ${n2(a.L)}\\ \\text{m}`} />), con la carga de cada zona en proyección horizontal (E.060 9.2.1).{junta ? " El descanso aislado de la placa vuela desde el tabique que lo apoya." : ""}</P>
+      <P>Losa en una dirección, simplemente apoyada entre los ejes de sus apoyos (<TexT f={`L = ${n2(a.L)}\\ \\text{m}`} />), con la carga de cada zona en proyección horizontal ({(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "NSR-10 B.2.4.2" : "E.060 9.2.1"}).{junta ? " El descanso aislado de la placa vuela desde el tabique que lo apoya." : ""}</P>
       <figure className="my-3">
         <Fig w={ANCHO_FIG} h={altoAnalisis}><GraficoAnalisisEscalera e={e} r={r} w={ANCHO_FIG} h={altoAnalisis} p={PALETA_ZAPATA_MEMORIA} /></Fig>
         <Pie n={++fig}>Cargas últimas, momentos y cortantes.</Pie>
@@ -89,8 +89,8 @@ function MemoriaEscalera({ e, r, cfg, nombres, ctx }: { e: Escalera; r: Resultad
       {mNeg > 0 && <Ec f={[a.Mneg_i > 0 ? `M^-_{inf} = ${fraccion(a.grado_i)}\\,M^+ = ${n2(a.Mneg_i)}` : "", a.Mneg_s > 0 ? `M^-_{sup} = ${fraccion(a.grado_s)}\\,M^+ = ${n2(a.Mneg_s)}` : ""].filter(Boolean).join(" \\qquad ") + "\\ \\text{tonf·m/m}"} ref_={<>Apoyo monolítico: <TexT f="M^+/3" />; viga peraltada o placa: <TexT f="M^+/2" />{junta ? "; sobre el tabique, el del voladizo" : ""}</>} />}
 
       <H2>4. Diseño por flexión</H2>
-      <Ec f={"A_s = \\frac{0.85 f'_c b}{f_y}\\left(d - \\sqrt{d^2 - \\frac{2 M_u}{\\phi\\,0.85 f'_c b}}\\right),\\quad \\phi = 0.90"} ref_="E.060 10.2" />
-      <Ec f={"A_{s,mín} = 0.0018\\,b\\,t \\qquad s \\le 3t,\\ 40\\ \\text{cm}"} ref_="E.060 9.7.2 y 10.5.4" />
+      <Ec f={"A_s = \\frac{0.85 f'_c b}{f_y}\\left(d - \\sqrt{d^2 - \\frac{2 M_u}{\\phi\\,0.85 f'_c b}}\\right),\\quad \\phi = 0.90"} ref_={(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "NSR-10 C.10.2" : "E.060 10.2"} />
+      <Ec f={(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "A_{s,mín} = 0.0018\\,b\\,t \\qquad s \\le 3t,\\ 45\\ \\text{cm}" : "A_{s,mín} = 0.0018\\,b\\,t \\qquad s \\le 3t,\\ 40\\ \\text{cm}"} ref_={(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "NSR-10 C.7.12 y C.10.5.4" : "E.060 9.7.2 y 10.5.4"} />
       <TablaMem titulo={T("Acero longitudinal (b = 1.00 m)")} compacta cab={["Acero", "Mu (tonf·m)", "d (cm)", "As cálc.", "As mín", "As req.", "Armado", "As col.", "ϕMn (tonf·m)", "D/C", ""]}
                 filas={[capa("Inferior", inf), capa("Superior", sup), ...(r.descanso_sup ? [capa("Superior del descanso", r.descanso_sup)] : []), ...(r.descanso ? [capa("Inferior del descanso", r.descanso)] : [])]} />
       <P>Áreas en cm²/m. {inf.holgura > 1 ? `El inferior se elige con ${Math.round((inf.holgura - 1) * 100)} % de reserva sobre el As calculado. ` : ""}{gobierna ? `Todos los tramos llevan el mismo armado: gobierna ${gobierna}. ` : ""}{gobiernaDesc ? `El del descanso lo gobierna ${gobiernaDesc}. ` : ""}{r.descanso ? "El inferior del descanso se diseña donde el principal de la rampa ya cruzó a la otra cara. " : ""}El acero superior es corrido{superior === "bastones" && <> en los descansos y, en la rampa, bastones de {n2(r.anclaje.baston)} m desde cada extremo (<TexT f={"\\text{hipotenusa}/3.5"} />)</>}.</P>
@@ -99,7 +99,7 @@ function MemoriaEscalera({ e, r, cfg, nombres, ctx }: { e: Escalera; r: Resultad
       <Ec f={`A_{s,t} = ${tr.repartido ? "\\tfrac{1}{2}\\," : ""}0.0018\\,b\\,t = ${n2(tr.as_req)}\\ \\text{cm}^2/\\text{m} \\;\\Rightarrow\\; ${texArmado(tr.malla?.texto)} \\quad (A_s = ${n2(tr.malla?.as_col)}\\ \\text{cm}^2/\\text{m}) \\qquad s \\le ${n2(tr.s_max)}\\ \\text{m}`} ref_={`E.060 9.7.2 y 9.7.3 · ${tr.repartido ? "repartido entre las dos capas" : "en cada capa"}, con la separación del principal`} />
 
       <H2>6. Verificación por corte</H2>
-      <Ec f={`\\phi V_c = \\phi\\,0.53\\sqrt{f'_c}\\,b\\,d,\\qquad \\phi = 0.85`} ref_={<>E.060 11.3.1.1 · sección a d de la cara (11.1.3.1); en la rampa, <TexT f={"V_u\\cos\\theta"} /></>} />
+      <Ec f={`\\phi V_c = \\phi\\,0.53\\sqrt{f'_c}\\,b\\,d,\\qquad \\phi = ${(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "0.75" : "0.85"}`} ref_={<>{(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "NSR-10 C.11.2.1.1 / C.9.3.2.3" : "E.060 11.3.1.1"} · sección a d de la cara; en la rampa, <TexT f={"V_u\\cos\\theta"} /></>} />
       <TablaMem titulo={T("Corte a d de la cara de cada apoyo")} cab={["Apoyo", "d (cm)", "Vu (tonf)", "ϕVc (tonf)", "D/C", ""]} filas={([["Inferior", r.corte.inf], ["Superior", r.corte.sup]] as const).map(([nombre, s]) =>
         [nombre, n2((s.d ?? r.corte.d) * 100), n2(s.vu), n2(s.phi_vc ?? r.corte.phi_vc), n2(s.dc), <Estado key={nombre} ok={s.dc <= 1 + 1e-9} />])} />
 
@@ -113,7 +113,7 @@ function MemoriaEscalera({ e, r, cfg, nombres, ctx }: { e: Escalera; r: Resultad
           ["Inmediata por CV", n2(d.inmediata_cv), <TexT key="lv" f={`L/${d.denominador_cv} = ${n2(d.limite_cv)}`} />, <Estado key="v" ok={d.inmediata_cv <= d.limite_cv} />],
           [<>Diferida más la inmediata por CV, <TexT f={`\\lambda_\\Delta = ${n2(d.lambda)}`} /></>, n2(d.total), <TexT key="lt" f={`L/${d.denominador_total} = ${n2(d.limite_total)}`} />, <Estado key="t" ok={d.total <= d.limite_total} />],
         ]} />
-        <P>Con los momentos de servicio de diseño, 30 % de la carga viva sostenida y sin elementos que puedan dañarse (E.060 Tabla 9.2).</P>
+        <P>Con los momentos de servicio de diseño, 30 % de la carga viva sostenida y sin elementos que puedan dañarse ({(cfg.norma_e060 ?? "nsr10") === "nsr10" ? "NSR-10 Tabla C.9.5(b)" : "E.060 Tabla 9.2"}).</P>
       </>}
 
       <H2>8. Anclajes</H2>

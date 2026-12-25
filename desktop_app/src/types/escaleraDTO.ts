@@ -94,8 +94,10 @@ export interface ConfiguracionEscaleras {
   /** Garganta mínima t = Ln / relación. */
   relacion_peralte: number;
   qadm: number; gamma_ciclopeo: number;
-  /** Uso de la edificación: da la sobrecarga de los tramos (E.020). */
+  /** Uso de la edificación: da la sobrecarga de los tramos (NSR-10 Tabla B.4.2.1-1 / E.020). */
   uso: UsoEscalera;
+  /** Norma de diseño: "nsr10" (Colombia, defecto) o "2009" (E.060 Perú). */
+  norma_e060?: "nsr10" | "2009";
 }
 
 export type UsoEscalera = "vivienda" | "oficinas" | "educacion";
@@ -105,11 +107,17 @@ export const CV_USO: Record<UsoEscalera, { nombre: string; cv: number }> = {
   oficinas: { nombre: "Oficinas", cv: 0.40 },
   educacion: { nombre: "Centros educativos", cv: 0.40 },
 };
+/** Sobrecarga de escaleras según NSR-10 Tabla B.4.2.1-1 (tonf/m²: 3.0 y 5.0 kN/m²). */
+export const CV_USO_NSR10: Record<UsoEscalera, { nombre: string; cv: number }> = {
+  vivienda: { nombre: "Residencial / Escaleras (NSR-10)", cv: 0.30 },
+  oficinas: { nombre: "Oficinas / Uso público (NSR-10)", cv: 0.50 },
+  educacion: { nombre: "Reunión / Educación (NSR-10)", cv: 0.50 },
+};
 
 export const CONFIG_ESCALERAS_DEFECTO: ConfiguracionEscaleras = {
   fc: 210, fy: 4200, recubrimiento: 2, gamma: 2.4, d_inferior: '1/2"', d_superior: '3/8"', d_transversal: '3/8"',
   diametros: ['3/8"', '1/2"', '5/8"', '3/4"'], s_max: 0.25, holgura_inferior: 1.25, uniformar: true, superior: "corrido", transversal: "cada_capa", relacion_peralte: 25,
-  qadm: 2, gamma_ciclopeo: 2.3, uso: "vivienda",
+  qadm: 2, gamma_ciclopeo: 2.3, uso: "vivienda", norma_e060: "nsr10",
 };
 
 export interface MallaEscalera { d: string; s: number; as_col: number; texto: string; fijo: boolean }

@@ -7,6 +7,7 @@ from typing import List, Optional, Sequence, Tuple
 import numpy as np
 from .constantes import PHI_TORSION, TABLA_ACEROS
 from .materiales import Materiales
+from .normas import phi_torsion
 from .seccion import GeometriaSeccion
 
 class DisenoTorsion:
@@ -14,12 +15,14 @@ class DisenoTorsion:
 
     def __init__(self, materiales: Materiales, seccion: GeometriaSeccion,
                  reducir_compatibilidad: bool = False,
-                 descontar_excedente_flexion: bool = True):
+                 descontar_excedente_flexion: bool = True,
+                 norma_e060: str = "2009"):
         self.mat = materiales
         self.sec = seccion
         self.reducir_compatibilidad = reducir_compatibilidad
         self.descontar_excedente_flexion = descontar_excedente_flexion
-        self.phi_t = PHI_TORSION
+        self.norma_e060 = norma_e060
+        self.phi_t = phi_torsion(norma_e060)
 
     def s_minimo_estribos(self, nom_est: str) -> float:
         """s (cm) del área mínima de estribos cerrados (E.060 11.6.5.2): 2·Ab·fy/(máx(0.2√f'c, 3.5)·bw)."""
